@@ -439,7 +439,13 @@ fn main() {
         (glue, allocator.join().unwrap(), sqlite.join().unwrap())
     });
     let archive = |cpp: bool, objects: Vec<PathBuf>, metadata: bool, name: &str| {
-        native_build(cpp, windows)
+        let mut build = native_build(cpp, windows);
+        // GNU ld reads the glue before JavaScriptCore, which needs the AOT
+        // tables and Bun's hooks from it; nothing earlier pulls them on arm64.
+        if name == "redjs_glue" && target_os == "linux" {
+            build.link_lib_modifier("+whole-archive");
+        }
+        build
             .objects(objects)
             .cargo_metadata(metadata)
             .compile(name);
