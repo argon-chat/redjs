@@ -118,7 +118,9 @@ pub fn set_host(host: Option<Arc<dyn GpuHost>>) {
 pub async fn request_adapter(options: AdapterOptions) -> Result<Option<Adapter>, String> {
     let host = host_slot().read().unwrap().clone();
     if let Some(host) = host {
-        return host.request_adapter(options).await;
+        let adapter = host.request_adapter(options).await?;
+        return Ok(adapter
+            .filter(|a| meets_webgpu_core(&a.raw.limits(), &a.raw.get_downlevel_capabilities())));
     }
     // No work is done at JS-global installation time. Windows deliberately
     // selects D3D12, the backend that can eventually share GPUI's device;
@@ -140,13 +142,21 @@ pub async fn request_adapter(options: AdapterOptions) -> Result<Option<Adapter>,
         })
         .await
     {
-        Ok(raw) => Ok(Some(Adapter {
-            raw: Arc::new(raw),
-            shared: None,
-        })),
+        Ok(raw) if meets_webgpu_core(&raw.limits(), &raw.get_downlevel_capabilities()) => {
+            Ok(Some(Adapter {
+                raw: Arc::new(raw),
+                shared: None,
+            }))
+        }
         // The WebGPU result for an unavailable matching adapter is null.
-        Err(_) => Ok(None),
+        _ => Ok(None),
     }
+}
+
+/// Like browsers in core mode, an adapter that cannot grant a default
+/// `requestDevice()` is not offered at all.
+fn meets_webgpu_core(limits: &wgpu::Limits, downlevel: &wgpu::DownlevelCapabilities) -> bool {
+    downlevel.is_webgpu_compliant() && wgpu::Limits::default().check_limits(limits)
 }
 
 /// Physical capabilities a shared client may lack: redjs validates every JS
@@ -466,5 +476,41 @@ impl Client {
             self.record_error(kind, error.to_string());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_adapter_is_offered() {
+        let downlevel = wgpu::DownlevelCapabilities::default();
+        assert!(meets_webgpu_core(&wgpu::Limits::default(), &downlevel));
+        let mut limits = wgpu::Limits::default();
+        limits.max_texture_dimension_2d = 16384;
+        limits.max_immediate_size = 128;
+        assert!(meets_webgpu_core(&limits, &downlevel));
+    }
+
+    #[test]
+    fn adapter_below_core_limits_is_hidden() {
+        let limits = wgpu::Limits {
+            max_color_attachments: 3,
+            ..Default::default()
+        };
+        assert!(!meets_webgpu_core(
+            &limits,
+            &wgpu::DownlevelCapabilities::default()
+        ));
+    }
+
+    #[test]
+    fn downlevel_adapter_is_hidden() {
+        let downlevel = wgpu::DownlevelCapabilities {
+            flags: wgpu::DownlevelFlags::compliant() - wgpu::DownlevelFlags::COMPUTE_SHADERS,
+            ..Default::default()
+        };
+        assert!(!meets_webgpu_core(&wgpu::Limits::default(), &downlevel));
     }
 }

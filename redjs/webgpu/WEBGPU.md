@@ -25,6 +25,7 @@ It does not open a window or access an application profile.
 
 - `navigator.gpu.requestAdapter()` and `getPreferredCanvasFormat()`;
   `GPUAdapter.requestDevice()`, adapter info, readonly supported features/limits.
+  An adapter below the WebGPU core limits, standalone or from a host, is not exposed: `requestAdapter()` resolves `null`.
 - `GPUDevice`, `GPUQueue`, logical destruction, `lost`, validation/internal/OOM
   error scopes, asynchronous trusted `GPUUncapturedErrorEvent` delivery.
 - Buffers: mapped-at-creation, asynchronous read/write maps, non-overlapping
