@@ -5,6 +5,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) target=x86_64-unknown-linux-gnu; rid=linux-x64; platform=linux-amd64; extension=so ;;
+  Linux/aarch64) target=aarch64-unknown-linux-gnu; rid=linux-arm64; platform=linux-arm64; extension=so ;;
   Darwin/x86_64) target=x86_64-apple-darwin; rid=osx-x64; platform=macos-amd64; extension=dylib ;;
   Darwin/arm64) target=aarch64-apple-darwin; rid=osx-arm64; platform=macos-arm64; extension=dylib ;;
   *) echo 'No pinned redjs prebuilt for this platform' >&2; exit 1 ;;

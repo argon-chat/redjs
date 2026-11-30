@@ -123,6 +123,7 @@ fn main() {
     let platform = match (target_os.as_str(), target_arch.as_str()) {
         ("windows", "x86_64") => "windows-amd64",
         ("linux", "x86_64") => "linux-amd64",
+        ("linux", "aarch64") => "linux-arm64",
         ("macos", "x86_64") => "macos-amd64",
         ("macos", "aarch64") => "macos-arm64",
         _ => panic!("redjs has no pinned prebuilt for {target_os}/{target_arch}"),
@@ -438,7 +439,13 @@ fn main() {
         (glue, allocator.join().unwrap(), sqlite.join().unwrap())
     });
     let archive = |cpp: bool, objects: Vec<PathBuf>, metadata: bool, name: &str| {
-        native_build(cpp, windows)
+        let mut build = native_build(cpp, windows);
+        // GNU ld reads the glue before JavaScriptCore, which needs the AOT
+        // tables and Bun's hooks from it; nothing earlier pulls them on arm64.
+        if name == "redjs_glue" && target_os == "linux" {
+            build.link_lib_modifier("+whole-archive");
+        }
+        build
             .objects(objects)
             .cargo_metadata(metadata)
             .compile(name);
