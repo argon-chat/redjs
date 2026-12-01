@@ -1132,7 +1132,12 @@ pub(super) unsafe fn with_pass<T>(
         invalid(g, "Render pass has ended")?;
         unreachable!()
     };
-    Ok(checked(g, c, || f(raw)))
+    // wgpu-core records errors on an open render pass for CommandEncoder::finish.
+    // Its only immediate recording error is an ended pass, rejected above.
+    let result = f(raw);
+    drop(pass);
+    route_errors(g, c.id, c.take_errors());
+    Ok(result)
 }
 pub(super) unsafe fn retain_pass(
     g: *mut c_void,
