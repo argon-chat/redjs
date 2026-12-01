@@ -347,6 +347,11 @@ pub struct Client {
     errors: Mutex<Vec<GpuError>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CHECKED_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Client {
     pub fn new(context: Arc<Context>) -> Arc<Self> {
         let features = context.device.features();
@@ -450,11 +455,13 @@ impl Client {
         std::mem::take(&mut *self.errors.lock().unwrap())
     }
 
-    /// Every native operation gets its own short-lived, thread-local scopes.
+    /// Captures an operation's native errors in short-lived, thread-local scopes.
     /// It cannot steal GPUI's errors or another JS client's scope. The native
     /// wgpu-core backend's pop futures are already-ready (no GPU queue wait).
     /// Logical JS error scopes are managed by the binding above this layer.
     pub fn checked<T>(&self, operation: impl FnOnce() -> T) -> T {
+        #[cfg(test)]
+        CHECKED_CALLS.set(CHECKED_CALLS.get() + 1);
         let device = &self.context.device;
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);

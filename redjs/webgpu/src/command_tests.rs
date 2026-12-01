@@ -67,6 +67,104 @@ fn commands(c: &Context, body: &str) -> String {
 }
 
 #[test]
+fn webgpu_recording_direct_and_indirect_draws_opens_no_native_error_scopes() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        commands(
+            &c,
+            r#"
+          const target = d.createTexture({size: [8, 8], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+          globalThis.enc = d.createCommandEncoder();
+          d.pushErrorScope('validation');
+          globalThis.pass = enc.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store'}]});
+          return 'ready';
+        "#
+        ),
+        "ready"
+    );
+    let before = backend::CHECKED_CALLS.get();
+    ok(
+        &c,
+        "for (let i=0; i<16; i++) { direct(pass); viaIndirect(pass); } true",
+    );
+    assert_eq!(backend::CHECKED_CALLS.get(), before);
+    assert_eq!(
+        run(
+            &c,
+            "pass.end(); enc.finish(); return await d.popErrorScope() === null;"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn webgpu_render_pass_errors_follow_the_finishing_device_and_scope() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        run_gpu(
+            &c,
+            r#"
+          const other = await adapter.requestDevice();
+          const target = d.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+          const descriptor = {colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store'}]};
+          const first = d.createCommandEncoder();
+          const pass = first.beginRenderPass(descriptor);
+          other.pushErrorScope('validation');
+          d.pushErrorScope('validation');
+          pass.draw(3);
+          const recorded = d.popErrorScope();
+          pass.end();
+          d.pushErrorScope('validation');
+          first.finish();
+          const finished = await d.popErrorScope();
+          if (await recorded !== null || !(finished instanceof GPUValidationError))
+            throw new Error('Invalid draw was not reported by finish()');
+
+          const event = new Promise(resolve => d.addEventListener('uncapturederror', resolve, {once: true}));
+          const second = d.createCommandEncoder();
+          const indexed = second.beginRenderPass(descriptor);
+          indexed.drawIndexed(3);
+          indexed.end();
+          second.finish();
+          const uncaptured = await event;
+          if (uncaptured.target !== d || !(uncaptured.error instanceof GPUValidationError))
+            throw new Error('Uncaptured draw error went to the wrong device');
+          if (await other.popErrorScope() !== null) throw new Error('Render pass error leaked across logical devices');
+          return 'ok';
+        "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn webgpu_draw_rechecks_pass_after_argument_conversion() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        run_gpu(
+            &c,
+            r#"
+          const target = d.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+          const encoder = d.createCommandEncoder();
+          const pass = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store'}]});
+          d.pushErrorScope('validation');
+          try { pass.draw({valueOf() { pass.end(); return 3; }}); }
+          catch (e) {
+            if (!(e instanceof TypeError)) throw e;
+            encoder.finish();
+            return await d.popErrorScope() === null;
+          }
+          throw new Error('Draw on an ended pass succeeded');
+        "#
+        ),
+        "true"
+    );
+}
+
+#[test]
 fn webgpu_render_bundles_and_indirect_draws_match_direct_draws() {
     let _host = HostGuard::new();
     let c = ctx();
