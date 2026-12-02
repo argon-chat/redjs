@@ -110,6 +110,9 @@ namespace RedJs.Native
         [DllImport(__DllName, EntryPoint = "redjs_heap_stats", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void redjs_heap_stats(void* ctx, RjsHeapStats* @out);
 
+        [DllImport(__DllName, EntryPoint = "redjs_heap_usage", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void redjs_heap_usage(void* ctx, RjsHeapUsage* @out);
+
         [DllImport(__DllName, EntryPoint = "redjs_gc_stats", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void redjs_gc_stats(void* ctx, RjsGcStats* @out);
 
@@ -735,6 +738,31 @@ namespace RedJs.Native
         public ulong object_count;
         public ulong protected_object_count;
         public ulong global_object_count;
+    }
+
+    /// <summary>
+    ///  [`RjsHeapStats`] without the global object count, which visits every live
+    ///  cell; cheap enough to poll. `size` and `capacity` include `extra_memory`,
+    ///  which includes `array_buffers`.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct RjsHeapUsage
+    {
+        /// <summary>
+        ///  What the last collection found alive.
+        /// </summary>
+        public ulong size;
+        public ulong capacity;
+        /// <summary>
+        ///  Held outside the heap by its objects.
+        /// </summary>
+        public ulong extra_memory;
+        public ulong array_buffers;
+        /// <summary>
+        ///  The cells the last collection found alive.
+        /// </summary>
+        public ulong object_count;
+        public ulong protected_object_count;
     }
 
     /// <summary>

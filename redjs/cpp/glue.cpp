@@ -390,7 +390,28 @@ public:
         auto& total = eden ? m_edenMs : m_fullMs;
         total.store(total.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
         m_lastMs.store(ms, std::memory_order_relaxed);
-        (eden ? m_edenCount : m_fullCount).fetch_add(1, std::memory_order_relaxed);
+        (eden ? m_edenCount : m_fullCount).fetch_add(1, std::memory_order_release);
+    }
+
+    // The cells the last collection marked: their bytes (Heap::size() less the extra memory) and
+    // their count. Both walk every block and change only with a collection, so they are kept until
+    // the next one. Mutator thread, under the API lock.
+    std::pair<size_t, size_t> marked(Heap& heap)
+    {
+        uint64_t collections = m_edenCount.load(std::memory_order_acquire) + m_fullCount.load(std::memory_order_acquire);
+        if (!m_markedKnown || collections != m_markedAt) {
+            m_marked = markedNow(heap);
+            m_markedAt = collections;
+            m_markedKnown = true;
+        }
+        return m_marked;
+    }
+
+    static std::pair<size_t, size_t> markedNow(Heap& heap)
+    {
+        size_t size = heap.size();
+        size_t extra = heap.extraMemorySize();
+        return { size > extra ? size - extra : 0, heap.objectCount() };
     }
 
     void read(RjsGcStats* out) const
@@ -411,6 +432,9 @@ private:
     std::atomic<double> m_lastMs { 0 };
     std::atomic<uint64_t> m_edenCount { 0 };
     std::atomic<uint64_t> m_fullCount { 0 };
+    bool m_markedKnown { false };
+    uint64_t m_markedAt { 0 };
+    std::pair<size_t, size_t> m_marked;
 };
 
 std::mutex& gcObserversLock()
@@ -419,31 +443,31 @@ std::mutex& gcObserversLock()
     return *lock;
 }
 
-std::unordered_map<VM*, RjsGcObserver*>& gcObservers()
+// By VM identifier, which no later VM reuses as it can reuse the VM's address.
+std::unordered_map<uint64_t, RjsGcObserver*>& gcObservers()
 {
-    static auto* observers = new std::unordered_map<VM*, RjsGcObserver*>;
+    static auto* observers = new std::unordered_map<uint64_t, RjsGcObserver*>;
     return *observers;
 }
 
 } // namespace
 
-// Starts (on=1) or stops (on=0) counting the collections of `g`'s VM.
+// Starts (on=1) or stops (on=0) counting the collections of `g`'s VM. A stopped
+// observer stays registered and allocated: a collection under way on the
+// collector thread may be calling it, and removing it would race that.
 extern "C" void rjs_gc_observe(void* g, int32_t on)
 {
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
     std::lock_guard guard(gcObserversLock());
     auto& observers = gcObservers();
-    auto found = observers.find(&vm);
-    if (on && found == observers.end()) {
+    uint64_t id = vm.identifier().toUInt64();
+    if (on && !observers.contains(id)) {
         auto* observer = new RjsGcObserver;
         vm.heap.addObserver(observer);
-        observers.emplace(&vm, observer);
-    } else if (!on && found != observers.end()) {
-        vm.heap.removeObserver(found->second);
-        delete found->second;
-        observers.erase(found);
-    }
+        observers.emplace(id, observer);
+    } else if (!on)
+        observers.erase(id);
 }
 
 extern "C" void rjs_gc_stats(void* g, RjsGcStats* out)
@@ -453,8 +477,39 @@ extern "C" void rjs_gc_stats(void* g, RjsGcStats* out)
     out->ramSize = WTF::ramSize();
     std::lock_guard guard(gcObserversLock());
     auto& observers = gcObservers();
-    if (auto found = observers.find(&vm); found != observers.end())
+    if (auto found = observers.find(vm.identifier().toUInt64()); found != observers.end())
         found->second->read(out);
+}
+
+struct RjsHeapUsage {
+    uint64_t size;
+    uint64_t capacity;
+    uint64_t extraMemory;
+    uint64_t arrayBuffers;
+    uint64_t objectCount;
+    uint64_t protectedObjectCount;
+};
+
+// rjs_heap_stats without the global object count, which visits every live cell, and with the
+// marked cells kept from one collection to the next: cheap enough to poll.
+extern "C" void rjs_heap_usage(void* g, RjsHeapUsage* out)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    std::pair<size_t, size_t> marked;
+    {
+        std::lock_guard guard(gcObserversLock());
+        auto& observers = gcObservers();
+        auto found = observers.find(vm.identifier().toUInt64());
+        marked = found != observers.end() ? found->second->marked(vm.heap) : RjsGcObserver::markedNow(vm.heap);
+    }
+    size_t extra = vm.heap.extraMemorySize();
+    out->size = marked.first + extra;
+    out->capacity = vm.heap.capacity();
+    out->extraMemory = extra;
+    out->arrayBuffers = vm.heap.arrayBufferSize();
+    out->objectCount = marked.second;
+    out->protectedObjectCount = vm.heap.protectedObjectCount();
 }
 
 extern "C" void rjs_report_extra_memory(void* g, uint64_t bytes)

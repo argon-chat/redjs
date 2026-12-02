@@ -38,12 +38,12 @@ unsafe fn memory(g: *mut c_void, frame: *mut c_void) -> u64 {
     if data(g, cf_this(frame)).is_none() {
         return throw_type_error(g, "Illegal invocation");
     }
-    let mut heap = crate::ffi::RjsHeapStats::default();
+    let mut heap = crate::ffi::RjsHeapUsage::default();
     let mut gc = crate::ffi::RjsGcStats::default();
-    glue::rjs_heap_stats(g, &mut heap);
+    glue::rjs_heap_usage(g, &mut heap);
     glue::rjs_gc_stats(g, &mut gc);
-    let used = heap.heap_size.saturating_sub(heap.extra_memory);
-    let total = heap.heap_capacity.saturating_sub(heap.extra_memory);
+    let used = heap.size.saturating_sub(heap.extra_memory);
+    let total = heap.capacity.saturating_sub(heap.extra_memory);
     let result = new_object(g, UNDEF);
     define(g, result, "usedJSHeapSize", enc_f64(used as f64), 0);
     define(g, result, "totalJSHeapSize", enc_f64(total as f64), 0);
