@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_void};
 
 // The repr(C) ABI structs are defined in ffi.rs (the csbindgen input file);
 // re-exported here so internal callers can keep using `glue::RjsLayout` etc.
-pub use crate::ffi::{RjsAbInfo, RjsHeapStats, RjsLayout, RjsStr, RjsTaInfo};
+pub use crate::ffi::{RjsAbInfo, RjsGcStats, RjsHeapStats, RjsLayout, RjsStr, RjsTaInfo};
 
 pub const OK: i32 = 0;
 pub const EXCEPTION: i32 = 1;
@@ -253,6 +253,9 @@ extern "C" {
     ) -> i32;
     pub fn rjs_gc(g: *mut c_void, mode: i32);
     pub fn rjs_heap_stats(g: *mut c_void, out: *mut RjsHeapStats);
+    /// Starts (`on` = 1) or stops counting the collections of `g`'s VM.
+    pub fn rjs_gc_observe(g: *mut c_void, on: i32);
+    pub fn rjs_gc_stats(g: *mut c_void, out: *mut RjsGcStats);
     pub fn rjs_report_extra_memory(g: *mut c_void, bytes: u64);
     /// Full GC ×2 + release free malloc pages to the OS (bmalloc scavenge).
     pub fn rjs_release_memory(g: *mut c_void);

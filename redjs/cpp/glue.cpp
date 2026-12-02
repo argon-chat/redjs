@@ -361,6 +361,102 @@ extern "C" void rjs_heap_stats(void* g, RjsHeapStats* out)
     out->globalObjectCount = vm.heap.globalObjectCount();
 }
 
+#include <wtf/RAMSize.h>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+
+struct RjsGcStats {
+    uint64_t edenCollections;
+    uint64_t fullCollections;
+    double edenMs;
+    double fullMs;
+    double lastMs;
+    uint64_t ramSize;
+};
+
+namespace {
+
+// JSC may run a collection's begin and end phases on its collector thread, so
+// every field is atomic. One collection runs at a time.
+class RjsGcObserver final : public HeapObserver {
+public:
+    void willGarbageCollect() final { m_start.store(nowMs(), std::memory_order_relaxed); }
+
+    void didGarbageCollect(CollectionScope scope) final
+    {
+        double ms = std::max(nowMs() - m_start.load(std::memory_order_relaxed), 0.0);
+        bool eden = scope == CollectionScope::Eden;
+        auto& total = eden ? m_edenMs : m_fullMs;
+        total.store(total.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
+        m_lastMs.store(ms, std::memory_order_relaxed);
+        (eden ? m_edenCount : m_fullCount).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void read(RjsGcStats* out) const
+    {
+        out->edenCollections = m_edenCount.load(std::memory_order_relaxed);
+        out->fullCollections = m_fullCount.load(std::memory_order_relaxed);
+        out->edenMs = m_edenMs.load(std::memory_order_relaxed);
+        out->fullMs = m_fullMs.load(std::memory_order_relaxed);
+        out->lastMs = m_lastMs.load(std::memory_order_relaxed);
+    }
+
+private:
+    static double nowMs() { return MonotonicTime::now().secondsSinceEpoch().milliseconds(); }
+
+    std::atomic<double> m_start { 0 };
+    std::atomic<double> m_edenMs { 0 };
+    std::atomic<double> m_fullMs { 0 };
+    std::atomic<double> m_lastMs { 0 };
+    std::atomic<uint64_t> m_edenCount { 0 };
+    std::atomic<uint64_t> m_fullCount { 0 };
+};
+
+std::mutex& gcObserversLock()
+{
+    static std::mutex* lock = new std::mutex;
+    return *lock;
+}
+
+std::unordered_map<VM*, RjsGcObserver*>& gcObservers()
+{
+    static auto* observers = new std::unordered_map<VM*, RjsGcObserver*>;
+    return *observers;
+}
+
+} // namespace
+
+// Starts (on=1) or stops (on=0) counting the collections of `g`'s VM.
+extern "C" void rjs_gc_observe(void* g, int32_t on)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    std::lock_guard guard(gcObserversLock());
+    auto& observers = gcObservers();
+    auto found = observers.find(&vm);
+    if (on && found == observers.end()) {
+        auto* observer = new RjsGcObserver;
+        vm.heap.addObserver(observer);
+        observers.emplace(&vm, observer);
+    } else if (!on && found != observers.end()) {
+        vm.heap.removeObserver(found->second);
+        delete found->second;
+        observers.erase(found);
+    }
+}
+
+extern "C" void rjs_gc_stats(void* g, RjsGcStats* out)
+{
+    VM& vm = G(g)->vm();
+    *out = {};
+    out->ramSize = WTF::ramSize();
+    std::lock_guard guard(gcObserversLock());
+    auto& observers = gcObservers();
+    if (auto found = observers.find(&vm); found != observers.end())
+        found->second->read(out);
+}
+
 extern "C" void rjs_report_extra_memory(void* g, uint64_t bytes)
 {
     VM& vm = G(g)->vm();

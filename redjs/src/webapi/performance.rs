@@ -29,6 +29,29 @@ unsafe fn time_origin(g: *mut c_void, frame: *mut c_void) -> u64 {
     get(g, bag, "timeOrigin")
 }
 
+/// Chrome's non-standard `performance.memory`, from JSC's heap. Like Chrome's,
+/// the sizes leave out ArrayBuffer stores and other memory outside the heap,
+/// which JSC counts in. JSC has no fixed heap cap; the limit is the memory it
+/// sizes the heap against.
+#[crate::host_fn]
+unsafe fn memory(g: *mut c_void, frame: *mut c_void) -> u64 {
+    if data(g, cf_this(frame)).is_none() {
+        return throw_type_error(g, "Illegal invocation");
+    }
+    let mut heap = crate::ffi::RjsHeapStats::default();
+    let mut gc = crate::ffi::RjsGcStats::default();
+    glue::rjs_heap_stats(g, &mut heap);
+    glue::rjs_gc_stats(g, &mut gc);
+    let used = heap.heap_size.saturating_sub(heap.extra_memory);
+    let total = heap.heap_capacity.saturating_sub(heap.extra_memory);
+    let result = new_object(g, UNDEF);
+    define(g, result, "usedJSHeapSize", enc_f64(used as f64), 0);
+    define(g, result, "totalJSHeapSize", enc_f64(total as f64), 0);
+    let limit = gc.ram_size.max(total);
+    define(g, result, "jsHeapSizeLimit", enc_f64(limit as f64), 0);
+    result
+}
+
 #[crate::host_fn]
 unsafe fn to_json(g: *mut c_void, frame: *mut c_void) -> u64 {
     let Some(bag) = data(g, cf_this(frame)) else {
@@ -59,7 +82,7 @@ pub unsafe fn install(g: *mut c_void, event_target_prototype: u64) {
             construct: None,
             parent_proto: event_target_prototype,
             methods: &[("now", 0, now), ("toJSON", 0, to_json)],
-            getters: &[("timeOrigin", time_origin)],
+            getters: &[("timeOrigin", time_origin), ("memory", memory)],
             accessors: &[],
         },
     );
@@ -125,6 +148,7 @@ mod tests {
         ok(&context, "performance instanceof Performance && performance instanceof EventTarget && Object.getPrototypeOf(performance) === Performance.prototype && Object.getPrototypeOf(Performance.prototype) === EventTarget.prototype && Object.getPrototypeOf(Performance) === EventTarget");
         ok(&context, "Object.prototype.toString.call(performance) === '[object Performance]' && performance.constructor === Performance");
         ok(&context, "(() => { const a = performance.now(), b = performance.now(); const json = performance.toJSON(); return Number.isFinite(a) && b >= a && json.timeOrigin === performance.timeOrigin && performance.timeOrigin > 0 && !Object.hasOwn(performance, 'now') && !Object.hasOwn(performance, 'timeOrigin'); })()");
+        ok(&context, "(() => { const m = performance.memory; return m.totalJSHeapSize > 0 && m.totalJSHeapSize >= m.usedJSHeapSize && m.jsHeapSizeLimit >= m.totalJSHeapSize; })()");
         ok(&context, "(() => { let calls = 0; const callback = () => calls++; performance.addEventListener('sk-probe', callback); performance.dispatchEvent(new Event('sk-probe')); performance.removeEventListener('sk-probe', callback); performance.dispatchEvent(new Event('sk-probe')); return calls === 1; })()");
     }
 

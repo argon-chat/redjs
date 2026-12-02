@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 pub use crate::bytecode::Bytecode;
 
 use crate::ffi;
-use crate::glue::{self, RjsAbInfo, RjsHeapStats, RjsLayout, RjsStr, RjsTaInfo};
+use crate::glue::{self, RjsAbInfo, RjsGcStats, RjsHeapStats, RjsLayout, RjsStr, RjsTaInfo};
 use crate::trampoline;
 
 static LAYOUT: OnceLock<RjsLayout> = OnceLock::new();
@@ -582,6 +582,12 @@ impl Context {
     pub fn heap_stats(&self) -> RjsHeapStats {
         let mut s = RjsHeapStats::default();
         unsafe { glue::rjs_heap_stats(self.g, &mut s) };
+        s
+    }
+
+    pub fn gc_stats(&self) -> RjsGcStats {
+        let mut s = RjsGcStats::default();
+        unsafe { glue::rjs_gc_stats(self.g, &mut s) };
         s
     }
 }
