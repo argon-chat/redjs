@@ -70,6 +70,23 @@ pub struct RjsHeapStats {
     pub global_object_count: u64,
 }
 
+/// [`RjsHeapStats`] without the global object count, which visits every live
+/// cell; cheap enough to poll. `size` and `capacity` include `extra_memory`,
+/// which includes `array_buffers`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RjsHeapUsage {
+    /// What the last collection found alive.
+    pub size: u64,
+    pub capacity: u64,
+    /// Held outside the heap by its objects.
+    pub extra_memory: u64,
+    pub array_buffers: u64,
+    /// The cells the last collection found alive.
+    pub object_count: u64,
+    pub protected_object_count: u64,
+}
+
 /// The collections of a context's heap since the context was created, and
 /// the memory JSC sizes the heap against.
 #[repr(C)]
@@ -300,6 +317,11 @@ pub unsafe extern "C" fn redjs_gc(ctx: *mut c_void, mode: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn redjs_heap_stats(ctx: *mut c_void, out: *mut RjsHeapStats) {
     glue::rjs_heap_stats(ctx, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn redjs_heap_usage(ctx: *mut c_void, out: *mut RjsHeapUsage) {
+    glue::rjs_heap_usage(ctx, out)
 }
 
 #[no_mangle]

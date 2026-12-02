@@ -13,7 +13,9 @@ use std::sync::OnceLock;
 pub use crate::bytecode::Bytecode;
 
 use crate::ffi;
-use crate::glue::{self, RjsAbInfo, RjsGcStats, RjsHeapStats, RjsLayout, RjsStr, RjsTaInfo};
+use crate::glue::{
+    self, RjsAbInfo, RjsGcStats, RjsHeapStats, RjsHeapUsage, RjsLayout, RjsStr, RjsTaInfo,
+};
 use crate::trampoline;
 
 static LAYOUT: OnceLock<RjsLayout> = OnceLock::new();
@@ -582,6 +584,13 @@ impl Context {
     pub fn heap_stats(&self) -> RjsHeapStats {
         let mut s = RjsHeapStats::default();
         unsafe { glue::rjs_heap_stats(self.g, &mut s) };
+        s
+    }
+
+    /// [`Context::heap_stats`] without the global object count; cheap enough to poll.
+    pub fn heap_usage(&self) -> RjsHeapUsage {
+        let mut s = RjsHeapUsage::default();
+        unsafe { glue::rjs_heap_usage(self.g, &mut s) };
         s
     }
 
