@@ -70,6 +70,21 @@ pub struct RjsHeapStats {
     pub global_object_count: u64,
 }
 
+/// The collections of a context's heap since the context was created, and
+/// the memory JSC sizes the heap against.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RjsGcStats {
+    pub eden_collections: u64,
+    pub full_collections: u64,
+    pub eden_ms: f64,
+    pub full_ms: f64,
+    /// The last collection of either kind; 0 before the first.
+    pub last_ms: f64,
+    /// Physical memory, or less where the OS caps the process.
+    pub ram_size: u64,
+}
+
 /// A view of a JS string's internal characters: Latin-1 bytes (`is8bit=1`)
 /// or UTF-16 code units. Valid while the string value stays alive.
 #[repr(C)]
@@ -212,6 +227,7 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
         // nothing below mistakes them for this one's (crate::context).
         crate::context::register(g);
         crate::errors::install_rejection(g);
+        glue::rjs_gc_observe(g, 1);
     }
     g
 }
@@ -227,6 +243,7 @@ pub unsafe extern "C" fn redjs_context_release(ctx: *mut c_void) {
     #[cfg(feature = "native-aot")]
     crate::aot::forget_context(ctx);
     crate::context::forget(ctx);
+    glue::rjs_gc_observe(ctx, 0);
     capi::JSGlobalContextRelease(ctx);
 }
 
@@ -283,6 +300,11 @@ pub unsafe extern "C" fn redjs_gc(ctx: *mut c_void, mode: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn redjs_heap_stats(ctx: *mut c_void, out: *mut RjsHeapStats) {
     glue::rjs_heap_stats(ctx, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn redjs_gc_stats(ctx: *mut c_void, out: *mut RjsGcStats) {
+    glue::rjs_gc_stats(ctx, out)
 }
 
 /// Tells the GC about external memory owned by JS objects (e.g. big external

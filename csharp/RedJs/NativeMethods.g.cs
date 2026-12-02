@@ -110,6 +110,9 @@ namespace RedJs.Native
         [DllImport(__DllName, EntryPoint = "redjs_heap_stats", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void redjs_heap_stats(void* ctx, RjsHeapStats* @out);
 
+        [DllImport(__DllName, EntryPoint = "redjs_gc_stats", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void redjs_gc_stats(void* ctx, RjsGcStats* @out);
+
         /// <summary>
         ///  Tells the GC about external memory owned by JS objects (e.g. big external
         ///  ArrayBuffers) so collection pressure scales with reality.
@@ -612,6 +615,13 @@ namespace RedJs.Native
         internal static extern void redjs_dom_resize(void* ctx, int width, int height, double dpr);
 
         /// <summary>
+        ///  Publishes innerWidth/innerHeight, outerWidth/outerHeight and devicePixelRatio without an event;
+        ///  `dpr` &lt;= 0 keeps the current value.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "redjs_dom_set_viewport", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void redjs_dom_set_viewport(void* _ctx, int width, int height, int outer_width, int outer_height, double dpr);
+
+        /// <summary>
         ///  Updates document.hidden/visibilityState and dispatches `visibilitychange`.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "redjs_dom_set_visibility", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -725,6 +735,27 @@ namespace RedJs.Native
         public ulong object_count;
         public ulong protected_object_count;
         public ulong global_object_count;
+    }
+
+    /// <summary>
+    ///  The collections of a context's heap since the context was created, and
+    ///  the memory JSC sizes the heap against.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct RjsGcStats
+    {
+        public ulong eden_collections;
+        public ulong full_collections;
+        public double eden_ms;
+        public double full_ms;
+        /// <summary>
+        ///  The last collection of either kind; 0 before the first.
+        /// </summary>
+        public double last_ms;
+        /// <summary>
+        ///  Physical memory, or less where the OS caps the process.
+        /// </summary>
+        public ulong ram_size;
     }
 
     /// <summary>

@@ -1514,6 +1514,7 @@ fn make_dead_host_objects(ctx: &Context, cls: *mut c_void) {
 fn gc_and_stats(ctx: &Context) {
     let s0 = ctx.heap_stats();
     assert!(s0.heap_capacity > 0);
+    let g0 = ctx.gc_stats();
 
     // protect keeps a value across GC.
     let v = ctx.string("survives");
@@ -1526,6 +1527,11 @@ fn gc_and_stats(ctx: &Context) {
 
     let s1 = ctx.heap_stats();
     assert!(s1.object_count > 0);
+    let g1 = ctx.gc_stats();
+    assert!(g1.full_collections > g0.full_collections);
+    assert!(g1.full_ms > g0.full_ms);
+    unsafe { ffi::redjs_gc(ctx.raw(), 1) };
+    assert!(ctx.gc_stats().eden_collections > g1.eden_collections);
 
     unsafe { ffi::redjs_report_extra_memory(ctx.raw(), 1024 * 1024) };
 }
