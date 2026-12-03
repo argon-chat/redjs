@@ -166,7 +166,7 @@ struct Dispatching;
 
 impl Dispatching {
     fn enter() -> Option<Dispatching> {
-        (!DISPATCHING.replace(true)).then_some(Dispatching)
+        (!DISPATCHING.replace(true)).then(|| Dispatching)
     }
 }
 

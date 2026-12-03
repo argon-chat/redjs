@@ -512,15 +512,16 @@ mod tests {
         let c = web_ctx();
         c.eval(
             "globalThis.seen = []; \
-             addEventListener('error', (e) => { seen.push(e.error.message); throw new Error('from the listener'); }); \
+             addEventListener('error', (e) => { seen.push('a:' + e.error.message); throw new Error('from a'); }); \
+             addEventListener('error', (e) => { seen.push('b:' + e.error.message); throw new Error('from b'); }); \
              setTimeout(() => { throw new Error('first'); });",
         )
         .unwrap();
         pump(&c);
-        assert_eq!(seen(&c), "first");
+        assert_eq!(seen(&c), "a:first / b:first");
         assert_eq!(
             headers(&taken(&c)),
-            vec!["Error: from the listener", "Error: first"]
+            vec!["Error: from a", "Error: from b", "Error: first"]
         );
     }
 }
