@@ -1539,14 +1539,15 @@ unsafe fn xhr_send(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         INFLIGHT.fetch_add(1, Ordering::SeqCst);
         let worker = Arc::clone(&sh);
-        let started = http::start(
-            req,
-            cancel,
+        let done = http::observed(
+            "xhr",
+            &req,
             Box::new(move |result| {
                 INFLIGHT.fetch_sub(1, Ordering::SeqCst);
                 worker.post(|i| i.done = Some(result));
             }),
         );
+        let started = http::start(req, cancel, done);
         if let Err(e) = started {
             INFLIGHT.fetch_sub(1, Ordering::SeqCst);
             sh.post(|i| i.done = Some(Err(e)));

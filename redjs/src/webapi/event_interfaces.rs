@@ -464,6 +464,21 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void, id: usize) -> u64 {
     obj
 }
 
+/// A trusted, cancelable `unhandledrejection`; `None` where this module is not installed.
+pub(crate) unsafe fn unhandled_rejection(g: *mut c_void, promise: u64, reason: u64) -> Option<u64> {
+    let s = registry().lock().unwrap().get(&(g as usize)).copied()?;
+    let obj = new_object(g, s.protos[PROMISE_REJECTION]);
+    let slots = events::init_event_slots(g, obj, js_string(g, "unhandledrejection"), UNDEF, false);
+    define(g, slots, "isTrusted", TRUE, 0);
+    define(g, slots, "cancelable", TRUE, 0);
+    let m = new_object(g, UNDEF);
+    define(g, m, IFACE_KEY, enc_f64(PROMISE_REJECTION as f64), 0);
+    define(g, m, "promise", promise, 0);
+    define(g, m, "reason", reason, 0);
+    glue::rjs_define(g, obj, s.members as *mut c_void, m, 0);
+    Some(obj)
+}
+
 pub unsafe fn install(g: *mut c_void, event_proto: u64) {
     let global = glue::rjs_global(g);
     let ui_ctor = get(g, global, "UIEvent");

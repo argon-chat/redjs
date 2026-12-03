@@ -116,6 +116,8 @@ pub mod xmlser;
 
 use core::ffi::c_void;
 
+pub use bootstrap::{set_console_hook, set_console_hook_active};
+
 use util::*;
 
 #[cfg(not(feature = "canvas"))]

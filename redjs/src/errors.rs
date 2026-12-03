@@ -80,12 +80,27 @@ thread_local! {
     static REPORTING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Reports an exception nobody caught: a timer's, rAF's or listener's goes first to HTML's `error`
+/// event at the global ([`crate::webapi::report_error::report_exception`]), and to [`funnel`] only
+/// when no listener canceled it.
+///
+/// # Safety
+/// `g` must be a live context and the caller must be on its VM thread.
+pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
+    match kind {
+        ErrKind::PumpCallback | ErrKind::Listener => {
+            crate::webapi::report_error::report_exception(g, exc, kind)
+        }
+        ErrKind::UnhandledRejection | ErrKind::Reported => funnel(g, exc, kind),
+    }
+}
+
 /// Hands `exc` to the host handler, or — when no host has registered one —
 /// writes it to stderr rather than dropping it.
 ///
 /// # Safety
 /// `g` must be a live context and the caller must be on its VM thread.
-pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
+pub(crate) unsafe fn funnel(g: *mut c_void, exc: u64, kind: ErrKind) {
     if REPORTING.with(|r| r.replace(true)) {
         return; // already inside a report on this thread
     }
@@ -182,8 +197,7 @@ unsafe fn read_string(g: *mut c_void, v: u64) -> String {
 #[crate::host_fn]
 unsafe fn on_unhandled_rejection(g: *mut c_void, cf: *mut c_void) -> u64 {
     let args = crate::api::HostArgs::new(cf);
-    let reason = args.arg(1).0;
-    report(g, reason, ErrKind::UnhandledRejection);
+    crate::webapi::report_error::report_rejection(g, args.arg(0).0, args.arg(1).0);
     // Belt and braces: whatever happened above, JSC must not resume with an
     // exception we planted. Everything on the path clears already; this makes
     // "never throws back into the VM" unconditional rather than a code review.
@@ -395,7 +409,118 @@ mod tests {
         unsafe { crate::ffi::redjs_web_install(c.raw()) };
         c.eval("requestAnimationFrame(async () => { throw new Error('frame boom'); });")
             .unwrap();
-        unsafe { crate::ffi::redjs_pump(c.raw(), 7, core::ptr::null_mut()) };
+        pump(&c);
+        pump(&c);
         assert_eq!(headers(&taken(&c)), vec!["Error: frame boom"]);
+    }
+
+    fn web_ctx() -> Context {
+        let c = crate::webapi::testing::ctx();
+        set_handler(record as *const c_void);
+        c
+    }
+
+    fn pump(c: &Context) {
+        unsafe { crate::ffi::redjs_pump(c.raw(), 7, core::ptr::null_mut()) };
+    }
+
+    fn seen(c: &Context) -> String {
+        let v = c.eval("globalThis.seen.join(' / ')").unwrap();
+        unsafe { crate::webapi::util::read_string(c.raw(), v.0) }.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_timer_throw_fires_error_with_the_error_and_reaches_the_host_unless_canceled() {
+        let c = web_ctx();
+        c.eval(
+            "globalThis.seen = []; \
+             addEventListener('error', (e) => { \
+               seen.push([e.isTrusted, e.cancelable, e.error instanceof TypeError, e.error.message].join(',')); \
+               if (e.error.message === 'kept') e.preventDefault(); \
+             }); \
+             setTimeout(() => { throw new TypeError('kept'); }); \
+             setTimeout(() => { throw new TypeError('loud'); });",
+        )
+        .unwrap();
+        pump(&c);
+        assert_eq!(seen(&c), "true,true,true,kept / true,true,true,loud");
+        assert_eq!(headers(&taken(&c)), vec!["TypeError: loud"]);
+    }
+
+    #[test]
+    fn a_listener_throw_fires_error_too() {
+        let c = web_ctx();
+        c.eval(
+            "globalThis.seen = []; \
+             onerror = (message, file, line, column, error) => { seen.push(error.message); return true; }; \
+             const t = new EventTarget(); t.addEventListener('ping', () => { throw new Error('in listener'); }); \
+             t.dispatchEvent(new Event('ping'));",
+        )
+        .unwrap();
+        assert_eq!(seen(&c), "in listener");
+        assert_eq!(taken(&c), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unhandled_rejection_fires_unhandledrejection_and_reaches_the_host_unless_canceled() {
+        let c = web_ctx();
+        c.eval(
+            "globalThis.seen = []; globalThis.p1 = Promise.reject(new Error('quiet')); \
+             globalThis.p2 = Promise.reject(new Error('loud')); \
+             addEventListener('unhandledrejection', (e) => { \
+               seen.push([e.constructor.name, e.isTrusted, e.reason.message, e.promise === p1 || e.promise === p2].join(',')); \
+               if (e.reason.message === 'quiet') e.preventDefault(); \
+             });",
+        )
+        .unwrap();
+        c.drain_microtasks();
+        assert_eq!(
+            taken(&c),
+            Vec::<String>::new(),
+            "reported before the event's task"
+        );
+        pump(&c);
+        let mut seen = seen(&c).split(" / ").map(String::from).collect::<Vec<_>>();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                "PromiseRejectionEvent,true,loud,true",
+                "PromiseRejectionEvent,true,quiet,true"
+            ]
+        );
+        assert_eq!(headers(&taken(&c)), vec!["Error: loud"]);
+    }
+
+    #[test]
+    fn a_rejection_handled_before_its_event_task_fires_nothing() {
+        let c = web_ctx();
+        c.eval(
+            "globalThis.seen = []; globalThis.p = Promise.reject(new Error('late')); \
+             addEventListener('unhandledrejection', (e) => seen.push(e.reason.message));",
+        )
+        .unwrap();
+        c.drain_microtasks();
+        c.eval("p.catch(() => {});").unwrap();
+        pump(&c);
+        assert_eq!(seen(&c), "");
+        assert_eq!(taken(&c), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_throw_in_an_error_listener_goes_to_the_host_without_another_event() {
+        let c = web_ctx();
+        c.eval(
+            "globalThis.seen = []; \
+             addEventListener('error', (e) => { seen.push(e.error.message); throw new Error('from the listener'); }); \
+             setTimeout(() => { throw new Error('first'); });",
+        )
+        .unwrap();
+        pump(&c);
+        assert_eq!(seen(&c), "first");
+        assert_eq!(
+            headers(&taken(&c)),
+            vec!["Error: from the listener", "Error: first"]
+        );
     }
 }

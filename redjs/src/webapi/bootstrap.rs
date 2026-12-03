@@ -161,17 +161,46 @@ unsafe fn format(g: *mut c_void, args: &[u64], replacer: u64) -> Result<Vec<u16>
     Ok(out)
 }
 
+static CONSOLE_HOOK: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+static CONSOLE_HOOK_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called on the JS thread with the method (`"log"`, `"warn"`, …) and the line of every console
+/// call, as printed, while [`set_console_hook_active`] is on. One per process; a second is ignored.
+pub fn set_console_hook(hook: fn(method: &str, line: &str)) {
+    let _ = CONSOLE_HOOK.set(hook);
+}
+
+/// Off spares a console call the formatting the hook alone would need.
+pub fn set_console_hook_active(active: bool) {
+    CONSOLE_HOOK_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[crate::host_fn]
 unsafe fn forward(g: *mut c_void, cf: *mut c_void) -> u64 {
     let f = crate::api::HostArgs::new(cf).callee().0;
     let capture = get_a(g, f, state(g).s_console);
     let args: Vec<_> = (0..cf_argc(cf)).map(|i| cf_arg(cf, i)).collect();
     let host = get_i(g, capture, 0);
-    if to_bool(g, host) {
+    let host_console = to_bool(g, host);
+    let hook = CONSOLE_HOOK
+        .get()
+        .filter(|_| CONSOLE_HOOK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
+    let formatted = if hook.is_some() || !host_console {
+        format(g, &args, get_i(g, capture, 3)).ok()
+    } else {
+        None
+    };
+    if let (Some(hook), Some(units)) = (hook, &formatted) {
+        if let Some(method) = read_string(g, get_i(g, capture, 1)) {
+            hook(&method, &String::from_utf16_lossy(units));
+        }
+    }
+    if host_console {
         if let Some(method) = read_string(g, get_i(g, capture, 1)) {
             let _ = invoke(g, host, &method, &args);
         }
-    } else if let Ok(units) = format(g, &args, get_i(g, capture, 3)) {
+    } else if let Some(units) = formatted {
         let _ = invoke(
             g,
             state(g).global_proxy,

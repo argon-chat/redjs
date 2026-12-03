@@ -421,6 +421,7 @@ extern "C" {
     pub fn rjs_promise_pending(g: *mut c_void) -> u64;
     pub fn rjs_promise_settle(g: *mut c_void, promise: u64, value: u64, rejected: bool);
     pub fn rjs_promise_mark_handled(g: *mut c_void, promise: u64);
+    pub fn rjs_promise_is_handled(g: *mut c_void, promise: u64) -> bool;
     pub fn rjs_promise_chain(g: *mut c_void, value: u64, fulfilled: u64, rejected: u64) -> u64;
     pub fn rjs_promise_info(
         g: *mut c_void,

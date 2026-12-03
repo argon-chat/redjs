@@ -2,11 +2,13 @@
 //! host's error handler, like an uncaught one.
 
 use core::ffi::c_void;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::events;
 use super::util::*;
+use crate::errors::ErrKind;
 use crate::glue;
 
 struct Classes {
@@ -154,9 +156,33 @@ unsafe fn number_prop(g: *mut c_void, obj: u64, key: &str) -> u32 {
         .map_or(0, |n| n as u32)
 }
 
+thread_local! {
+    /// HTML's "error reporting mode": what is thrown while an `error` or `unhandledrejection` event
+    /// is dispatched goes to the host without another event.
+    static DISPATCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Dispatching;
+
+impl Dispatching {
+    fn enter() -> Option<Dispatching> {
+        (!DISPATCHING.replace(true)).then_some(Dispatching)
+    }
+}
+
+impl Drop for Dispatching {
+    fn drop(&mut self) {
+        DISPATCHING.set(false);
+    }
+}
+
 /// Fires a cancelable `error` at the global (`onerror` called with HTML's five arguments, `true`
-/// cancels) and reports the exception unless something canceled it.
-pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64) {
+/// cancels) and hands the exception to the host unless something canceled it.
+pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
+    let installed = registry().lock().unwrap().get(&(g as usize)).copied();
+    let (Some(own), Some(guard)) = (installed, Dispatching::enter()) else {
+        return crate::errors::funnel(g, exc, kind);
+    };
     let (header, _) = crate::errors::describe(g, exc);
     let message = format!("Uncaught {header}");
     let (filename, lineno, colno) = if is_cell(exc) {
@@ -168,7 +194,7 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64) {
     } else {
         (String::new(), 0, 0)
     };
-    let ev = new_object(g, classes(g).error_event.proto);
+    let ev = new_object(g, own.error_event.proto);
     events::init_event(g, ev, js_string(g, "error"), UNDEF, false);
     if let Some(s) = slots(g, ev) {
         define(g, s, "isTrusted", TRUE, 0);
@@ -194,11 +220,49 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64) {
         ];
         match call(g, handler, global, &args) {
             Ok(r) => canceled |= r == TRUE,
-            Err(e) => crate::errors::report(g, e, crate::errors::ErrKind::Listener),
+            Err(e) => crate::errors::funnel(g, e, ErrKind::Listener),
         }
     }
+    drop(guard);
     if !canceled {
-        crate::errors::report(g, exc, crate::errors::ErrKind::Reported);
+        crate::errors::funnel(g, exc, kind);
+    }
+}
+
+/// HTML's "notify about rejected promises": a task later, a cancelable `unhandledrejection` at the
+/// global, then the host unless something canceled it. Without the web API or a scheduler, the
+/// host at once.
+pub(crate) unsafe fn report_rejection(g: *mut c_void, promise: u64, reason: u64) {
+    let installed = registry().lock().unwrap().contains_key(&(g as usize));
+    if !installed || !crate::web::has_scheduler(g) {
+        return crate::errors::funnel(g, reason, ErrKind::UnhandledRejection);
+    }
+    crate::ffi::redjs_protect(g, promise);
+    crate::ffi::redjs_protect(g, reason);
+    crate::web::schedule_native(
+        g,
+        0.0,
+        Box::new(move |g| unsafe {
+            notify_rejection(g, promise, reason);
+            crate::ffi::redjs_unprotect(g, promise);
+            crate::ffi::redjs_unprotect(g, reason);
+        }),
+    );
+}
+
+unsafe fn notify_rejection(g: *mut c_void, promise: u64, reason: u64) {
+    // HTML: a handler attached before this task ran makes the rejection handled after all.
+    if glue::rjs_promise_is_handled(g, promise) {
+        return;
+    }
+    let event = super::event_interfaces::unhandled_rejection(g, promise, reason);
+    let (Some(event), Some(guard)) = (event, Dispatching::enter()) else {
+        return crate::errors::funnel(g, reason, ErrKind::UnhandledRejection);
+    };
+    let canceled = !events::dispatch(g, glue::rjs_global(g), event);
+    drop(guard);
+    if !canceled {
+        crate::errors::funnel(g, reason, ErrKind::UnhandledRejection);
     }
 }
 
@@ -210,7 +274,7 @@ unsafe fn report_error(g: *mut c_void, cf: *mut c_void) -> u64 {
             "Failed to execute 'reportError': 1 argument required, but only 0 present.",
         );
     }
-    report_exception(g, cf_arg(cf, 0));
+    report_exception(g, cf_arg(cf, 0), ErrKind::Reported);
     UNDEF
 }
 

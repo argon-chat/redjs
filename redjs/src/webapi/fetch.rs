@@ -773,9 +773,9 @@ unsafe fn fetch_network(g: *mut c_void, plan: Plan) -> u64 {
     INFLIGHT.fetch_add(1, Ordering::SeqCst);
     // The transport calls this once, on a network thread (a task on the
     // pooled runtime with `net-h2`, a worker thread without).
-    let started = http::start(
-        req,
-        (*cancel).clone(),
+    let done = http::observed(
+        "fetch",
+        &req,
         Box::new(move |result| {
             let delivery = Delivery {
                 resolve,
@@ -799,6 +799,7 @@ unsafe fn fetch_network(g: *mut c_void, plan: Plan) -> u64 {
             );
         }),
     );
+    let started = http::start(req, (*cancel).clone(), done);
 
     if let Err(e) = started {
         INFLIGHT.fetch_sub(1, Ordering::SeqCst);

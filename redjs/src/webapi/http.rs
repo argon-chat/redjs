@@ -1111,6 +1111,42 @@ impl<'a> Hops<'a> {
 /// What [`start`] calls with the outcome, exactly once, on a network thread.
 pub type Done = Box<dyn FnOnce(Result<Response, HttpError>) + Send + 'static>;
 
+/// What [`set_exchange_hook`] is told of a script's `fetch` or XMLHttpRequest that went to the network.
+pub struct Exchange<'a> {
+    /// `"fetch"` or `"xhr"`.
+    pub api: &'static str,
+    pub method: &'a str,
+    pub url: &'a str,
+    /// 0 when the request failed without a response.
+    pub status: u16,
+    pub duration: Duration,
+}
+
+static EXCHANGE_HOOK: std::sync::OnceLock<fn(&Exchange<'_>)> = std::sync::OnceLock::new();
+
+/// Called on a network thread as each exchange ends. One per process; a second is ignored.
+pub fn set_exchange_hook(hook: fn(&Exchange<'_>)) {
+    let _ = EXCHANGE_HOOK.set(hook);
+}
+
+/// `done`, with the exchange hook told first.
+pub(crate) fn observed(api: &'static str, req: &Request, done: Done) -> Done {
+    let Some(&hook) = EXCHANGE_HOOK.get() else {
+        return done;
+    };
+    let (method, url, started) = (req.method.clone(), req.url.clone(), Instant::now());
+    Box::new(move |result| {
+        hook(&Exchange {
+            api,
+            method: &method,
+            url: &url,
+            status: result.as_ref().map_or(0, |r| r.status),
+            duration: started.elapsed(),
+        });
+        done(result)
+    })
+}
+
 /// Starts `req` off the calling thread; `done` receives the outcome. This is
 /// `fetch`'s entry point: with `net-h2` the request is a task on the network
 /// runtime (no thread of its own), otherwise a worker thread runs [`send`].

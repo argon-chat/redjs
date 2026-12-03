@@ -1451,6 +1451,13 @@ extern "C" void rjs_promise_mark_handled(void* g, uint64_t promise)
     uncheckedDowncast<JSPromise>(JSValue::decode(promise))->markAsHandled();
 }
 
+extern "C" bool rjs_promise_is_handled(void* g, uint64_t promise)
+{
+    RjsLock lock(G(g)->vm());
+    auto* p = dynamicDowncast<JSPromise>(JSValue::decode(promise));
+    return p && p->isHandled();
+}
+
 // WebIDL's promise reactions use the realm intrinsics, even when the app patches Promise.prototype.
 extern "C" uint64_t rjs_promise_chain(void* g, uint64_t value, uint64_t fulfilled, uint64_t rejected)
 {
