@@ -34,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_set>
+#include <vector>
 #include <utility>
 #if defined(_WIN32)
 #include <windows.h>
@@ -393,8 +394,51 @@ std::span<const uint8_t> mappedMachOImage(const void* address)
 }
 #endif
 
+// The engine tells an image's data from heap storage by one range of addresses, which the first
+// image sets to itself. Further images have to lie in it, so before any context exists the range
+// grows over the modules that hold them, and what is free between those modules is reserved for
+// the life of the process: nothing but mapped modules is ever in the range.
+std::span<const uint8_t> storageOfImages;
+#if defined(_WIN32)
+std::span<const uint8_t> moduleSpanOf(const uint8_t* address)
+{
+    const uint8_t* base = moduleBaseOf(address);
+    if (!base)
+        return { };
+    auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    return { base, headers->OptionalHeader.SizeOfImage };
+}
+bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, std::vector<std::span<const uint8_t>>& reserved)
+{
+    constexpr uintptr_t granule = 65536;
+    for (const uint8_t* at = from; at < to;) {
+        MEMORY_BASIC_INFORMATION region;
+        if (!VirtualQuery(at, &region, sizeof(region)))
+            return false;
+        const uint8_t* end = std::min(static_cast<const uint8_t*>(region.BaseAddress) + region.RegionSize, to);
+        if (region.State == MEM_FREE) {
+            // What is left of a granule after a module cannot be allocated by anyone.
+            auto* start = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(at) + granule - 1) & ~(granule - 1));
+            if (start < end) {
+                if (!VirtualAlloc(start, end - start, MEM_RESERVE, PAGE_NOACCESS))
+                    return false;
+                reserved.push_back({ start, static_cast<size_t>(end - start) });
+            }
+        } else if (region.Type != MEM_IMAGE) {
+            bool ours = false;
+            for (auto range : reserved)
+                ours |= at >= range.data() && end <= range.data() + range.size();
+            if (!ours)
+                return false;
+        }
+        at = end;
+    }
+    return true;
+}
+#endif
+
 #if defined(_WIN32) || defined(__APPLE__)
-AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const std::array<uint8_t, 16>& identity)
+AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const std::array<uint8_t, 16>& identity, bool further)
 {
     using AOT::Wire::ImageVerdict;
     static Lock lock;
@@ -403,6 +447,9 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
         AOT::Image::setCurrentOfThread(image);
         return ImageVerdict::Accepted;
     }
+    if (further && (bytes.data() < storageOfImages.data() || bytes.size() > storageOfImages.size()
+        || static_cast<size_t>(bytes.data() - storageOfImages.data()) > storageOfImages.size() - bytes.size()))
+        return ImageVerdict::OutsideItsSegments;
     if (auto verdict = AOT::Image::check(bytes, identity); verdict != ImageVerdict::Accepted)
         return verdict;
     const auto& header = *reinterpret_cast<const AOT::ImageHeader*>(bytes.data());
@@ -413,7 +460,7 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
 #if defined(_WIN32)
     const uint8_t* base = moduleBaseOf(bytes.data());
     size_t endOfExecutedPart = header.codeOffset + header.executableSize;
-    if (!base || base == reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr))
+    if (!base || (!further && base == reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)))
         || moduleBaseOf(bytes.data() + header.size - 1) != base
         || !liesInOneSectionOf(base, bytes.first(header.codeOffset), false)
         || !liesInOneSectionOf(base, executed, true)
@@ -453,7 +500,7 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
 #endif
 // Without a file, the image must already lie in the sections of the executable's own module, or
 // with `inModule` in those of a module the host loaded.
-AOT::Wire::ImageVerdict useImageAt(std::span<const uint8_t> imageBytes, std::optional<AOT::ImageFile> file, const uint8_t* identity, uint32_t rawProfile, bool inModule = false)
+AOT::Wire::ImageVerdict useImageAt(std::span<const uint8_t> imageBytes, std::optional<AOT::ImageFile> file, const uint8_t* identity, uint32_t rawProfile, bool inModule = false, bool further = false)
 {
     using AOT::Wire::ImageVerdict;
     auto initialized = initializeForImage(rawProfile);
@@ -469,7 +516,7 @@ AOT::Wire::ImageVerdict useImageAt(std::span<const uint8_t> imageBytes, std::opt
     if (!header.options.useWideReferences() && !MarkedBlockCage::require())
         return ImageVerdict::NeedsCellCage;
 #if defined(_WIN32) || defined(__APPLE__)
-    auto verdict = inModule ? useImageInModule(imageBytes, expected) : AOT::useImage(imageBytes, file, expected);
+    auto verdict = inModule ? useImageInModule(imageBytes, expected, further) : AOT::useImage(imageBytes, file, expected);
 #else
     if (inModule)
         return ImageVerdict::Unsupported;
@@ -588,6 +635,86 @@ extern "C" uint32_t rjs_aot_load_module_with_profile(const uint8_t* bytes, size_
     if (verdict == AOT::Wire::ImageVerdict::Accepted)
         initialImageView = bytes;
     return static_cast<uint32_t>(verdict);
+}
+
+// Makes room for the images of `count` modules the host has loaded, next to the image this thread
+// runs. Called once, before any context exists. `admitted[i]` says whether image `i` can be loaded
+// later; one is refused when anything but modules lies between it and the first image.
+extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, const size_t* lengths, size_t count, uint8_t* admitted)
+{
+    for (size_t index = 0; index < count; ++index)
+        admitted[index] = 0;
+#if defined(_WIN32)
+    if (!imageActive || contextWasCreated.load(std::memory_order_acquire) || !storageOfImages.empty() || !initialImageView)
+        return 0;
+    auto first = moduleSpanOf(static_cast<const uint8_t*>(initialImageView));
+    if (first.empty())
+        return 0;
+    const uint8_t* low = first.data();
+    const uint8_t* high = first.data() + first.size();
+    std::vector<std::pair<std::span<const uint8_t>, size_t>> modules;
+    for (size_t index = 0; index < count; ++index) {
+        auto module = images[index] ? moduleSpanOf(images[index]) : std::span<const uint8_t> { };
+        if (!module.empty() && moduleBaseOf(images[index] + lengths[index] - 1) == module.data())
+            modules.push_back({ module, index });
+    }
+    // Nearest first, so a module that cannot be reached costs only those beyond it.
+    std::sort(modules.begin(), modules.end(), [&](const auto& a, const auto& b) {
+        auto distance = [&](std::span<const uint8_t> module) {
+            return module.data() < low ? static_cast<size_t>(low - module.data()) : static_cast<size_t>(module.data() - low);
+        };
+        return distance(a.first) < distance(b.first);
+    });
+    std::vector<std::span<const uint8_t>> reserved;
+    size_t admittedCount = 0;
+    for (const auto& [module, index] : modules) {
+        const uint8_t* start = module.data();
+        const uint8_t* end = start + module.size();
+        if ((start < low && !holdsOnlyModules(end, low, reserved)) || (end > high && !holdsOnlyModules(high, start, reserved)))
+            continue;
+        low = std::min(low, start);
+        high = std::max(high, end);
+        admitted[index] = 1;
+        ++admittedCount;
+    }
+    storageOfImages = { low, static_cast<size_t>(high - low) };
+    JSCellButterfly::setStorageOutsideHeap(storageOfImages);
+    return admittedCount;
+#else
+    UNUSED_PARAM(images);
+    UNUSED_PARAM(lengths);
+    return 0;
+#endif
+}
+
+// One of the admitted images, for the calling thread: the contexts this thread makes afterwards
+// run it, and those of other threads keep theirs.
+extern "C" uint32_t rjs_aot_load_further_on_thread(const uint8_t* bytes, size_t length, const uint8_t* identity)
+{
+    using AOT::Wire::ImageVerdict;
+#if defined(_WIN32)
+    auto profile = initializedMemoryProfile.load(std::memory_order_acquire);
+    if (profile == noMemoryProfile || compilerInitialized.load(std::memory_order_acquire) || imageActive)
+        return static_cast<uint32_t>(ImageVerdict::OptionsConflict);
+    if (!bytes || !length || !identity)
+        return static_cast<uint32_t>(ImageVerdict::CannotReadExecutable);
+    auto verdict = useImageAt({ bytes, length }, std::nullopt, identity, profile, true, true);
+    if (verdict == ImageVerdict::Accepted)
+        initialImageView = bytes;
+    return static_cast<uint32_t>(verdict);
+#else
+    UNUSED_PARAM(bytes);
+    UNUSED_PARAM(length);
+    UNUSED_PARAM(identity);
+    return static_cast<uint32_t>(ImageVerdict::Unsupported);
+#endif
+}
+
+// For a thread whose contexts run no image, in a process that has one.
+extern "C" void rjs_aot_use_no_image_on_thread()
+{
+    if (!imageActive && AOT::Image::isRegistered())
+        AOT::Image::disableOnThisThread();
 }
 
 extern "C" uint32_t rjs_aot_load_handle_with_profile(intptr_t rawFile, const uint8_t* identity, uint32_t rawProfile)
