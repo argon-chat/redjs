@@ -847,7 +847,8 @@ pub unsafe extern "C" fn redjs_exception_pending(ctx: *mut c_void, out: *mut u64
 /// Creates an ArrayBuffer VIEWING host memory (zero copy). `dealloc(bytes,
 /// dealloc_ctx)` fires when the buffer is GC'd or detached; pass null to keep
 /// ownership on the host (the JS side must then be detached before the memory
-/// dies — see `redjs_arraybuffer_detach`).
+/// dies — see `redjs_arraybuffer_detach`). Transferring it (`postMessage`,
+/// `structuredClone`) copies the bytes and detaches it.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_arraybuffer_external(
     ctx: *mut c_void,

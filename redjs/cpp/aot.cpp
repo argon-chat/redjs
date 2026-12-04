@@ -397,8 +397,15 @@ std::span<const uint8_t> mappedMachOImage(const void* address)
 // The engine tells an image's data from heap storage by one range of addresses, which the first
 // image sets to itself. Further images have to lie in it, so before any context exists the range
 // grows over the modules that hold them, and what is free between those modules is reserved for
-// the life of the process: nothing but mapped modules is ever in the range.
+// the life of the process. Every module in the range is pinned: nothing but mapped modules and
+// those reservations is ever in it, so heap storage never is.
 std::span<const uint8_t> storageOfImages;
+struct AdmissionReport {
+    size_t foreignModulesPinned;
+    size_t regionsReserved;
+    size_t bytesReserved;
+};
+AdmissionReport lastAdmission { };
 #if defined(_WIN32)
 std::span<const uint8_t> moduleSpanOf(const uint8_t* address)
 {
@@ -408,7 +415,28 @@ std::span<const uint8_t> moduleSpanOf(const uint8_t* address)
     auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
     return { base, headers->OptionalHeader.SizeOfImage };
 }
-bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, std::vector<std::span<const uint8_t>>& reserved)
+bool pinModule(const uint8_t* base)
+{
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(base), &module)
+        && reinterpret_cast<const uint8_t*>(module) == base;
+}
+// What lies between two modules that are to share the range.
+struct Gap {
+    std::vector<uint8_t*> reserved;
+    std::vector<size_t> reservedSizes;
+    std::vector<const uint8_t*> foreignModules;
+    void release()
+    {
+        for (auto* start : reserved)
+            VirtualFree(start, 0, MEM_RELEASE);
+        reserved.clear();
+        reservedSizes.clear();
+    }
+};
+// [from, to) holds only modules the loader tracks and free space, which is reserved. `known` are the
+// modules already in the range; the others found are listed in `gap` to be pinned.
+bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, const std::vector<const uint8_t*>& known, Gap& gap)
 {
     constexpr uintptr_t granule = 65536;
     for (const uint8_t* at = from; at < to;) {
@@ -420,17 +448,24 @@ bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, std::vector<std::s
             // What is left of a granule after a module cannot be allocated by anyone.
             auto* start = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(at) + granule - 1) & ~(granule - 1));
             if (start < end) {
-                if (!VirtualAlloc(start, end - start, MEM_RESERVE, PAGE_NOACCESS))
+                auto* reservation = static_cast<uint8_t*>(VirtualAlloc(start, end - start, MEM_RESERVE, PAGE_NOACCESS));
+                if (!reservation)
                     return false;
-                reserved.push_back({ start, static_cast<size_t>(end - start) });
+                gap.reserved.push_back(reservation);
+                gap.reservedSizes.push_back(static_cast<size_t>(end - start));
             }
-        } else if (region.Type != MEM_IMAGE) {
-            bool ours = false;
-            for (auto range : reserved)
-                ours |= at >= range.data() && end <= range.data() + range.size();
-            if (!ours)
-                return false;
-        }
+        } else if (region.Type == MEM_IMAGE) {
+            auto* base = static_cast<const uint8_t*>(region.AllocationBase);
+            if (std::find(known.begin(), known.end(), base) == known.end()) {
+                // A section mapped as an image that the loader does not track can be unmapped at any
+                // time, and so can a module that is not pinned.
+                if (moduleBaseOf(at) != base)
+                    return false;
+                if (std::find(gap.foreignModules.begin(), gap.foreignModules.end(), base) == gap.foreignModules.end())
+                    gap.foreignModules.push_back(base);
+            }
+        } else
+            return false;
         at = end;
     }
     return true;
@@ -665,18 +700,43 @@ extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, con
         };
         return distance(a.first) < distance(b.first);
     });
-    std::vector<std::span<const uint8_t>> reserved;
+    std::vector<const uint8_t*> known { first.data() };
+    AdmissionReport report { };
     size_t admittedCount = 0;
     for (const auto& [module, index] : modules) {
         const uint8_t* start = module.data();
         const uint8_t* end = start + module.size();
-        if ((start < low && !holdsOnlyModules(end, low, reserved)) || (end > high && !holdsOnlyModules(high, start, reserved)))
+        bool inRange = std::find(known.begin(), known.end(), start) != known.end();
+        Gap gap;
+        bool fits = inRange
+            || ((start >= low || holdsOnlyModules(end, low, known, gap)) && (end <= high || holdsOnlyModules(high, start, known, gap)));
+        if (fits && !inRange) {
+            fits = pinModule(start);
+            for (auto* foreign : gap.foreignModules)
+                fits = fits && pinModule(foreign);
+        }
+        if (!fits) {
+            gap.release();
             continue;
+        }
+        if (!inRange) {
+            if (known.size() == 1 && !pinModule(first.data())) {
+                gap.release();
+                continue;
+            }
+            known.push_back(start);
+            known.insert(known.end(), gap.foreignModules.begin(), gap.foreignModules.end());
+            report.foreignModulesPinned += gap.foreignModules.size();
+            report.regionsReserved += gap.reserved.size();
+            for (size_t size : gap.reservedSizes)
+                report.bytesReserved += size;
+        }
         low = std::min(low, start);
         high = std::max(high, end);
         admitted[index] = 1;
         ++admittedCount;
     }
+    lastAdmission = report;
     storageOfImages = { low, static_cast<size_t>(high - low) };
     JSCellButterfly::setStorageOutsideHeap(storageOfImages);
     return admittedCount;
@@ -685,6 +745,14 @@ extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, con
     UNUSED_PARAM(lengths);
     return 0;
 #endif
+}
+
+// What the last rjs_aot_admit_further_images added to the range besides the admitted modules.
+extern "C" void rjs_aot_admission_report(size_t* foreignModulesPinned, size_t* regionsReserved, size_t* bytesReserved)
+{
+    *foreignModulesPinned = lastAdmission.foreignModulesPinned;
+    *regionsReserved = lastAdmission.regionsReserved;
+    *bytesReserved = lastAdmission.bytesReserved;
 }
 
 // One of the admitted images, for the calling thread: the contexts this thread makes afterwards

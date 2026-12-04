@@ -594,6 +594,71 @@ pub unsafe fn call(g: *mut c_void, f: u64, this: u64, args: &[u64]) -> Result<u6
     }
 }
 
+/// `Object.freeze(obj)` with the realm's own `Object`.
+pub unsafe fn freeze(g: *mut c_void, obj: u64) {
+    let object = get(g, glue::rjs_global(g), "Object");
+    let _ = call(g, get(g, object, "freeze"), object, &[obj]);
+}
+
+/// A frozen array of `items` (WebIDL `FrozenArray`).
+pub unsafe fn frozen_array(g: *mut c_void, items: &[u64]) -> u64 {
+    let arr = new_array(g);
+    for (i, &v) in items.iter().enumerate() {
+        set_i(g, arr, i as u32, v);
+    }
+    freeze(g, arr);
+    arr
+}
+
+/// The event handler attribute `name` kept in `bag`: the object stored there, else `null`.
+pub unsafe fn handler_in(g: *mut c_void, bag: u64, name: &str) -> u64 {
+    let v = if is_cell(bag) {
+        get(g, bag, name)
+    } else {
+        NULL
+    };
+    if is_cell(v) && glue::rjs_kind(g, v) >= 8 {
+        v
+    } else {
+        NULL
+    }
+}
+
+/// Stores `v` as the event handler attribute `name` in `bag`; anything but an object is `null`.
+pub unsafe fn set_handler_in(g: *mut c_void, bag: u64, name: &str, v: u64) {
+    if is_cell(bag) {
+        let v = if is_cell(v) && glue::rjs_kind(g, v) >= 8 {
+            v
+        } else {
+            NULL
+        };
+        define(g, bag, name, v, 0);
+    }
+}
+
+/// Same origin: scheme, host and effective port. A URL without a host has an opaque origin and is
+/// same-origin with nothing.
+pub fn same_origin(a: &::url::Url, b: &::url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host().is_some()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// `location.origin` of `g`'s global; `""` when it has none.
+pub unsafe fn location_origin(g: *mut c_void) -> String {
+    let loc = get(g, glue::rjs_global(g), "location");
+    if !is_cell(loc) {
+        return String::new();
+    }
+    let o = get(g, loc, "origin");
+    if glue::rjs_kind(g, o) == 5 {
+        read_string(g, o).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 /// Throws a TypeError into the VM; returns undefined (host-fn return value).
 pub unsafe fn throw_type_error(g: *mut c_void, msg: &str) -> u64 {
     let m: Vec<u16> = msg.encode_utf16().collect();

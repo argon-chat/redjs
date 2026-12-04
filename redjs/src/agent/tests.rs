@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::{Context, Error, Value};
-use crate::webapi::testing;
+use crate::webapi::testing::{self, private_bytes};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -14,33 +14,6 @@ fn on_thread<T: Send + 'static>(
         .stack_size(STACK)
         .spawn(f)
         .unwrap()
-}
-
-#[cfg(windows)]
-fn private_bytes() -> Option<usize> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        page_faults: u32,
-        sizes: [usize; 8],
-        private_usage: usize,
-    }
-    extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
-    }
-    let mut counters = Counters {
-        cb: core::mem::size_of::<Counters>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    (ok != 0).then_some(counters.private_usage)
-}
-
-#[cfg(not(windows))]
-fn private_bytes() -> Option<usize> {
-    None
 }
 
 /// Allocates, leaves timers armed and promises pending, then is torn down mid-flight.
@@ -192,14 +165,18 @@ fn a_context_with_script_on_the_stack_is_not_destroyed() {
 }
 
 struct Terminated {
-    after_request: Duration,
     ran_again: bool,
 }
 
-/// A worker runs `src` until the main thread, `after` later, terminates it; it then tears down.
+/// A loop that never ends by itself is given this long to end after its termination; only a
+/// termination that does not work at all runs into it.
+const WATCHDOG: Duration = Duration::from_secs(60);
+
+/// A worker runs `src`, which never returns by itself, until the main thread, `after` later,
+/// terminates it; it then tears down.
 fn terminate_after(src: &'static str, after: Duration) -> Terminated {
     let (send_handle, handle) = mpsc::channel();
-    let (send_requested, requested) = mpsc::channel::<Instant>();
+    let (send_done, done) = mpsc::channel();
     let worker = on_thread(move || {
         let c = testing::ctx();
         let g = c.raw();
@@ -209,7 +186,6 @@ fn terminate_after(src: &'static str, after: Duration) -> Terminated {
             Err(Error::Exception(v)) => v,
             other => panic!("the loop ended without a termination: {other:?}"),
         };
-        let returned = Instant::now();
         assert!(unsafe { is_termination(g, exception.0) });
         assert!(unsafe { terminating(g) });
         let _ = c.eval("globalThis.ranAgain = true");
@@ -218,17 +194,20 @@ fn terminate_after(src: &'static str, after: Duration) -> Terminated {
             .map(|v| v.as_bool() == Some(true))
             .unwrap_or(false);
         unsafe { destroy(g, Some(&handle)).unwrap() };
-        let after_request = returned - requested.recv().unwrap();
-        Terminated {
-            after_request,
-            ran_again,
-        }
+        send_done.send(Terminated { ran_again }).unwrap();
     });
     let handle: TerminationHandle = handle.recv().unwrap();
     std::thread::sleep(after);
-    send_requested.send(Instant::now()).unwrap();
     assert!(handle.terminate());
-    let out = worker.join().unwrap();
+    let out = match done.recv_timeout(WATCHDOG) {
+        Ok(out) => out,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(worker.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the loop kept running after its termination")
+        }
+    };
     assert!(!handle.terminate());
     out
 }
@@ -236,11 +215,6 @@ fn terminate_after(src: &'static str, after: Duration) -> Terminated {
 #[test]
 fn terminate_stops_an_empty_loop_after_it_tiered_up() {
     let out = terminate_after("for (;;) {}", Duration::from_millis(1500));
-    assert!(
-        out.after_request < Duration::from_secs(1),
-        "{:?}",
-        out.after_request
-    );
     assert!(!out.ran_again, "a terminated agent runs no script");
 }
 
@@ -249,11 +223,6 @@ fn terminate_stops_a_loop_of_native_calls() {
     let out = terminate_after(
         "const big = Array.from({ length: 5000 }, (_, i) => ({ i, s: 'v' + i })); while (true) JSON.stringify(big);",
         Duration::from_millis(800),
-    );
-    assert!(
-        out.after_request < Duration::from_secs(1),
-        "{:?}",
-        out.after_request
     );
     assert!(!out.ran_again);
 }

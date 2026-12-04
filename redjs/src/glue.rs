@@ -119,6 +119,10 @@ pub mod brand {
     pub const F_RESIZABLE: u32 = 2;
     pub const F_LENGTH_TRACKING: u32 = 4;
     pub const F_REDJS_SLOT: u32 = 8;
+    /// ArrayBuffer: cannot be detached (a WebAssembly memory's).
+    pub const F_NOT_DETACHABLE: u32 = 16;
+    /// ArrayBuffer: its contents can move to another VM without a copy.
+    pub const F_MOVABLE: u32 = 32;
 }
 
 /// `rjs_init`. With the engine in its own DLL (`REDJS_ENGINE_DLL`, build.rs),
@@ -172,6 +176,7 @@ extern "C" {
         out: *mut u64,
     ) -> i32;
     pub fn rjs_bytecode_free(handle: *mut c_void);
+    pub fn rjs_parses_only_as_module(g: *mut c_void, src: *const u8, len: usize) -> i32;
     #[cfg(feature = "native-aot")]
     pub fn rjs_aot_load_handle_with_profile(file: isize, identity: *const u8, profile: u32) -> u32;
     #[cfg(feature = "native-aot")]
@@ -255,6 +260,7 @@ extern "C" {
         out: *mut u64,
     ) -> i32;
     pub fn rjs_gc(g: *mut c_void, mode: i32);
+    pub fn rjs_marked_by_last_collection(g: *mut c_void, v: u64) -> i32;
     pub fn rjs_heap_stats(g: *mut c_void, out: *mut RjsHeapStats);
     /// rjs_heap_stats without the global object count; cheap enough to poll.
     pub fn rjs_heap_usage(g: *mut c_void, out: *mut RjsHeapUsage);

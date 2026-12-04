@@ -550,8 +550,7 @@ unsafe fn get_languages(g: *mut c_void, cf: *mut c_void) -> u64 {
     for (i, tag) in languages().iter().enumerate() {
         set_i(g, arr, i as u32, js_string(g, tag));
     }
-    let object = get(g, glue::rjs_global(g), "Object");
-    let _ = call(g, get(g, object, "freeze"), object, &[arr]);
+    freeze(g, arr);
     glue::rjs_define(g, nav, s_array, arr, 2);
     glue::rjs_define(g, nav, s_epoch, epoch, 2);
     arr
@@ -770,8 +769,7 @@ macro_rules! ua_check {
 unsafe fn ua_brands(g: *mut c_void, cf: *mut c_void) -> u64 {
     ua_check!(g, cf);
     let arr = parse_json(g, &brands_json(false));
-    let object = get(g, glue::rjs_global(g), "Object");
-    let _ = call(g, get(g, object, "freeze"), object, &[arr]);
+    freeze(g, arr);
     arr
 }
 

@@ -1225,17 +1225,6 @@ unsafe fn me_ports(g: *mut c_void, cf: *mut c_void) -> u64 {
     }
 }
 
-/// A frozen array of `items` (WebIDL `FrozenArray`).
-unsafe fn frozen_array(g: *mut c_void, items: &[u64]) -> u64 {
-    let arr = new_array(g);
-    for (i, &v) in items.iter().enumerate() {
-        set_i(g, arr, i as u32, v);
-    }
-    let object = get(g, state(g).global_proxy, "Object");
-    let _ = call(g, get(g, object, "freeze"), object, &[arr]);
-    arr
-}
-
 unsafe fn init_message_event(g: *mut c_void, obj: u64, ty: u64, init: u64) {
     events::init_event(g, obj, ty, init, false);
     let Some(s) = slots(g, obj) else { return };

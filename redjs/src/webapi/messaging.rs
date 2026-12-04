@@ -12,7 +12,7 @@
 //! queues a task at the owner and wakes it.
 
 use core::ffi::c_void;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -77,10 +77,17 @@ impl PortCore {
         (a, b)
     }
 
-    /// Queues `message` at the entangled port; dropped when there is none.
+    /// Queues `message` at the entangled port; dropped when there is none, and when it carries a
+    /// port that only a delivery at the entangled port could ever release (it would wait forever).
     pub fn post(&self, message: Serialized) {
         let peer = self.lock().peer.upgrade();
         let Some(peer) = peer else { return };
+        let carried = carried_ports(&message);
+        let _transit =
+            (!carried.is_empty()).then(|| transit().lock().unwrap_or_else(|p| p.into_inner()));
+        if !carried.is_empty() && reaches(&carried, &peer) {
+            return;
+        }
         let notify = {
             let mut p = peer.lock();
             if p.closed {
@@ -96,15 +103,45 @@ impl PortCore {
 
     /// Disentangles both ends; nothing more arrives here. What the other end already has stays.
     pub fn close(&self) {
-        let (peer, dropped) = {
+        let (peer, dropped, owner) = {
             let mut i = self.lock();
             i.closed = true;
-            (core::mem::take(&mut i.peer), core::mem::take(&mut i.queue))
+            (
+                core::mem::take(&mut i.peer),
+                core::mem::take(&mut i.queue),
+                i.owner,
+            )
         };
         drop(dropped);
         if let Some(peer) = peer.upgrade() {
-            peer.lock().peer = Weak::new();
+            peer.peer_gone();
         }
+        if let Some(owner) = owner {
+            retire_later(owner, self.id);
+        }
+    }
+
+    /// The entangled port was closed or dropped: once what is queued here is delivered, the
+    /// object this port is bound to no longer needs to be kept.
+    fn peer_gone(&self) {
+        let owner = {
+            let mut i = self.lock();
+            i.peer = Weak::new();
+            i.owner
+        };
+        if let Some(owner) = owner {
+            retire_later(owner, self.id);
+        }
+    }
+
+    /// Nothing can arrive here any more and nothing waits to be delivered.
+    fn finished(&self) -> bool {
+        let i = self.lock();
+        i.closed || (i.peer.strong_count() == 0 && i.queue.is_empty())
+    }
+
+    fn peer(&self) -> Option<Arc<PortCore>> {
+        self.lock().peer.upgrade()
     }
 
     /// Starts delivery to the owner, of what is queued too.
@@ -131,6 +168,53 @@ impl PortCore {
     }
 }
 
+impl Drop for PortCore {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
+        let peer = core::mem::take(&mut inner.peer);
+        drop(core::mem::take(&mut inner.queue));
+        if let Some(peer) = peer.upgrade() {
+            peer.peer_gone();
+        }
+    }
+}
+
+/// Held while a message that carries ports is checked and queued, so two such posts cannot make a
+/// cycle between them.
+fn transit() -> &'static Mutex<()> {
+    static T: Mutex<()> = Mutex::new(());
+    &T
+}
+
+fn carried_ports(message: &Serialized) -> Vec<Arc<PortCore>> {
+    message
+        .attachments
+        .iter()
+        .filter_map(|a| match a {
+            serialize::Attachment::Port(core) => Some(Arc::clone(core)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `target` is one of `from`, or is carried by what is queued at them, at any depth: those ports
+/// are in transit, and only a delivery at `target` could release them.
+fn reaches(from: &[Arc<PortCore>], target: &PortCore) -> bool {
+    let mut seen = HashSet::new();
+    let mut stack = from.to_vec();
+    while let Some(core) = stack.pop() {
+        if core.id == target.id {
+            return true;
+        }
+        if seen.insert(core.id) {
+            let queued: Vec<Arc<PortCore>> =
+                core.lock().queue.iter().flat_map(carried_ports).collect();
+            stack.extend(queued);
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // The per-context inbox
 // ---------------------------------------------------------------------------
@@ -154,11 +238,11 @@ struct Inbox {
     queued: AtomicUsize,
     /// A worker that called `close()`: what is queued and what comes later is dropped.
     stopped: AtomicBool,
-    /// Touched on the context's thread only; the values are protected in its heap.
+    /// Changed on the context's thread only; the targets are protected in its heap.
     bound: Mutex<HashMap<u64, Bound>>,
 }
 
-// SAFETY: `bound` holds JS values that only the owning context's thread reads.
+// SAFETY: `bound` holds JS values that only the owning context's thread uses.
 unsafe impl Send for Inbox {}
 unsafe impl Sync for Inbox {}
 
@@ -214,8 +298,26 @@ pub(crate) unsafe fn has_tasks(g: *mut c_void) -> bool {
     inbox(g).is_some_and(|i| i.queued.load(Ordering::Acquire) > 0)
 }
 
-unsafe fn src_ready(g: *mut c_void) -> bool {
-    has_tasks(g)
+/// Has context `owner` check, on its thread, whether port `port` still needs its object.
+fn retire_later(owner: ContextId, port: u64) {
+    let bound = inbox_of(owner).is_some_and(|i| i.bound.lock().unwrap().contains_key(&port));
+    if bound {
+        run_on(owner, move |g| unsafe { retire(g, port) });
+    }
+}
+
+/// Unbinds port `port` of `g` once nothing more can be delivered through it.
+unsafe fn retire(g: *mut c_void, port: u64) {
+    let Some(inbox) = inbox(g) else { return };
+    let core = inbox
+        .bound
+        .lock()
+        .unwrap()
+        .get(&port)
+        .map(|b| Arc::clone(&b.core));
+    if core.is_some_and(|c| c.finished()) {
+        unbind_id(g, &inbox, port);
+    }
 }
 
 unsafe fn src_drain(g: *mut c_void) -> usize {
@@ -272,12 +374,20 @@ unsafe fn deliver(g: *mut c_void, inbox: &Inbox, port: u64) {
     };
     let Some(message) = message else { return };
     let event = match serialize::deserialize_with_ports(g, message) {
-        Ok((data, ports)) => {
-            super::websocket::new_message_event_with_ports(g, "message", data, &ports)
+        Ok(received) => {
+            #[cfg(test)]
+            tests::before_event(g, &received.ports);
+            super::websocket::new_message_event_with_ports(
+                g,
+                "message",
+                received.value,
+                &received.ports,
+            )
         }
         Err(_) => super::websocket::new_message_event_with_ports(g, "messageerror", NULL, &[]),
     };
     super::events::dispatch(g, target, event);
+    retire(g, port);
 }
 
 /// Binds `core` to `target` in `g` (owned here, not enabled yet) and keeps `target` alive while
@@ -300,8 +410,13 @@ pub(crate) unsafe fn bind(g: *mut c_void, target: u64, core: &Arc<PortCore>) {
 
 /// Undoes [`bind`]: no more deliveries, and `target` may be collected.
 pub(crate) unsafe fn unbind(g: *mut c_void, core: &PortCore) {
-    let Some(inbox) = inbox(g) else { return };
-    let old = inbox.bound.lock().unwrap().remove(&core.id);
+    if let Some(inbox) = inbox(g) {
+        unbind_id(g, &inbox, core.id);
+    }
+}
+
+unsafe fn unbind_id(g: *mut c_void, inbox: &Inbox, port: u64) {
+    let old = inbox.bound.lock().unwrap().remove(&port);
     if let Some(old) = old {
         crate::ffi::redjs_unprotect(g, old.target);
     }
@@ -345,6 +460,15 @@ pub(crate) unsafe fn post_message(
             );
         }
     }
+    // HTML: a message that transfers the port it is sent to is serialized, so the transfer
+    // happens, and then dropped.
+    let doomed = core.and_then(|c| c.peer()).is_some_and(|peer| {
+        transfer.iter().any(|&t| {
+            handle(g, t)
+                .and_then(|h| h.core.as_ref())
+                .is_some_and(|c| Arc::ptr_eq(c, &peer))
+        })
+    });
     let serialized = serialize::serialize(
         g,
         cf_arg(cf, 0),
@@ -356,8 +480,9 @@ pub(crate) unsafe fn post_message(
     drop(keep);
     match serialized {
         Ok(s) => {
-            if let Some(core) = core {
-                core.post(s);
+            match core {
+                Some(core) if !doomed => core.post(s),
+                _ => drop(s),
             }
             UNDEF
         }
@@ -468,7 +593,7 @@ unsafe fn start(g: *mut c_void, this: u64) {
         return;
     };
     let bound = inbox(g).is_some_and(|i| i.bound.lock().unwrap().contains_key(&core.id));
-    if !bound && !core.lock().closed {
+    if !bound && !core.finished() {
         bind(g, this, &core);
     }
     enable(&core);
@@ -527,30 +652,12 @@ unsafe fn handler_bag(g: *mut c_void, this: u64, create: bool) -> u64 {
 
 /// The `on<name>` event handler attribute of `this`, `null` when unset.
 pub(crate) unsafe fn handler_get(g: *mut c_void, this: u64, name: &str) -> u64 {
-    let bag = handler_bag(g, this, false);
-    let v = if is_cell(bag) {
-        get(g, bag, name)
-    } else {
-        NULL
-    };
-    if is_cell(v) {
-        v
-    } else {
-        NULL
-    }
+    handler_in(g, handler_bag(g, this, false), name)
 }
 
-/// Sets the `on<name>` event handler attribute of `this` (anything but an object is `null`).
+/// Sets the `on<name>` event handler attribute of `this`.
 pub(crate) unsafe fn handler_set(g: *mut c_void, this: u64, name: &str, v: u64) {
-    let bag = handler_bag(g, this, true);
-    if is_cell(bag) {
-        let v = if is_cell(v) && glue::rjs_kind(g, v) >= 8 {
-            v
-        } else {
-            NULL
-        };
-        define(g, bag, name, v, 0);
-    }
+    set_handler_in(g, handler_bag(g, this, true), name, v);
 }
 
 #[crate::host_fn]
@@ -637,8 +744,8 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
     crate::web::register_pump_source(crate::web::PumpSource {
         // Queued work keeps the pump delivering, within its budget: a MessageChannel-driven
         // task loop runs as fast as a browser's, not one hop per frame.
-        inflight: src_ready,
-        ready: src_ready,
+        inflight: has_tasks,
+        ready: has_tasks,
         drain: src_drain,
     });
 

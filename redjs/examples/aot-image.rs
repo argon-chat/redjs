@@ -646,7 +646,10 @@ fn run_two(first: &str, second: &str) -> Result<(), Box<dyn std::error::Error>> 
     };
     let further = unsafe { image_in_container(second)? };
     let admitted = unsafe { redjs::aot::admit_further_images(&[further]) };
-    println!("admitted: {admitted:?}");
+    println!(
+        "admitted: {admitted:?}; {:?}",
+        redjs::aot::admission_report()
+    );
     if admitted != [true] {
         return Err("the second image was not admitted".into());
     }
@@ -897,7 +900,10 @@ fn run_worker(
         further.push(unsafe { image_in_container(worklet)? });
     }
     let admitted = unsafe { redjs::aot::admit_further_images(&further) };
-    println!("admitted: {admitted:?}");
+    println!(
+        "admitted: {admitted:?}; {:?}",
+        redjs::aot::admission_report()
+    );
     if admitted.contains(&false) {
         return Err("a further image was not admitted".into());
     }

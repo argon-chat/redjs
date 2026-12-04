@@ -100,8 +100,8 @@ unsafe impl Send for BufferContents {}
 unsafe impl Sync for BufferContents {}
 
 impl BufferContents {
-    /// Detaches `buffer` and takes its bytes. `None` unless it is an attached, detachable, unshared
-    /// ArrayBuffer.
+    /// Detaches `buffer` and takes its bytes. `None` unless it is an attached ArrayBuffer whose
+    /// bytes the engine allocated: not shared, resizable, host memory or a WebAssembly memory's.
     ///
     /// # Safety
     /// `g` is a live context of this thread and `buffer` a value of it.

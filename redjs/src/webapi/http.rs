@@ -944,9 +944,7 @@ pub fn same_origin(a: &str, b: &str) -> bool {
     let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
         return false;
     };
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
+    super::util::same_origin(&a, &b)
 }
 
 /// Headers that must not survive a cross-origin redirect.

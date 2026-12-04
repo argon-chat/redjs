@@ -189,6 +189,35 @@ pub mod testing {
             }
         }
     }
+
+    /// The process's private bytes (commit charge), where the platform reports them.
+    #[cfg(windows)]
+    pub fn private_bytes() -> Option<usize> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_faults: u32,
+            sizes: [usize; 8],
+            private_usage: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+        }
+        let mut counters = Counters {
+            cb: core::mem::size_of::<Counters>() as u32,
+            ..Default::default()
+        };
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        (ok != 0).then_some(counters.private_usage)
+    }
+
+    #[cfg(not(windows))]
+    pub fn private_bytes() -> Option<usize> {
+        None
+    }
 }
 
 #[crate::host_fn]

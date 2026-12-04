@@ -64,6 +64,10 @@ pub fn set_script_images(
 }
 
 pub(crate) fn script_image(request: &ScriptRequest<'_>) -> Option<ScriptImage> {
+    #[cfg(test)]
+    if let Some(provider) = tests::image_provider_for(request.url) {
+        return provider(request);
+    }
     IMAGES.get().and_then(|provider| provider(request))
 }
 
@@ -124,6 +128,16 @@ pub fn set_worker_init(hook: impl Fn(&WorkerInfo, *mut c_void) + Send + Sync + '
     INIT.set(Box::new(hook)).is_ok()
 }
 
+fn run_init_hook(info: &WorkerInfo, g: *mut c_void) {
+    #[cfg(test)]
+    if let Some(hook) = tests::init_hook_for(info.parent) {
+        return hook(info, g);
+    }
+    if let Some(hook) = INIT.get() {
+        hook(info, g);
+    }
+}
+
 /// The workers whose thread has not ended, those waiting for one included. Any thread.
 pub fn live_workers() -> Vec<WorkerInfo> {
     let mut list: Vec<WorkerInfo> = registry()
@@ -144,13 +158,15 @@ pub fn terminate_all(context: *mut c_void) {
     }
 }
 
+/// Terminates the workers `parent` created, those whose thread has ended but whose messages are
+/// still on their way included.
 pub(crate) fn terminate_children(parent: ContextId) {
     let children: Vec<Arc<Shared>> = registry()
         .lock()
         .unwrap()
-        .live
+        .open
         .values()
-        .filter(|w| w.parent == parent)
+        .filter(|w| w.parent() == parent)
         .cloned()
         .collect();
     for w in children {
@@ -162,6 +178,11 @@ pub(crate) fn terminate_children(parent: ContextId) {
 pub(crate) fn forget(gone: crate::context::Gone) {
     registry().lock().unwrap().classes.remove(&gone.key);
     terminate_children(gone.id);
+    registry()
+        .lock()
+        .unwrap()
+        .open
+        .retain(|_, w| w.parent() != gone.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -173,9 +194,8 @@ const MAX_THREADS: usize = 32;
 
 pub(crate) struct Shared {
     info: WorkerInfo,
-    parent: ContextId,
     /// The creator's end of the implicit channel.
-    outside: u64,
+    outside: Arc<PortCore>,
     running: Mutex<Option<(ContextId, TerminationHandle)>>,
     stop: AtomicBool,
 }
@@ -185,8 +205,14 @@ impl Shared {
         self.stop.load(Ordering::SeqCst)
     }
 
+    fn parent(&self) -> ContextId {
+        ContextId(self.info.parent)
+    }
+
+    /// Stops the worker and, at once, everything it sent that has not been delivered yet.
     fn terminate(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.outside.close();
         let running = self.running.lock().unwrap().clone();
         if let Some((id, handle)) = running {
             handle.terminate();
@@ -234,6 +260,8 @@ struct Classes {
 #[derive(Default)]
 struct Registry {
     live: HashMap<u64, Arc<Shared>>,
+    /// From `new Worker` until its creator has seen it end.
+    open: HashMap<u64, Arc<Shared>>,
     threads: usize,
     waiting: VecDeque<thread::Start>,
     classes: HashMap<usize, &'static Classes>,
@@ -253,6 +281,8 @@ fn launch(start: thread::Start) {
     let run = {
         let mut r = registry().lock().unwrap();
         r.live
+            .insert(start.shared.info.id, Arc::clone(&start.shared));
+        r.open
             .insert(start.shared.info.id, Arc::clone(&start.shared));
         if r.threads < MAX_THREADS {
             r.threads += 1;
@@ -305,30 +335,32 @@ unsafe fn worker_object(g: *mut c_void, shared: &Shared) -> Option<u64> {
     if shared.stopped() {
         return None;
     }
-    messaging::bound_target(g, shared.outside)
+    messaging::bound_target(g, shared.outside.id())
 }
 
 /// The worker could not start: a plain `error` event at its `Worker`, and nothing more from it.
 fn load_failed(shared: &Arc<Shared>) {
     let w = Arc::clone(shared);
-    messaging::run_on(shared.parent, move |g| unsafe {
+    messaging::run_on(shared.parent(), move |g| unsafe {
         if let Some(obj) = worker_object(g, &w) {
             super::events::dispatch(g, obj, super::events::new_trusted_event(g, "error"));
         }
     });
 }
 
-/// The worker's thread ended: its `Worker` no longer keeps itself alive.
+/// The worker's thread ended: once what it sent is delivered, its `Worker` no longer keeps itself
+/// alive.
 fn ended(shared: &Arc<Shared>) {
     let w = Arc::clone(shared);
-    messaging::run_on(shared.parent, move |g| unsafe {
-        if let Some(obj) = messaging::bound_target(g, w.outside) {
-            if let Some(h) = handle(g, obj) {
-                messaging::unbind(g, &h.outside);
-                h.outside.close();
-            }
-        }
+    let queued = messaging::run_on(shared.parent(), move |g| unsafe {
+        messaging::unbind(g, &w.outside);
+        w.outside.close();
+        registry().lock().unwrap().open.remove(&w.info.id);
     });
+    if !queued {
+        shared.outside.close();
+        registry().lock().unwrap().open.remove(&shared.info.id);
+    }
 }
 
 /// An exception the worker did not handle, as its `Worker` gets it.
@@ -346,7 +378,7 @@ struct Uncaught {
 /// creator's global as if it were its own.
 fn relay_uncaught(shared: &Arc<Shared>, e: Uncaught) {
     let w = Arc::clone(shared);
-    messaging::run_on(shared.parent, move |g| unsafe {
+    messaging::run_on(shared.parent(), move |g| unsafe {
         let Some(obj) = worker_object(g, &w) else {
             return;
         };
@@ -370,9 +402,38 @@ fn relay_uncaught(shared: &Arc<Shared>, e: Uncaught) {
     });
 }
 
+/// A promise rejection the worker did not handle, as the window's host handler gets it.
+struct Rejection {
+    label: String,
+    name: String,
+    text: String,
+    stack: String,
+}
+
+/// Browsers fire nothing at the `Worker` for a rejection; it is only reported. The report goes up
+/// to the window, whose host handler logs it as an unhandled rejection, its message marked with the
+/// worker it came from.
+fn relay_rejection(parent: ContextId, r: Rejection) {
+    messaging::run_on(parent, move |g| unsafe {
+        if let Some(s) = scope::current(g) {
+            return relay_rejection(s.shared.parent(), r);
+        }
+        let error = super::fetch::make_error(
+            g,
+            super::fetch::ERR,
+            "",
+            &format!("[worker {}] {}", r.label, r.text),
+        );
+        if is_cell(error) {
+            define(g, error, "name", js_string(g, &r.name), 2);
+            define(g, error, "stack", js_string(g, &r.stack), 2);
+        }
+        crate::errors::funnel(g, error, crate::errors::ErrKind::UnhandledRejection);
+    });
+}
+
 struct WorkerHandle {
     shared: Arc<Shared>,
-    outside: Arc<PortCore>,
 }
 
 fn classes(g: *mut c_void) -> Option<&'static Classes> {
@@ -456,7 +517,7 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     };
     let allowed = match url.scheme() {
         "blob" | "data" => true,
-        _ => super::fsutil::same_origin(&url, &scope::origin_url(&base)),
+        _ => same_origin(&url, &scope::origin_url(&base)),
     };
     if !allowed {
         return super::domexception::throw(
@@ -480,8 +541,7 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             url: url.to_string(),
             parent: parent.0,
         },
-        parent,
-        outside: outside.id(),
+        outside: Arc::clone(&outside),
         running: Mutex::new(None),
         stop: AtomicBool::new(false),
     });
@@ -496,7 +556,6 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         if is_cell(proto) { proto } else { c.proto },
         WorkerHandle {
             shared: Arc::clone(&shared),
-            outside: Arc::clone(&outside),
         },
     );
     messaging::bind(g, obj, &outside);
@@ -517,10 +576,10 @@ unsafe fn worker_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(h) = handle(g, cf_this(cf)) else {
         return throw_type_error(g, "Illegal invocation");
     };
-    let outside = Arc::clone(&h.outside);
+    let shared = Arc::clone(&h.shared);
     messaging::post_message(
         g,
-        Some(&outside),
+        Some(&shared.outside),
         UNDEF,
         cf,
         "Failed to execute 'postMessage' on 'Worker'",
@@ -532,10 +591,9 @@ unsafe fn worker_terminate(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(h) = handle(g, cf_this(cf)) else {
         return throw_type_error(g, "Illegal invocation");
     };
-    h.shared.terminate();
-    let outside = Arc::clone(&h.outside);
-    messaging::unbind(g, &outside);
-    outside.close();
+    let shared = Arc::clone(&h.shared);
+    shared.terminate();
+    messaging::unbind(g, &shared.outside);
     UNDEF
 }
 

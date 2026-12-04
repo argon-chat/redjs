@@ -131,9 +131,9 @@ inline bool takeException(VM& vm, uint64_t* out)
     return false;
 }
 
-// JSC itself never refuses entry to a VM whose execution is forbidden: WebCore
-// and Bun check the flag at every native call into script. A terminated agent
-// answers each one with its termination exception.
+// JSC itself never refuses entry to a VM whose execution is forbidden, so
+// every native call into script checks the flag. A terminated agent answers
+// each one with its termination exception.
 inline bool forbidsExecution(VM& vm, uint64_t* out)
 {
     if (!vm.executionForbidden()) [[likely]]
@@ -351,6 +351,18 @@ extern "C" int32_t rjs_in_js(void* g)
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
     return vm.isEntered() ? 1 : 0;
+}
+
+// 1 when the last collection of `g`'s heap found the cell `v` live. For tests that check what a
+// collection keeps; meaningful only until the next one starts.
+extern "C" int32_t rjs_marked_by_last_collection(void* g, uint64_t v)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    JSValue value = JSValue::decode(v);
+    if (!value.isCell())
+        return 0;
+    return vm.heap.isMarked(value.asCell()) ? 1 : 0;
 }
 
 extern "C" void rjs_gc(void* g, int32_t mode)
@@ -716,6 +728,25 @@ extern "C" void rjs_bytecode_free(void* handle)
 {
     if (handle)
         static_cast<CachedBytecode*>(handle)->deref();
+}
+
+// 1 when `src` (UTF-8) is not a valid classic script but is a valid module.
+extern "C" int32_t rjs_parses_only_as_module(void* global, const char* src, size_t len)
+{
+    if (!global || (!src && len))
+        return 0;
+    auto* g = G(global);
+    VM& vm = g->vm();
+    RjsLock lock(vm);
+    auto code = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(src), len });
+    ParserError classicError;
+    if (checkSyntax(vm, makeSource(code, SourceOrigin(), SourceTaintedOrigin::Untainted), classicError))
+        return 0;
+    auto name = WTF::String("redjs:module-check"_s);
+    ParserError moduleError;
+    bool module = checkModuleSyntax(g, makeSource(code, SourceOrigin(URL { name }), SourceTaintedOrigin::Untainted, name, TextPosition(), SourceProviderSourceType::Module), moduleError);
+    takeException(vm, nullptr);
+    return module ? 1 : 0;
 }
 
 extern "C" int32_t rjs_eval8_cached_for_source(void* global, const char* src, size_t len, const char* url, size_t urlLen,
@@ -1698,7 +1729,41 @@ enum : uint32_t {
     RJS_BF_RESIZABLE = 2,        // AB: resizable/growable; view: backed by one
     RJS_BF_LENGTH_TRACKING = 4,  // view: length follows its buffer
     RJS_BF_REDJS_SLOT = 8,       // carries a "redjs#…" private-name slot (a redjs platform object)
+    RJS_BF_NOT_DETACHABLE = 16,  // AB: cannot be detached
+    RJS_BF_MOVABLE = 32,         // AB: rjs_arraybuffer_take moves its contents
 };
+
+namespace {
+
+// ArrayBuffer keeps its contents, and their deallocator, private. An explicit instantiation may name
+// private members; these hand out pointers to the two that tell the engine's own allocations apart.
+template<typename Tag, typename Tag::type Member>
+struct MemberOf {
+    friend typename Tag::type memberPointer(Tag) { return Member; }
+};
+struct ContentsOfBuffer {
+    using type = ArrayBufferContents ArrayBuffer::*;
+    friend type memberPointer(ContentsOfBuffer);
+};
+struct DestructorOfContents {
+    using type = ArrayBufferDestructorFunction ArrayBufferContents::*;
+    friend type memberPointer(DestructorOfContents);
+};
+template struct MemberOf<ContentsOfBuffer, &ArrayBuffer::m_contents>;
+template struct MemberOf<DestructorOfContents, &ArrayBufferContents::m_destructor>;
+
+// Contents the engine allocated and frees itself. Others (host memory a deallocator or nobody frees,
+// a resizable buffer's reservation, a WebAssembly memory) never leave their VM without a copy.
+bool hasMovableContents(ArrayBuffer& buffer)
+{
+    if (buffer.isShared() || !buffer.isDetachable() || buffer.isDetached() || buffer.isWasmMemory()
+        || buffer.isResizableOrGrowableShared())
+        return false;
+    auto& destructor = (buffer.*memberPointer(ContentsOfBuffer {})).*memberPointer(DestructorOfContents {});
+    return destructor && destructor.get() == ArrayBuffer::primitiveGigacageDestructor().ptr();
+}
+
+} // namespace
 
 struct RjsBrandInfo {
     uint32_t brand;
@@ -1781,6 +1846,10 @@ extern "C" uint32_t rjs_brand(void* g, uint64_t v, RjsBrandInfo* out)
             out->flags |= RJS_BF_RESIZABLE;
             out->maxByteLength = impl->maxByteLength().value_or(impl->byteLength());
         }
+        if (!impl->isDetachable())
+            out->flags |= RJS_BF_NOT_DETACHABLE;
+        if (hasMovableContents(*impl))
+            out->flags |= RJS_BF_MOVABLE;
         break;
     }
     case Int8ArrayType:
@@ -2189,7 +2258,7 @@ extern "C" void rjs_release_memory(void* g)
 // On the agent's thread, before it runs script. Returns its VM for
 // rjs_agent_request_termination. A trap raised from another thread can only
 // throw an exception that already exists, and a terminated worker never runs
-// script again (WorkerOrWorkletScriptController does the same).
+// script again.
 extern "C" void* rjs_agent_prepare(void* g)
 {
     VM& vm = G(g)->vm();
@@ -2224,8 +2293,8 @@ extern "C" int32_t rjs_is_termination(void* g, uint64_t v)
     return JSValue::decode(v) == JSValue(vm.ensureTerminationException()->value()) ? 1 : 0;
 }
 
-// No script of `g`'s VM runs after this, queued microtasks included (Bun's
-// GlobalObject::forbidExecution). 2 when JS of it is on the stack.
+// No script of `g`'s VM runs after this, queued microtasks included. 2 when
+// JS of it is on the stack.
 extern "C" int32_t rjs_agent_forbid_execution(void* g)
 {
     VM& vm = G(g)->vm();
@@ -2239,7 +2308,7 @@ extern "C" int32_t rjs_agent_forbid_execution(void* g)
 }
 
 // Destroys the context's VM, on the thread that created it, with nothing of
-// it on the stack: Bun's worker teardown. Every context of the VM goes; any
+// it on the stack. Every context of the VM goes; any
 // reference to them after this is a use after free. 2 when JS is running.
 extern "C" int32_t rjs_agent_destroy(void* g)
 {
@@ -2280,15 +2349,15 @@ extern "C" int32_t rjs_agent_destroy(void* g)
 }
 
 // An ArrayBuffer's contents outside any VM: taken from one (which detaches
-// it, without a copy) and adopted by another, on any thread. Shared,
-// non-detachable (WebAssembly memory) and detached buffers are refused.
+// it, without a copy) and adopted by another, on any thread. Only contents
+// the engine allocated itself move (RJS_BF_MOVABLE); null for the rest.
 extern "C" void* rjs_arraybuffer_take(void* g, uint64_t v, void** data, uint64_t* length)
 {
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
     auto* jsBuf = dynamicDowncast<JSArrayBuffer>(JSValue::decode(v));
     ArrayBuffer* impl = jsBuf ? jsBuf->impl() : nullptr;
-    if (!impl || impl->isShared() || !impl->isDetachable() || impl->isDetached())
+    if (!impl || !hasMovableContents(*impl))
         return nullptr;
     auto contents = std::make_unique<ArrayBufferContents>();
     if (!impl->transferTo(vm, *contents) || !contents->data())

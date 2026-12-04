@@ -1,6 +1,124 @@
+use core::ffi::c_void;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use super::{ImageProvider, InitHook, Shared, WorkerInfo};
 use crate::api::Context;
-use crate::webapi::messaging::tests::pump_until;
-use crate::webapi::testing::{ctx, ok, s};
+use crate::webapi::messaging::tests::{bound_len, pump_until};
+use crate::webapi::testing::{ctx, ok, private_bytes, s};
+
+// The embedder's hooks are set once per process. A test sets its own for the workers its context
+// creates (keyed by that context's id) or for one script URL, so tests running at the same time
+// never see each other's.
+
+type Hooks<K, V> = Mutex<HashMap<K, Arc<V>>>;
+
+fn init_hooks() -> &'static Hooks<u64, InitHook> {
+    static H: OnceLock<Hooks<u64, InitHook>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+fn image_providers() -> &'static Hooks<String, ImageProvider> {
+    static H: OnceLock<Hooks<String, ImageProvider>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+type PublishHook = dyn Fn(&Shared) + Send + Sync;
+
+fn publish_hooks() -> &'static Hooks<u64, PublishHook> {
+    static H: OnceLock<Hooks<u64, PublishHook>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+fn max_waits() -> &'static Mutex<HashMap<u64, f64>> {
+    static H: OnceLock<Mutex<HashMap<u64, f64>>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+fn install_failures() -> &'static Mutex<HashMap<u64, usize>> {
+    static H: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+pub(super) fn init_hook_for(parent: u64) -> Option<Arc<InitHook>> {
+    init_hooks().lock().unwrap().get(&parent).cloned()
+}
+
+pub(super) fn image_provider_for(url: &str) -> Option<Arc<ImageProvider>> {
+    image_providers().lock().unwrap().get(url).cloned()
+}
+
+pub(super) fn after_publish(shared: &Shared) {
+    let hook = publish_hooks()
+        .lock()
+        .unwrap()
+        .get(&shared.info.parent)
+        .cloned();
+    if let Some(hook) = hook {
+        hook(shared);
+    }
+}
+
+pub(super) fn max_wait_ms(parent: u64) -> Option<f64> {
+    max_waits().lock().unwrap().get(&parent).copied()
+}
+
+pub(super) fn install_failed(parent: u64) {
+    *install_failures()
+        .lock()
+        .unwrap()
+        .entry(parent)
+        .or_default() += 1;
+}
+
+fn context_id(c: &Context) -> u64 {
+    crate::context::id_of(c.raw()).unwrap().0
+}
+
+/// Undoes a test's own hooks when it ends, passed or not.
+struct Unhook(u64);
+
+impl Drop for Unhook {
+    fn drop(&mut self) {
+        init_hooks().lock().unwrap().remove(&self.0);
+        publish_hooks().lock().unwrap().remove(&self.0);
+        max_waits().lock().unwrap().remove(&self.0);
+    }
+}
+
+/// The workers `c` made whose thread has not ended.
+fn live_children(c: &Context) -> usize {
+    let parent = context_id(c);
+    super::live_workers()
+        .iter()
+        .filter(|w| w.parent == parent)
+        .count()
+}
+
+/// Waits until every worker `c` made has ended its thread.
+fn settle(c: &Context) {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while live_children(c) > 0 {
+        assert!(std::time::Instant::now() < end, "a worker kept running");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn pump(c: &Context) {
+    let mut stats = crate::ffi::RjsPumpStats::default();
+    unsafe { crate::ffi::redjs_pump(c.raw(), 7, &mut stats) };
+}
+
+/// Pumps `c` for `ms`, letting late deliveries arrive.
+fn pump_for(c: &Context, ms: u64) {
+    let end = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        pump(c);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 
 fn data_url(script: &str) -> String {
     format!(
@@ -443,15 +561,22 @@ fn import_scripts_runs_in_order_and_fails_as_a_network_error() {
 #[test]
 fn a_native_completion_wakes_a_sleeping_worker() {
     let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    // Nothing but the completion itself wakes this worker before its timer, a minute away.
+    max_waits()
+        .lock()
+        .unwrap()
+        .insert(context_id(&c), 120_000.0);
     worker_from(
         &c,
-        "onmessage = () => { const t = performance.now(); \
+        "setTimeout(() => postMessage('timer'), 60000); \
+         onmessage = () => { const t = performance.now(); \
          new Blob(['x'.repeat(1000)]).text().then(() => postMessage(performance.now() - t)); };",
         "",
     );
     s(&c, "w.postMessage(0); 0");
-    assert!(pump_until(&c, "got.length === 1", 5000));
-    ok(&c, "got[0] < 500");
+    assert!(pump_until(&c, "got.length === 1", 40_000));
+    ok(&c, "typeof got[0] === 'number' && got[0] < 30000");
     s(&c, "w.terminate(); 0");
 }
 
@@ -472,17 +597,20 @@ fn a_worker_checkpoints_after_every_task() {
 
 #[test]
 fn the_image_provider_is_asked_and_none_runs_the_source() {
-    use std::sync::Mutex;
     static SEEN: Mutex<Vec<(super::ScriptKind, String, String, usize)>> = Mutex::new(Vec::new());
-    super::set_script_images(|r| {
-        SEEN.lock().unwrap().push((
-            r.kind,
-            r.url.to_string(),
-            r.path.to_string(),
-            r.source.len(),
-        ));
-        None
-    });
+    const URL: &str = "app://redjs/sub/img-probe.js";
+    image_providers().lock().unwrap().insert(
+        URL.to_string(),
+        Arc::new(|r: &super::ScriptRequest<'_>| {
+            SEEN.lock().unwrap().push((
+                r.kind,
+                r.url.to_string(),
+                r.path.to_string(),
+                r.source.len(),
+            ));
+            None
+        }),
+    );
     let dir = std::env::temp_dir().join(format!("redjs-worker-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let script = "postMessage('from source');";
@@ -496,10 +624,11 @@ fn the_image_provider_is_asked_and_none_runs_the_source() {
     assert!(pump_until(&c, "got.length === 1", 5000));
     ok(&c, "got[0] === 'from source'");
     let seen = SEEN.lock().unwrap().clone();
+    image_providers().lock().unwrap().remove(URL);
     assert!(
         seen.iter()
             .any(|(kind, url, path, len)| *kind == super::ScriptKind::Worker
-                && url == "app://redjs/sub/img-probe.js"
+                && url == URL
                 && path == "sub/img-probe.js"
                 && *len == script.len()),
         "{seen:?}"
@@ -508,75 +637,241 @@ fn the_image_provider_is_asked_and_none_runs_the_source() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// One worker life on `c`: create, one round trip, terminate.
+fn cycle(c: &Context, i: usize) {
+    let script = data_url("onmessage = e => postMessage(e.data + 1);");
+    s(
+        c,
+        &format!(
+            "globalThis.got = []; globalThis.w = new Worker({script:?}); w.onmessage = e => got.push(e.data); \
+             w.postMessage({i}); 0"
+        ),
+    );
+    assert!(pump_until(c, &format!("got[0] === {}", i + 1), 10_000));
+    s(c, "w.terminate(); w = null; 0");
+}
+
+/// Private bytes per worker life. The whole process is measured: run it alone.
 fn soak(cycles: usize) -> Option<f64> {
     let c = ctx();
-    let script = data_url("onmessage = e => postMessage(e.data + 1);");
-    let one = |i: usize| {
-        s(
-            &c,
-            &format!(
-                "globalThis.got = []; globalThis.w = new Worker({script:?}); w.onmessage = e => got.push(e.data); \
-                 w.postMessage({i}); 0"
-            ),
-        );
-        assert!(pump_until(&c, &format!("got[0] === {}", i + 1), 10_000));
-        s(&c, "w.terminate(); w = null; 0");
-    };
     for i in 0..10 {
-        one(i);
+        cycle(&c, i);
     }
-    let settle = || {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !super::live_workers().is_empty() && std::time::Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        c.gc();
-    };
-    settle();
+    settle(&c);
+    c.gc();
     let before = private_bytes();
     for i in 0..cycles {
-        one(i);
+        cycle(&c, i);
     }
-    settle();
+    settle(&c);
+    c.gc();
     let after = private_bytes();
     Some((after? as f64 - before? as f64) / cycles as f64)
 }
 
-#[cfg(windows)]
-fn private_bytes() -> Option<usize> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        page_faults: u32,
-        sizes: [usize; 8],
-        private_usage: usize,
-    }
-    extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
-    }
-    let mut counters = Counters {
-        cb: core::mem::size_of::<Counters>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    (ok != 0).then_some(counters.private_usage)
-}
+/// A host object whose heap dropping it counts.
+struct Probe(Arc<AtomicUsize>);
 
-#[cfg(not(windows))]
-fn private_bytes() -> Option<usize> {
-    None
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[test]
 fn create_and_terminate_cycles_do_not_pile_up() {
-    if let Some(per_cycle) = soak(20) {
-        assert!(
-            per_cycle < 4.0 * 1024.0 * 1024.0,
-            "{per_cycle} bytes per cycle"
-        );
+    const CYCLES: usize = 20;
+    let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    let made = Arc::new(AtomicUsize::new(0));
+    let freed = Arc::new(AtomicUsize::new(0));
+    let (m, f) = (Arc::clone(&made), Arc::clone(&freed));
+    init_hooks().lock().unwrap().insert(
+        context_id(&c),
+        Arc::new(move |_: &WorkerInfo, g: *mut c_void| unsafe {
+            static CLASS: OnceLock<usize> = OnceLock::new();
+            let class = *CLASS
+                .get_or_init(|| crate::webapi::util::make_host_class::<Probe>("Probe") as usize)
+                as crate::capi::JSClassRef;
+            let probe = crate::webapi::util::host_create(g, class, 0, Probe(Arc::clone(&f)));
+            crate::webapi::util::define(g, crate::glue::rjs_global(g), "probe", probe, 0);
+            m.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    for i in 0..CYCLES {
+        cycle(&c, i);
     }
+    settle(&c);
+    assert_eq!(made.load(Ordering::SeqCst), CYCLES);
+    assert_eq!(
+        freed.load(Ordering::SeqCst),
+        CYCLES,
+        "every worker's heap was torn down"
+    );
+    pump_for(&c, 20);
+    assert_eq!(bound_len(&c), 0, "no Worker object is kept alive");
+    let parent = context_id(&c);
+    assert!(!super::registry()
+        .lock()
+        .unwrap()
+        .open
+        .values()
+        .any(|w| w.info.parent == parent));
+}
+
+#[test]
+fn a_worker_terminated_before_its_global_exists_ends_quietly() {
+    let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let r = Arc::clone(&ran);
+    publish_hooks().lock().unwrap().insert(
+        context_id(&c),
+        Arc::new(move |shared: &Shared| {
+            shared.terminate();
+            r.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    worker_from(&c, "postMessage('ran');", "early");
+    settle(&c);
+    pump_for(&c, 50);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    ok(&c, "got.length === 0 && errors.length === 0");
+    assert_eq!(
+        install_failures().lock().unwrap().get(&context_id(&c)),
+        None,
+        "nothing said its global could not be installed"
+    );
+    assert_eq!(bound_len(&c), 0);
+}
+
+#[test]
+fn terminate_all_drops_what_its_workers_sent() {
+    let c = ctx();
+    s(
+        &c,
+        &format!(
+            "globalThis.got = []; globalThis.errors = []; \
+             globalThis.busy = new Worker({:?}); globalThis.done = new Worker({:?}); \
+             for (const w of [busy, done]) {{ w.onmessage = e => got.push(e.data); w.onerror = e => errors.push(e); }} 0",
+            data_url("for (let i = 0; i < 100; i++) postMessage(i); for (;;) {}"),
+            data_url("for (let i = 0; i < 100; i++) postMessage(i); close();"),
+        ),
+    );
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while live_children(&c) != 1 || !unsafe { crate::webapi::messaging::has_tasks(c.raw()) } {
+        assert!(std::time::Instant::now() < end, "the workers never posted");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The busy one has posted, too, once its first message is queued here.
+    std::thread::sleep(Duration::from_millis(50));
+    super::terminate_all(c.raw());
+    settle(&c);
+    pump_for(&c, 50);
+    ok(&c, "got.length === 0 && errors.length === 0");
+    assert_eq!(bound_len(&c), 0);
+}
+
+#[test]
+fn an_unhandled_rejection_in_a_worker_is_reported_but_not_an_error_event() {
+    let c = ctx();
+    crate::errors::set_handler(crate::errors::tests::record as *const c_void);
+    let window = std::thread::current().id();
+    worker_from(
+        &c,
+        "addEventListener('unhandledrejection', e => { postMessage('saw ' + (e.reason.message || e.reason)); \
+           if (e.reason.message === 'quiet') e.preventDefault(); }); \
+         Promise.reject(new Error('quiet')); \
+         setTimeout(() => Promise.reject(new TypeError('loud')), 10); \
+         setTimeout(() => Promise.reject(42), 20);",
+        "rejecting",
+    );
+    assert!(pump_until(&c, "got.length === 3", 5000));
+    let key = c.raw() as usize;
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let reports = loop {
+        pump(&c);
+        let n = crate::errors::tests::reports()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map_or(0, Vec::len);
+        if n >= 2 || std::time::Instant::now() > end {
+            break crate::errors::tests::reports()
+                .lock()
+                .unwrap()
+                .remove(&key)
+                .unwrap_or_default();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let threads = crate::errors::tests::report_threads()
+        .lock()
+        .unwrap()
+        .remove(&key)
+        .unwrap_or_default();
+    let headers: Vec<&str> = reports
+        .iter()
+        .map(|r| r.split('\u{1}').next().unwrap())
+        .collect();
+    assert_eq!(
+        headers,
+        vec![
+            "TypeError: [worker rejecting] loud",
+            "[worker rejecting] 42"
+        ]
+    );
+    assert_eq!(threads, vec![window, window]);
+    ok(
+        &c,
+        "got.sort().join() === 'saw 42,saw loud,saw quiet' && errors.length === 0",
+    );
+    s(&c, "w.terminate(); 0");
+}
+
+#[test]
+fn a_panic_on_a_worker_thread_lets_go_of_the_worker() {
+    let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    init_hooks().lock().unwrap().insert(
+        context_id(&c),
+        Arc::new(|_: &WorkerInfo, _: *mut c_void| panic!("from the init hook")),
+    );
+    worker_from(&c, "postMessage('ran');", "panics");
+    assert!(pump_until(&c, "errors.length === 1", 5000));
+    settle(&c);
+    pump_for(&c, 20);
+    ok(&c, "errors[0].constructor === Event && got.length === 0");
+    assert_eq!(bound_len(&c), 0, "its Worker is not kept alive");
+    let parent = context_id(&c);
+    assert!(!super::registry()
+        .lock()
+        .unwrap()
+        .open
+        .values()
+        .any(|w| w.info.parent == parent));
+}
+
+#[test]
+fn a_module_worker_from_a_url_with_imports_is_a_load_failure() {
+    let c = ctx();
+    s(
+        &c,
+        &format!(
+            "globalThis.got = []; globalThis.errors = []; \
+             globalThis.m = new Worker({:?}, {{ type: 'module' }}); m.onerror = e => errors.push(e); \
+             globalThis.n = new Worker({:?}, {{ type: 'module' }}); n.onerror = e => errors.push(e); \
+             n.onmessage = e => got.push(e.data); 0",
+            data_url("import { x } from './x.js'; postMessage(x);"),
+            data_url("JSON.parse('{'); postMessage('unreachable');"),
+        ),
+    );
+    assert!(pump_until(&c, "errors.length === 2", 5000));
+    ok(&c, "errors.filter(e => e.constructor === Event).length === 1 \
+            && errors.filter(e => e instanceof ErrorEvent && e.message.includes('SyntaxError')).length === 1 \
+            && got.length === 0");
+    s(&c, "n.terminate(); 0");
+    settle(&c);
 }
 
 #[test]

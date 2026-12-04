@@ -39,6 +39,11 @@ fn scope(g: *mut c_void) -> Option<Rc<Scope>> {
     SCOPE.with(|s| s.borrow().as_ref().filter(|s| s.g == g).cloned())
 }
 
+/// The worker `g` is, when it is one.
+pub(super) fn current(g: *mut c_void) -> Option<Rc<Scope>> {
+    scope(g)
+}
+
 /// `[worker <label>]` goes in front of what `g` prints, when it is a worker.
 pub(crate) fn label(g: *mut c_void) -> Option<String> {
     scope(g).map(|s| s.shared.label())
@@ -117,13 +122,22 @@ pub(super) unsafe fn evaluate(g: *mut c_void, source: &[u8], url: &str) -> Resul
     }
 }
 
+/// `exc`, thrown by evaluating `source` as a classic script, is the SyntaxError of module syntax:
+/// the text is a module and not a script.
+pub(super) unsafe fn failed_as_module_text(g: *mut c_void, exc: u64, source: &[u8]) -> bool {
+    let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
+    is_cell(exc)
+        && crate::errors::read_string_prop(g, exc, "name") == "SyntaxError"
+        && glue::rjs_parses_only_as_module(g, source.as_ptr(), source.len()) == 1
+}
+
 // ---------------------------------------------------------------------------
 // Toward the creator
 // ---------------------------------------------------------------------------
 
-/// Hands an exception the worker `g` did not handle to its `Worker` object. False when `g` is not
-/// a worker.
-pub(crate) unsafe fn to_parent(g: *mut c_void, exc: u64) -> bool {
+/// Hands what the worker `g` did not handle to its creator: an exception to its `Worker` object, a
+/// promise rejection to the window's host handler. False when `g` is not a worker.
+pub(crate) unsafe fn to_parent(g: *mut c_void, exc: u64, kind: crate::errors::ErrKind) -> bool {
     let Some(s) = scope(g) else {
         return false;
     };
@@ -131,6 +145,28 @@ pub(crate) unsafe fn to_parent(g: *mut c_void, exc: u64) -> bool {
         return true;
     }
     let (header, stack) = crate::errors::describe(g, exc);
+    if kind == crate::errors::ErrKind::UnhandledRejection {
+        let message = if is_cell(exc) {
+            crate::errors::read_string_prop(g, exc, "message")
+        } else {
+            String::new()
+        };
+        let (name, text) = if message.is_empty() {
+            (String::new(), header)
+        } else {
+            (crate::errors::read_string_prop(g, exc, "name"), message)
+        };
+        super::relay_rejection(
+            s.shared.parent(),
+            super::Rejection {
+                label: s.shared.label(),
+                name,
+                text,
+                stack,
+            },
+        );
+        return true;
+    }
     let (filename, lineno, colno) = if is_cell(exc) {
         (
             read_string(g, get(g, exc, "sourceURL")).unwrap_or_default(),
@@ -184,7 +220,7 @@ pub(crate) unsafe fn console_to_parent(g: *mut c_void, method: &str, line: &str)
 }
 
 fn forward_console(shared: &Shared, method: String, line: String) {
-    messaging::run_on(shared.parent, move |g| match scope(g) {
+    messaging::run_on(shared.parent(), move |g| match scope(g) {
         Some(s) => forward_console(&s.shared, method, line),
         None => {
             if let Some(hook) = super::super::bootstrap::console_hook() {
@@ -264,7 +300,7 @@ unsafe fn import_scripts(g: *mut c_void, cf: *mut c_void) -> u64 {
     for url in &urls {
         let local = match url.scheme() {
             "blob" | "data" => true,
-            _ => super::super::fsutil::same_origin(url, &origin),
+            _ => same_origin(url, &origin),
         };
         let bytes = if local {
             load(&source, &s.url, url, None)

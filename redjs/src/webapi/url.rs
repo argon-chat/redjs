@@ -325,16 +325,6 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     drop(dropped);
 }
 
-/// Sets the origin part of `g`'s blob URLs, in place of the one read from `location`.
-#[cfg(feature = "workers")]
-pub(crate) fn set_blob_origin(g: *mut c_void, origin: &str) {
-    blob_urls()
-        .lock()
-        .unwrap()
-        .origins
-        .insert(g as usize, origin.to_string());
-}
-
 /// A random (version 4) UUID, lowercase — the shape every browser uses.
 fn uuid_v4() -> String {
     let mut b = [0u8; 16];
@@ -382,12 +372,7 @@ unsafe fn origin_part(g: *mut c_void) -> String {
     if let Some(o) = blob_urls().lock().unwrap().origins.get(&(g as usize)) {
         return o.clone();
     }
-    let loc = get(g, glue::rjs_global(g), "location");
-    let o = if is_cell(loc) {
-        read_string(g, get(g, loc, "origin")).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let o = location_origin(g);
     let o = if o.is_empty() || o == "null" {
         "sk".to_string()
     } else {

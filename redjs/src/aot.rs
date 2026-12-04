@@ -114,6 +114,11 @@ unsafe extern "C" {
         count: usize,
         admitted: *mut u8,
     ) -> usize;
+    fn rjs_aot_admission_report(
+        foreign_modules_pinned: *mut usize,
+        regions_reserved: *mut usize,
+        bytes_reserved: *mut usize,
+    );
     fn rjs_aot_load_further_on_thread(bytes: *const u8, length: usize, identity: *const u8) -> u32;
     fn rjs_aot_use_no_image_on_thread();
     fn rjs_aot_memory_settings(
@@ -359,6 +364,29 @@ pub unsafe fn admit_further_images(images: &[&'static [u8]]) -> Vec<bool> {
         )
     };
     admitted.into_iter().map(|flag| flag != 0).collect()
+}
+
+/// What [`admit_further_images`] put in the range besides the admitted modules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionReport {
+    /// Modules of other code between the admitted ones, pinned for the life of the process.
+    pub foreign_modules_pinned: usize,
+    /// Free regions between them, reserved for the life of the process.
+    pub regions_reserved: usize,
+    pub bytes_reserved: usize,
+}
+
+/// What the last [`admit_further_images`] call kept in the range.
+pub fn admission_report() -> AdmissionReport {
+    let mut report = AdmissionReport::default();
+    unsafe {
+        rjs_aot_admission_report(
+            &mut report.foreign_modules_pinned,
+            &mut report.regions_reserved,
+            &mut report.bytes_reserved,
+        )
+    };
+    report
 }
 
 /// Selects an admitted image for the calling thread: the contexts this thread makes afterwards

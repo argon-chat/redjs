@@ -233,7 +233,7 @@ unsafe fn bc_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     crate::ffi::redjs_protect(g, obj);
     #[cfg(feature = "workers")]
     if let Some(id) = crate::context::id_of(g) {
-        let origin = source_origin(g);
+        let origin = location_origin(g);
         agents()
             .lock()
             .unwrap()
@@ -329,7 +329,7 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
             return UNDEF;
         }
     };
-    let origin = source_origin(g);
+    let origin = location_origin(g);
 
     // The destinations are fixed NOW: every other open channel of this name,
     // in creation order — each gets its own queued task.
@@ -362,21 +362,6 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
         }
     }
     UNDEF
-}
-
-/// The serialization of the source origin for `MessageEvent.origin`:
-/// `location.origin` when the global has one, else `""`.
-unsafe fn source_origin(g: *mut c_void) -> String {
-    let loc = get(g, glue::rjs_global(g), "location");
-    if !is_cell(loc) {
-        return String::new();
-    }
-    let o = get(g, loc, "origin");
-    if glue::rjs_kind(g, o) == 5 {
-        read_string(g, o).unwrap_or_default()
-    } else {
-        String::new()
-    }
 }
 
 #[crate::host_fn]

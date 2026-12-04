@@ -103,13 +103,15 @@ pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
 }
 
 /// Hands `exc` to the host handler, or — when no host has registered one —
-/// writes it to stderr rather than dropping it. In a worker it goes to the `Worker` object instead.
+/// writes it to stderr rather than dropping it. From a worker it goes to its
+/// creator instead: an exception to the `Worker` object, a rejection on to the
+/// window's handler.
 ///
 /// # Safety
 /// `g` must be a live context and the caller must be on its VM thread.
 pub(crate) unsafe fn funnel(g: *mut c_void, exc: u64, kind: ErrKind) {
     #[cfg(feature = "workers")]
-    if crate::webapi::worker::to_parent(g, exc) {
+    if crate::webapi::worker::to_parent(g, exc, kind) {
         return;
     }
     if REPORTING.with(|r| r.replace(true)) {

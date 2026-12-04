@@ -224,7 +224,8 @@ and VM of its own, with the web APIs that do not need a document (no DOM,
 canvas, audio, storage, clipboard or animation frames). The script is an app
 file of the creator's origin, a `blob:` or a `data:` URL. `postMessage`,
 `MessageChannel` and `BroadcastChannel` cross between agents; transferred
-`ArrayBuffer`s move without a copy. At most 32 worker threads run at once.
+`ArrayBuffer`s move without a copy, except host memory (`redjs_arraybuffer_external`)
+and resizable buffers, which are copied. At most 32 worker threads run at once.
 The host pumps its window as before; workers run their own loops. From Rust,
 [`webapi::worker`](redjs/src/webapi/worker.rs) lists and terminates workers,
 runs a hook on each new one, and can run their scripts from native images.

@@ -120,18 +120,10 @@ pub(crate) fn set_source(g: *mut c_void, source: &Source) {
     set_content_provider(g, source.provider);
 }
 
-/// Same origin, for the opaque-origin `app:` URLs too: scheme, host and port.
-pub(crate) fn same_origin(a: &::url::Url, b: &::url::Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-        && a.host().is_some()
-}
-
 /// `url` as seen from `base`: the path it names when it is local to `base`'s origin.
 fn path_key(base: &::url::Url, url: &str) -> Option<String> {
     let abs = base.join(url).ok()?;
-    if !same_origin(&abs, base) {
+    if !super::util::same_origin(&abs, base) {
         return None;
     }
     let path = abs.path();
