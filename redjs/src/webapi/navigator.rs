@@ -879,17 +879,26 @@ pub unsafe fn install(g: *mut c_void) {
         })),
     );
 
+    let worker = super::is_worker_scope(g);
     let class = define_class(
         g,
         &ClassSpec {
-            name: "Navigator",
+            name: if worker {
+                "WorkerNavigator"
+            } else {
+                "Navigator"
+            },
             arity: 0,
             construct: None, // "Illegal constructor", as in a browser
             parent_proto: 0,
-            methods: &[
-                #[cfg(feature = "battery")]
-                ("getBattery", 0, super::battery::get_battery),
-            ],
+            methods: if worker {
+                &[]
+            } else {
+                &[
+                    #[cfg(feature = "battery")]
+                    ("getBattery", 0, super::battery::get_battery),
+                ]
+            },
             getters: &[
                 ("appCodeName", get_app_code_name),
                 ("appName", get_app_name),

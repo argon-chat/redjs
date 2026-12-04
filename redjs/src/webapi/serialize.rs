@@ -73,7 +73,7 @@
 //! | 0x39 | host platform object     | string interface, varint n, n bytes (the host's own encoding; see [`HostCodec`]) |
 //! | 0x3A–0x3F | —                   | reserved (platform objects)                          |
 //! | 0x40 | transferred ArrayBuffer  | varint attachment                                    |
-//! | 0x41 | MessagePort              | reserved — varint attachment                         |
+//! | 0x41 | MessagePort              | varint attachment (`workers`)                        |
 //! | 0x42 | ImageBitmap              | varint attachment                                    |
 //! | 0x43 | Blob by reference        | varint attachment                                    |
 //! | 0x44 | SharedArrayBuffer        | reserved — varint attachment                         |
@@ -111,9 +111,8 @@
 //! duplicates) → serialize, with each listed object standing for its own
 //! attachment → then per item: still not detached, take the data, detach. A
 //! throw anywhere before that last phase leaves every listed buffer intact.
-//! P0 copies a transferred buffer's bytes on the way out and again on the way
-//! in; moving the JSC `ArrayBufferContents` instead is the Workers zero-copy
-//! follow-up and changes no byte of the format.
+//! A transferred buffer's contents move to the receiver without a copy
+//! ([`crate::agent::BufferContents`]); an empty or engine-pinned one is copied.
 //!
 //! # Depth
 //!
@@ -222,19 +221,24 @@ const ELEM_SIZE: [u64; 14] = [0, 1, 1, 1, 2, 2, 4, 4, 4, 8, 8, 8, 1, 2];
 pub struct Options<'a> {
     /// HTML `forStorage`: no attachments, Blobs inline, ImageBitmap refused.
     pub for_storage: bool,
-    /// Objects to transfer (ArrayBuffer, ImageBitmap). The caller keeps them
+    /// Objects to transfer (ArrayBuffer, ImageBitmap, MessagePort). The caller keeps them
     /// alive for the duration of the call.
     pub transfer: &'a [u64],
 }
 
 /// One entry of the attachment table — plain Rust data.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Attachment {
-    /// A transferred ArrayBuffer's bytes; `max_byte_length` for a resizable one.
+    /// A transferred ArrayBuffer's bytes, copied; `max_byte_length` for a resizable one.
     TransferredBuffer {
         bytes: Vec<u8>,
         max_byte_length: Option<u64>,
     },
+    /// A transferred ArrayBuffer's bytes, moved out of its VM without a copy.
+    MovedBuffer(crate::agent::BufferContents),
+    /// A transferred MessagePort, entangled with its peer wherever that is.
+    #[cfg(feature = "workers")]
+    Port(Arc<super::messaging::PortCore>),
     /// An ImageBitmap's pixels (moved when transferred, copied when not).
     Bitmap {
         width: u32,
@@ -253,6 +257,42 @@ pub enum Attachment {
         mime: String,
         file: super::blob::FileMeta,
     },
+}
+
+impl Attachment {
+    /// A copy for one more receiver; `None` for what moves and so exists once.
+    fn share(&self) -> Option<Attachment> {
+        Some(match self {
+            Attachment::TransferredBuffer {
+                bytes,
+                max_byte_length,
+            } => Attachment::TransferredBuffer {
+                bytes: bytes.clone(),
+                max_byte_length: *max_byte_length,
+            },
+            Attachment::Bitmap {
+                width,
+                height,
+                rgba,
+            } => Attachment::Bitmap {
+                width: *width,
+                height: *height,
+                rgba: rgba.clone(),
+            },
+            Attachment::BlobRef { range, mime } => Attachment::BlobRef {
+                range: range.clone(),
+                mime: mime.clone(),
+            },
+            Attachment::FileRef { range, mime, file } => Attachment::FileRef {
+                range: range.clone(),
+                mime: mime.clone(),
+                file: file.clone(),
+            },
+            Attachment::MovedBuffer(_) => return None,
+            #[cfg(feature = "workers")]
+            Attachment::Port(_) => return None,
+        })
+    }
 }
 
 /// The output of [`serialize`]: no JSC value anywhere, hence `Send`.
@@ -313,13 +353,37 @@ pub unsafe fn serialize(g: *mut c_void, v: u64, opts: &Options) -> Result<Serial
 /// # Safety
 /// As [`serialize`].
 pub unsafe fn deserialize(g: *mut c_void, s: Serialized) -> Result<u64, u64> {
+    deserialize_with_ports(g, s).map(|(v, _)| v)
+}
+
+/// [`deserialize`], and the MessagePorts that were transferred, in transfer-list order, whether
+/// the value references them or not (`MessageEvent.ports`).
+///
+/// # Safety
+/// As [`serialize`].
+pub unsafe fn deserialize_with_ports(
+    g: *mut c_void,
+    s: Serialized,
+) -> Result<(u64, Vec<u64>), u64> {
     let Serialized { bytes, attachments } = s;
-    decode(
-        g,
-        &bytes,
-        Source::Owned(attachments.into_iter().map(Some).collect()),
-        false,
-    )
+    let src = Source::Owned(attachments.into_iter().map(Some).collect());
+    let (v, mut d) = decode_keeping(g, &bytes, src, false)?;
+    #[cfg_attr(not(feature = "workers"), allow(unused_mut))]
+    let mut ports = Vec::new();
+    #[cfg(feature = "workers")]
+    if let Source::Owned(list) = &mut d.src {
+        for i in 0..list.len() {
+            if let Some(&p) = d.cache.get(&(i as u32)) {
+                if super::messaging::is_port(g, p) {
+                    ports.push(p);
+                }
+            } else if let Some(Attachment::Port(core)) = list[i].take() {
+                ports.push(super::messaging::adopt_port(g, core));
+            }
+        }
+    }
+    let _ = &mut d;
+    Ok((v, ports))
 }
 
 /// Deserializes without consuming — once per receiver (BroadcastChannel).
@@ -599,7 +663,13 @@ unsafe fn structured_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
         return throw_type_error(g, "structuredClone is not installed in this context");
     };
     let mut keep = KeepAlive::new(g);
-    let transfer = match transfer_option(g, it, cf_arg(cf, 1), &mut keep) {
+    let transfer = match transfer_option(
+        g,
+        it,
+        cf_arg(cf, 1),
+        &mut keep,
+        "Failed to execute 'structuredClone'",
+    ) {
         Ok(t) => t,
         Err(e) => {
             glue::rjs_throw(g, e);
@@ -625,14 +695,42 @@ unsafe fn structured_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
     }
 }
 
+/// The transfer list of a `postMessage(message, transfer)` or `postMessage(message, options)`
+/// overload; `what` opens the error messages ("Failed to execute 'postMessage' on 'Worker'"). The
+/// listed objects stay alive while the returned guard does.
+#[cfg(feature = "workers")]
+pub(crate) unsafe fn transfer_argument(
+    g: *mut c_void,
+    arg: u64,
+    what: &str,
+) -> Result<(Vec<u64>, KeepAlive), u64> {
+    let Some(it) = intrinsics(g) else {
+        return Err(error_value(
+            g,
+            1,
+            "structured serialization is not installed in this context",
+        ));
+    };
+    let mut keep = KeepAlive::new(g);
+    let list = if is_object(g, arg) && {
+        let method = get_x(g, arg, it.a_iterator)?;
+        method != UNDEF && method != NULL
+    } {
+        objects_of(g, it, arg, &mut keep, what, "")?
+    } else {
+        transfer_option(g, it, arg, &mut keep, what)?
+    };
+    Ok((list, keep))
+}
+
 /// WebIDL: `StructuredSerializeOptions` → `sequence<object> transfer`.
 unsafe fn transfer_option(
     g: *mut c_void,
     it: &Intrinsics,
     options: u64,
     keep: &mut KeepAlive,
+    what: &str,
 ) -> Result<Vec<u64>, u64> {
-    const WHAT: &str = "Failed to execute 'structuredClone'";
     if options == UNDEF || options == NULL {
         return Ok(Vec::new());
     }
@@ -640,15 +738,38 @@ unsafe fn transfer_option(
         return Err(error_value(
             g,
             1,
-            &format!("{WHAT}: The provided value is not of type 'StructuredSerializeOptions'."),
+            &format!("{what}: The provided value is not of type 'StructuredSerializeOptions'."),
         ));
     }
     let t = get_x(g, options, it.a_transfer)?;
     if t == UNDEF {
         return Ok(Vec::new());
     }
+    objects_of(
+        g,
+        it,
+        t,
+        keep,
+        what,
+        "Failed to read the 'transfer' property from 'StructuredSerializeOptions': ",
+    )
+}
+
+/// WebIDL `sequence<object>` through the iteration protocol.
+unsafe fn objects_of(
+    g: *mut c_void,
+    it: &Intrinsics,
+    t: u64,
+    keep: &mut KeepAlive,
+    what: &str,
+    context: &str,
+) -> Result<Vec<u64>, u64> {
     let not_seq = || {
-        error_value(g, 1, &format!("{WHAT}: Failed to read the 'transfer' property from 'StructuredSerializeOptions': The provided value cannot be converted to a sequence."))
+        error_value(
+            g,
+            1,
+            &format!("{what}: {context}The provided value cannot be converted to a sequence."),
+        )
     };
     if !is_object(g, t) {
         return Err(not_seq());
@@ -685,7 +806,11 @@ unsafe fn transfer_option(
         }
         let v = get_x(g, r, it.a_value)?;
         if !is_object(g, v) {
-            return Err(error_value(g, 1, &format!("{WHAT}: Failed to read the 'transfer' property from 'StructuredSerializeOptions': Iterator value is not an object.")));
+            return Err(error_value(
+                g,
+                1,
+                &format!("{what}: {context}Iterator value is not an object."),
+            ));
         }
         keep.hold(v);
         out.push(v);
@@ -719,7 +844,7 @@ impl Drop for Locked {
 
 /// Values only Rust heap memory points at (memo tables, Map entry lists),
 /// rooted in one protected array for as long as the walk runs.
-struct KeepAlive {
+pub(crate) struct KeepAlive {
     g: *mut c_void,
     arr: u64,
     n: u32,
@@ -1002,6 +1127,14 @@ impl Enc {
                 ));
             } else if super::image::bitmap_of(g, t).is_some() {
                 tag::IMAGE_BITMAP
+            } else if cfg!(feature = "workers") && port_state(g, t).is_some() {
+                if port_state(g, t) == Some(false) {
+                    return Err(dce(
+                        g,
+                        &format!("MessagePort at index {i} is already detached."),
+                    ));
+                }
+                tag::MESSAGE_PORT
             } else if self.it.streams.iter().any(|&p| proto_chain_has(g, t, p)) {
                 advise_stream_transfer();
                 return Err(dce(g, &format!("Value at index {i} is a stream; transferring streams is not supported in this runtime.")));
@@ -1026,6 +1159,17 @@ impl Enc {
         let g = self.g;
         for (i, &t) in transfer.iter().enumerate() {
             let (_, tg) = self.attach_of[&t];
+            #[cfg(feature = "workers")]
+            if tg == tag::MESSAGE_PORT {
+                let Some(core) = super::messaging::take_port(g, t) else {
+                    return Err(dce(
+                        g,
+                        &format!("MessagePort at index {i} is already detached."),
+                    ));
+                };
+                self.attachments[i] = Some(Attachment::Port(core));
+                continue;
+            }
             if tg == tag::TRANSFERRED_BUFFER {
                 let mut info = RjsBrandInfo::default();
                 glue::rjs_brand(g, t, &mut info);
@@ -1034,6 +1178,12 @@ impl Enc {
                         g,
                         &format!("ArrayBuffer at index {i} is already detached."),
                     ));
+                }
+                if info.byte_length > 0 {
+                    if let Some(contents) = crate::agent::BufferContents::take(g, t) {
+                        self.attachments[i] = Some(Attachment::MovedBuffer(contents));
+                        continue;
+                    }
                 }
                 let n = info.byte_length as usize;
                 let bytes = if n == 0 || info.data.is_null() {
@@ -1580,8 +1730,23 @@ impl Enc {
         if let Some(m) = marked_interface(g, v) {
             return self.marked(v, m);
         }
+        if port_state(g, v).is_some() {
+            return Err(dce(
+                g,
+                "A MessagePort could not be cloned because it was not transferred.",
+            ));
+        }
         Err(dce(g, "This platform object could not be cloned."))
     }
+}
+
+/// `Some(attached)` for a MessagePort, `None` for anything else.
+#[allow(unused_variables)]
+unsafe fn port_state(g: *mut c_void, v: u64) -> Option<bool> {
+    #[cfg(feature = "workers")]
+    return super::messaging::port_state(g, v);
+    #[cfg(not(feature = "workers"))]
+    None
 }
 
 fn advise_stream_transfer() {
@@ -1622,6 +1787,16 @@ struct Dec<'a> {
 }
 
 unsafe fn decode(g: *mut c_void, bytes: &[u8], src: Source, storage: bool) -> Result<u64, u64> {
+    decode_keeping(g, bytes, src, storage).map(|(v, _)| v)
+}
+
+/// [`decode`], handing back the decoder: what it did not consume, and what it made per attachment.
+unsafe fn decode_keeping<'a>(
+    g: *mut c_void,
+    bytes: &'a [u8],
+    src: Source<'a>,
+    storage: bool,
+) -> Result<(u64, Dec<'a>), u64> {
     let _lock = Locked::new(g);
     let Some(it) = intrinsics(g) else {
         return Err(error_value(
@@ -1653,7 +1828,7 @@ unsafe fn decode(g: *mut c_void, bytes: &[u8], src: Source, storage: bool) -> Re
     if d.pos != bytes.len() {
         return Err(corrupt(g));
     }
-    Ok(v)
+    Ok((v, d))
 }
 
 unsafe fn corrupt(g: *mut c_void) -> u64 {
@@ -1800,6 +1975,8 @@ impl<'a> Dec<'a> {
             tag::TRANSFERRED_BUFFER | tag::IMAGE_BITMAP | tag::BLOB_REF | tag::FILE_REF => {
                 self.attachment(t)
             }
+            #[cfg(feature = "workers")]
+            tag::MESSAGE_PORT => self.attachment(t),
             _ => {
                 if !self.stack.ok(depth) {
                     return Err(stack_overflow(self.g));
@@ -2178,7 +2355,7 @@ impl<'a> Dec<'a> {
         let a: Option<Attachment> = match &mut self.src {
             Source::None => None,
             Source::Owned(list) => list.get_mut(ix).and_then(Option::take),
-            Source::Borrowed(list) => list.get(ix).cloned(),
+            Source::Borrowed(list) => list.get(ix).and_then(Attachment::share),
         };
         let v = match (t, a) {
             (
@@ -2188,6 +2365,11 @@ impl<'a> Dec<'a> {
                     max_byte_length,
                 }),
             ) => new_buffer(g, self.it, &bytes, max_byte_length).or_else(|_| self.bad())?,
+            (tag::TRANSFERRED_BUFFER, Some(Attachment::MovedBuffer(contents))) => contents.adopt(g),
+            #[cfg(feature = "workers")]
+            (tag::MESSAGE_PORT, Some(Attachment::Port(core))) => {
+                super::messaging::adopt_port(g, core)
+            }
             (
                 tag::IMAGE_BITMAP,
                 Some(Attachment::Bitmap {

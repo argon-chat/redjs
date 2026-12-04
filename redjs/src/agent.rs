@@ -96,6 +96,8 @@ pub struct BufferContents {
 // SAFETY: the contents are refcounted thread-safely by the engine and freed by a thread-safe
 // allocator; no VM owns them.
 unsafe impl Send for BufferContents {}
+// SAFETY: a shared reference only reads the bytes; nothing mutates them until `adopt` takes it by value.
+unsafe impl Sync for BufferContents {}
 
 impl BufferContents {
     /// Detaches `buffer` and takes its bytes. `None` unless it is an attached, detachable, unshared
@@ -141,6 +143,14 @@ impl BufferContents {
         let status = glue::rjs_arraybuffer_adopt(g, raw.as_ptr(), &mut out);
         debug_assert_eq!(status, 0);
         out
+    }
+}
+
+impl core::fmt::Debug for BufferContents {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BufferContents")
+            .field("len", &self.len)
+            .finish()
     }
 }
 

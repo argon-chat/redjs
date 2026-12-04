@@ -176,6 +176,41 @@ impl Drop for Dispatching {
     }
 }
 
+unsafe fn new_error_event(
+    g: *mut c_void,
+    own: &Classes,
+    message: &str,
+    filename: &str,
+    lineno: u32,
+    colno: u32,
+    error: u64,
+) -> u64 {
+    let ev = new_object(g, own.error_event.proto);
+    events::init_event(g, ev, js_string(g, "error"), UNDEF, false);
+    if let Some(s) = slots(g, ev) {
+        define(g, s, "isTrusted", TRUE, 0);
+        define(g, s, "cancelable", TRUE, 0);
+    }
+    fill(g, ev, message, filename, lineno, colno, error);
+    ev
+}
+
+/// A trusted, cancelable `error` ErrorEvent.
+#[cfg(feature = "workers")]
+pub(crate) unsafe fn error_event(
+    g: *mut c_void,
+    message: &str,
+    filename: &str,
+    lineno: u32,
+    colno: u32,
+    error: u64,
+) -> Option<u64> {
+    let own = registry().lock().unwrap().get(&(g as usize)).copied()?;
+    Some(new_error_event(
+        g, own, message, filename, lineno, colno, error,
+    ))
+}
+
 /// Fires a cancelable `error` at the global (`onerror` called with HTML's five arguments, `true`
 /// cancels) and hands the exception to the host unless something canceled it.
 pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
@@ -194,13 +229,7 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
     } else {
         (String::new(), 0, 0)
     };
-    let ev = new_object(g, own.error_event.proto);
-    events::init_event(g, ev, js_string(g, "error"), UNDEF, false);
-    if let Some(s) = slots(g, ev) {
-        define(g, s, "isTrusted", TRUE, 0);
-        define(g, s, "cancelable", TRUE, 0);
-    }
-    fill(g, ev, &message, &filename, lineno, colno, exc);
+    let ev = new_error_event(g, own, &message, &filename, lineno, colno, exc);
 
     let global = glue::rjs_global(g);
     let handler = get(g, global, "onerror");

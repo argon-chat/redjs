@@ -145,6 +145,7 @@ extern "C" {
     );
     pub fn rjs_set_options(options: *const c_char) -> i32;
     pub fn rjs_global(g: *mut c_void) -> u64;
+    pub fn rjs_global_reset_prototype(g: *mut c_void, prototype: u64) -> i32;
     pub fn rjs_lock(g: *mut c_void);
     pub fn rjs_unlock(g: *mut c_void);
     pub fn rjs_drain_microtasks(g: *mut c_void);

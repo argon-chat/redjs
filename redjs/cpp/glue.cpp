@@ -308,6 +308,18 @@ extern "C" uint64_t rjs_global(void* g)
     return JSValue::encode(JSValue(G(g)));
 }
 
+// The global object's prototype is immutable to script and to JSObjectSetPrototype.
+extern "C" int32_t rjs_global_reset_prototype(void* g, uint64_t prototype)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    JSValue value = JSValue::decode(prototype);
+    if (!value.isObject())
+        return RJS_BAD_ARG;
+    G(g)->resetPrototype(vm, value);
+    return RJS_OK;
+}
+
 extern "C" void rjs_lock(void* g)
 {
     G(g)->vm().apiLock().lock();

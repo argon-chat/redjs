@@ -9,6 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("run-two") => return run_two(args.get(2).ok_or("first container required")?, args.get(3).ok_or("second container required")?),
         #[cfg(windows)]
         Some("run-two-teardown") => return run_two_teardown(args.get(2).ok_or("first container required")?, args.get(3).ok_or("second container required")?),
+        #[cfg(all(windows, feature = "workers"))]
+        Some("run-worker") => return run_worker(args.get(2).ok_or("app container required")?, args.get(3).ok_or("worker container required")?, args.get(4).map(String::as_str)),
         Some("run-verified") => return run_verified(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?),
         Some("reject-handles") => return reject_handles(args.get(2).ok_or("corrupt image path required")?),
         Some("run-stress") => return run_stress(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?),
@@ -866,5 +868,163 @@ fn run_two_teardown(first: &str, second: &str) -> Result<(), Box<dyn std::error:
         }
     }
     println!("main at the end: {}", tick(&main)?);
+    Ok(())
+}
+
+/// The app's image on this thread; a real `Worker` whose script the embedder's provider runs from a
+/// second image, exchanging messages and a transferred buffer, terminated and started again. With a
+/// third container, an audio worklet's first module runs from it.
+#[cfg(all(windows, feature = "workers"))]
+fn run_worker(
+    app: &str,
+    worker: &str,
+    worklet: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use redjs::webapi::worker::{self, ScriptImage, ScriptKind};
+    use std::time::{Duration, Instant};
+
+    let (identity, entry) = sidecar(app)?;
+    let bytes = unsafe { image_in_container(app)? };
+    unsafe {
+        redjs::aot::load_module_image_with_profile(
+            bytes,
+            identity,
+            redjs::aot::MemoryProfile::Default,
+        )?
+    };
+    let mut further = vec![unsafe { image_in_container(worker)? }];
+    if let Some(worklet) = worklet {
+        further.push(unsafe { image_in_container(worklet)? });
+    }
+    let admitted = unsafe { redjs::aot::admit_further_images(&further) };
+    println!("admitted: {admitted:?}");
+    if admitted.contains(&false) {
+        return Err("a further image was not admitted".into());
+    }
+    let (worker_identity, worker_entry) = sidecar(worker)?;
+    let worker_image = ScriptImage {
+        bytes: further[0],
+        identity: worker_identity,
+        entry: worker_entry,
+    };
+    let worklet_image = match worklet {
+        Some(path) => {
+            let (identity, entry) = sidecar(path)?;
+            Some(ScriptImage {
+                bytes: further[1],
+                identity,
+                entry,
+            })
+        }
+        None => None,
+    };
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&asked);
+    worker::set_script_images(move |request| {
+        seen.lock().unwrap().push(format!(
+            "{:?} {} {} ({} bytes of source)",
+            request.kind,
+            request.url,
+            request.path,
+            request.source.len()
+        ));
+        match request.kind {
+            ScriptKind::Worker if request.path == "worker.js" => Some(worker_image),
+            ScriptKind::Worklet if request.path == "processor.js" => worklet_image,
+            _ => None,
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!("redjs-aot-worker-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    std::fs::write(
+        root.join("worker.js"),
+        "postMessage('hello from the source');",
+    )?;
+    std::fs::write(
+        root.join("processor.js"),
+        "registerProcessor('from-source', class extends AudioWorkletProcessor { process() { return false; } });",
+    )?;
+    let scripts: Vec<u16> = root.to_string_lossy().encode_utf16().collect();
+    let context = Context::new();
+    let g = context.raw();
+    unsafe {
+        assert_eq!(redjs::ffi::redjs_web_install(g), 0);
+        assert_eq!(
+            redjs::ffi::redjs_webshim_install(
+                g,
+                scripts.as_ptr(),
+                scripts.len(),
+                std::ptr::null(),
+                0
+            ),
+            0
+        );
+    }
+    context.global_set("__SK_AOT_HOST__", context.global())?;
+    let js_error = |error: redjs::api::Error| match error {
+        redjs::api::Error::Exception(value) => context
+            .to_rust_string(value)
+            .unwrap_or_else(|_| "JS exception".into()),
+        other => other.to_string(),
+    };
+    context.run_aot_module(entry).map_err(js_error)?;
+    let call = |name: &str| -> Result<String, String> {
+        let f = context.global_get(name).map_err(|e| e.to_string())?;
+        let out = context
+            .call(f, context.global(), &[])
+            .map_err(|e| e.to_string())?;
+        context.to_rust_string(out).map_err(|e| e.to_string())
+    };
+    let pump_until = |what: &str, limit: Duration| -> Result<String, String> {
+        let until = Instant::now() + limit;
+        loop {
+            unsafe { redjs::ffi::redjs_pump(g, 7, std::ptr::null_mut()) };
+            let log = call("__log")?;
+            if log.contains(what) {
+                return Ok(log);
+            }
+            if Instant::now() >= until {
+                return Err(format!("waited for {what:?}; the log is {log:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    for round in 0..3 {
+        let started = Instant::now();
+        println!("round {round}: {}", call("__start")?);
+        pump_until("hello", Duration::from_secs(10))?;
+        let first = started.elapsed();
+        println!("round {round}: {}", call("__send")?);
+        let log = pump_until("after:", Duration::from_secs(10))?;
+        println!("round {round}: first message after {first:?}; log {log}");
+        if !log.starts_with("hello from the image|sum:3145728|buffer:1048576:9|after:0") {
+            return Err(format!("unexpected exchange: {log}").into());
+        }
+        println!("round {round}: {}", call("__stop")?);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !worker::live_workers().is_empty() {
+            if Instant::now() >= until {
+                return Err("the terminated worker did not exit".into());
+            }
+            unsafe { redjs::ffi::redjs_pump(g, 7, std::ptr::null_mut()) };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        println!("round {round}: the worker exited");
+    }
+
+    if worklet.is_some() {
+        println!("worklet: {}", call("__worklet")?);
+        let log = pump_until("worklet:", Duration::from_secs(10))?;
+        println!("worklet log: {log}");
+        if !log.contains("worklet:from-image") {
+            return Err(format!("the worklet did not run its image: {log}").into());
+        }
+    }
+    for line in asked.lock().unwrap().iter() {
+        println!("provider asked: {line}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }

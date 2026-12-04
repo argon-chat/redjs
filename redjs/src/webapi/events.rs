@@ -421,7 +421,7 @@ pub(crate) unsafe fn init_event_slots(
         NULL,
         NULL,
         FALSE,
-        enc_f64(crate::web::now_ms()),
+        enc_f64(crate::web::context_now_ms(g)),
         if m[3] == UNDEF { NULL } else { m[3] },
     ];
     define_many(g, s, FIELDS, &vals, 0);

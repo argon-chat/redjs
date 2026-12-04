@@ -597,17 +597,68 @@ unsafe fn deliver(g: *mut c_void, instance: &Instance, data: &[u8]) {
     }
 }
 
+/// The native image the embedder has for the first module, selected for this thread: its entry.
+#[cfg(feature = "workers")]
+fn first_module_image(first: &Command) -> Option<u32> {
+    use crate::webapi::worker::{script_image, select_image, ScriptKind, ScriptRequest};
+    let Command::Module { url, source, .. } = first else {
+        return select_image(None, "");
+    };
+    let path = ::url::Url::parse(url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|_| url.clone());
+    let image = script_image(&ScriptRequest {
+        kind: ScriptKind::Worklet,
+        url,
+        path: path.trim_start_matches('/'),
+        source: source.as_bytes(),
+    });
+    select_image(image, url)
+}
+
+/// Runs the image's entry module as the module `id`.
+#[cfg(feature = "native-aot")]
+unsafe fn load_image_module(context: &crate::api::Context, id: u64, entry: u32) {
+    let g = context.raw();
+    let _ = context.global_set("__SK_AOT_HOST__", context.global());
+    let result = match context.run_aot_module(entry) {
+        Ok(_) => Ok(()),
+        Err(crate::api::Error::Exception(exception)) => Err(exception_text(g, exception.0)),
+        Err(other) => Err(other.to_string()),
+    };
+    let fresh = with(|s| core::mem::take(&mut s.fresh)).unwrap_or_default();
+    reply(Reply::Module {
+        id,
+        result: result.map(|()| fresh),
+    });
+}
+
 unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, sample_rate: u32) {
-    let g = crate::ffi::redjs_context_create();
-    if g.is_null() {
+    // The context is made for the first command: a native image is chosen before it exists.
+    let Ok(first) = commands.recv() else {
         return;
-    }
+    };
+    #[cfg(feature = "workers")]
+    let mut image = first_module_image(&first);
+    #[cfg(not(feature = "workers"))]
+    let mut image: Option<u32> = None;
+    let context = crate::api::Context::new();
+    let g = context.raw();
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();
+    let mut pending = Some(first);
     loop {
         loop {
-            match commands.try_recv() {
-                Ok(Command::Module { id, url, source }) => load_module(g, id, &url, &source),
+            let next = match pending.take() {
+                Some(command) => Ok(command),
+                None => commands.try_recv(),
+            };
+            match next {
+                Ok(Command::Module { id, url, source }) => match image.take() {
+                    #[cfg(feature = "native-aot")]
+                    Some(entry) => load_image_module(&context, id, entry),
+                    _ => load_module(g, id, &url, &source),
+                },
                 Ok(Command::Construct {
                     node,
                     name,

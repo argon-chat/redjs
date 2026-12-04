@@ -51,6 +51,8 @@ pub enum ErrKind {
     UnhandledRejection = 3,
     /// Passed to `reportError` and not canceled.
     Reported = 4,
+    /// Uncaught in a worker, and its `Worker` object's `error` event was not canceled either.
+    Worker = 5,
 }
 
 impl ErrKind {
@@ -61,6 +63,7 @@ impl ErrKind {
             ErrKind::Listener => "[js:listener]",
             ErrKind::UnhandledRejection => "[js:unhandled-rejection]",
             ErrKind::Reported => "[js:uncaught]",
+            ErrKind::Worker => "[js:worker]",
         }
     }
 }
@@ -92,7 +95,7 @@ pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
         return;
     }
     match kind {
-        ErrKind::PumpCallback | ErrKind::Listener => {
+        ErrKind::PumpCallback | ErrKind::Listener | ErrKind::Worker => {
             crate::webapi::report_error::report_exception(g, exc, kind)
         }
         ErrKind::UnhandledRejection | ErrKind::Reported => funnel(g, exc, kind),
@@ -100,11 +103,15 @@ pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
 }
 
 /// Hands `exc` to the host handler, or — when no host has registered one —
-/// writes it to stderr rather than dropping it.
+/// writes it to stderr rather than dropping it. In a worker it goes to the `Worker` object instead.
 ///
 /// # Safety
 /// `g` must be a live context and the caller must be on its VM thread.
 pub(crate) unsafe fn funnel(g: *mut c_void, exc: u64, kind: ErrKind) {
+    #[cfg(feature = "workers")]
+    if crate::webapi::worker::to_parent(g, exc) {
+        return;
+    }
     if REPORTING.with(|r| r.replace(true)) {
         return; // already inside a report on this thread
     }
@@ -162,7 +169,7 @@ pub(crate) unsafe fn describe(g: *mut c_void, exc: u64) -> (String, String) {
 
 /// `obj[key]` when it is a string, else empty. Clears any exception the read
 /// provoked (an accessor on an exotic reason object).
-unsafe fn read_string_prop(g: *mut c_void, obj: u64, key: &str) -> String {
+pub(crate) unsafe fn read_string_prop(g: *mut c_void, obj: u64, key: &str) -> String {
     const KIND_STRING: u32 = 5;
     let atom = glue::rjs_atom8(g, key.as_ptr(), key.len());
     if atom.is_null() {
@@ -272,7 +279,7 @@ pub unsafe fn install_rejection(g: *mut c_void) -> i32 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The half a naive implementation gets wrong is the *negative*: a
     //! `.catch()`-handled rejection must produce nothing. Every test below
     //! asserts both directions on one context.
@@ -283,12 +290,18 @@ mod tests {
 
     /// Reports are keyed by context: `HANDLER` is process-global and `cargo
     /// test` runs these in parallel, so a test must only ever read its own.
-    fn reports() -> &'static Mutex<HashMap<usize, Vec<String>>> {
+    pub(crate) fn reports() -> &'static Mutex<HashMap<usize, Vec<String>>> {
         static R: OnceLock<Mutex<HashMap<usize, Vec<String>>>> = OnceLock::new();
         R.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    unsafe extern "C" fn record(g: *mut c_void, exc: u64) {
+    /// The thread each context's reports arrived on.
+    pub(crate) fn report_threads() -> &'static Mutex<HashMap<usize, Vec<std::thread::ThreadId>>> {
+        static T: OnceLock<Mutex<HashMap<usize, Vec<std::thread::ThreadId>>>> = OnceLock::new();
+        T.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) unsafe extern "C" fn record(g: *mut c_void, exc: u64) {
         let (header, stack) = describe(g, exc);
         reports()
             .lock()
@@ -296,6 +309,12 @@ mod tests {
             .entry(g as usize)
             .or_default()
             .push(format!("{header}\u{1}{stack}"));
+        report_threads()
+            .lock()
+            .unwrap()
+            .entry(g as usize)
+            .or_default()
+            .push(std::thread::current().id());
     }
 
     /// A context with the funnel pointed at [`record`]. Setting the global

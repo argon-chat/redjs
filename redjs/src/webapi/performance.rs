@@ -18,7 +18,7 @@ unsafe fn now(g: *mut c_void, frame: *mut c_void) -> u64 {
         return throw_type_error(g, "Illegal invocation");
     }
     // Same native clock as timers, rAF and the former own performance.now.
-    enc_f64(crate::web::now_ms())
+    enc_f64(crate::web::context_now_ms(g))
 }
 
 #[crate::host_fn]

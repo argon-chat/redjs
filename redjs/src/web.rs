@@ -58,6 +58,53 @@ pub fn now_ms() -> f64 {
     clock().origin.elapsed().as_secs_f64() * 1000.0
 }
 
+/// Contexts whose time origin is not the clock's own (a worker's is when it was created): the
+/// offset of their origin on [`now_ms`]'s scale.
+fn origins() -> &'static Mutex<HashMap<usize, f64>> {
+    static O: OnceLock<Mutex<HashMap<usize, f64>>> = OnceLock::new();
+    O.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static ANY_ORIGIN: AtomicBool = AtomicBool::new(false);
+static ORIGIN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// `(context, generation, offset)` of the last lookup: `performance.now()` stays a few ns.
+    static ORIGIN_CACHE: core::cell::Cell<(usize, u64, f64)> = const { core::cell::Cell::new((0, 0, 0.0)) };
+}
+
+/// Starts `g`'s time origin now. Call before [`install`].
+#[cfg(feature = "workers")]
+pub(crate) fn start_time_origin(g: *mut c_void) {
+    origins().lock().unwrap().insert(g as usize, now_ms());
+    ANY_ORIGIN.store(true, Ordering::Release);
+    ORIGIN_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+fn origin_offset_ms(g: *mut c_void) -> f64 {
+    if !ANY_ORIGIN.load(Ordering::Acquire) {
+        return 0.0;
+    }
+    let generation = ORIGIN_GENERATION.load(Ordering::Acquire);
+    let (key, cached_generation, offset) = ORIGIN_CACHE.with(|c| c.get());
+    if key == g as usize && cached_generation == generation {
+        return offset;
+    }
+    let offset = origins()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .copied()
+        .unwrap_or(0.0);
+    ORIGIN_CACHE.with(|c| c.set((g as usize, generation, offset)));
+    offset
+}
+
+/// `performance.now()` of context `g`: milliseconds since its time origin.
+pub fn context_now_ms(g: *mut c_void) -> f64 {
+    now_ms() - origin_offset_ms(g)
+}
+
 // ---------------------------------------------------------------------------
 // Per-context scheduler state
 // ---------------------------------------------------------------------------
@@ -123,7 +170,10 @@ pub(crate) fn schedule_native_from(
         .native
         .push((deadline, task));
     drop(reg);
-    notify_embedder();
+    match id {
+        Some(id) => wake(id),
+        None => notify_embedder(),
+    }
 }
 
 static WAKE_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -181,10 +231,34 @@ pub(crate) fn forget(gone: crate::context::Gone) {
                    // Wakers are keyed by id, so a late `wake` for this id finds nothing.
     let w = wakers().lock().unwrap().remove(&gone.id.0);
     drop(w);
+    if origins().lock().unwrap().remove(&gone.key).is_some() {
+        ORIGIN_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) fn has_scheduler(g: *mut c_void) -> bool {
     registry().lock().unwrap().contains_key(&(g as usize))
+}
+
+/// Drops `g`'s timers, animation frame and idle callbacks unrun.
+#[cfg(feature = "workers")]
+pub(crate) unsafe fn cancel_scheduled(g: *mut c_void) {
+    let taken = registry().lock().unwrap().get_mut(&(g as usize)).map(|s| {
+        (
+            core::mem::take(&mut s.timers),
+            core::mem::take(&mut s.raf),
+            core::mem::take(&mut s.idle),
+        )
+    });
+    let Some((timers, raf, idle)) = taken else {
+        return;
+    };
+    for t in timers.values() {
+        unprotect_timer(g, t);
+    }
+    for (_, cb) in raf.into_iter().chain(idle) {
+        capi::JSValueUnprotect(g, cb as usize as capi::JSValueRef);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -239,8 +313,8 @@ fn is_cell(v: u64) -> bool {
 }
 
 #[crate::host_fn]
-unsafe fn perf_now(_g: *mut c_void, _cf: *mut c_void) -> u64 {
-    enc_double(now_ms())
+unsafe fn perf_now(g: *mut c_void, _cf: *mut c_void) -> u64 {
+    enc_double(context_now_ms(g))
 }
 
 #[crate::host_fn]
@@ -475,7 +549,13 @@ pub unsafe fn install(g: *mut c_void) -> i32 {
         return rc;
     }
     let atom = glue::rjs_atom8(g, "timeOrigin".as_ptr(), "timeOrigin".len());
-    glue::rjs_define(g, perf, atom, enc_double(clock().epoch_origin_ms), 0);
+    glue::rjs_define(
+        g,
+        perf,
+        atom,
+        enc_double(clock().epoch_origin_ms + origin_offset_ms(g)),
+        0,
+    );
     glue::rjs_atom_free(g, atom);
     let atom = glue::rjs_atom8(g, "performance".as_ptr(), "performance".len());
     let rc = glue::rjs_define(g, global, atom, perf, 0);
@@ -587,12 +667,15 @@ pub fn in_coalesced_callback() -> bool {
 /// A context's waker. Waiting is done only by the context's own thread.
 pub struct Waker {
     sys: wake_sys::Event,
+    /// The context runs its own loop (a worker): waking it is not the embedder's business.
+    own_loop: AtomicBool,
 }
 
 impl Waker {
     fn new() -> Waker {
         Waker {
             sys: wake_sys::Event::new(),
+            own_loop: AtomicBool::new(false),
         }
     }
 
@@ -628,10 +711,20 @@ pub fn waker(id: crate::context::ContextId) -> std::sync::Arc<Waker> {
 /// for a waker (nobody can be waiting on it).
 pub fn wake(id: crate::context::ContextId) {
     let w = wakers().lock().unwrap().get(&id.0).cloned();
-    if let Some(w) = w {
+    if let Some(w) = &w {
         w.wake();
     }
-    notify_embedder();
+    if !w.is_some_and(|w| w.own_loop.load(Ordering::Relaxed)) {
+        notify_embedder();
+    }
+}
+
+/// Context `id` waits on its own waker, and nothing the embedder pumps needs waking for it.
+#[cfg(feature = "workers")]
+pub(crate) fn set_own_loop(id: crate::context::ContextId) -> std::sync::Arc<Waker> {
+    let w = waker(id);
+    w.own_loop.store(true, Ordering::Relaxed);
+    w
 }
 
 /// A producer of results for a context, delivered inside the pump's budget.
@@ -686,8 +779,21 @@ pub fn set_pump_budget_us(us: u32) {
     PUMP_BUDGET_US.store(us, Ordering::Relaxed);
 }
 
+thread_local! {
+    static THREAD_BUDGET_US: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+}
+
+/// The budget of the pumps this thread runs, in place of the process-wide one. A worker's thread
+/// sets 0: its own loop waits on the waker.
+#[cfg(feature = "workers")]
+pub(crate) fn set_thread_pump_budget_us(us: Option<u32>) {
+    THREAD_BUDGET_US.with(|b| b.set(us));
+}
+
 pub fn pump_budget_us() -> u32 {
-    PUMP_BUDGET_US.load(Ordering::Relaxed)
+    THREAD_BUDGET_US
+        .with(|b| b.get())
+        .unwrap_or_else(|| PUMP_BUDGET_US.load(Ordering::Relaxed))
 }
 
 /// How long the pump spins on `ready` before blocking on the waker: a thread
