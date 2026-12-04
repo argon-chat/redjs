@@ -7,6 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("info") => println!("{{\"target\":\"{}-{}\",\"frontend\":\"{}\",\"engine\":\"{}\",\"tableId\":\"{}\",\"compileOptions\":\"{}\"}}", std::env::consts::ARCH,std::env::consts::OS,redjs::aot::FRONTEND_REVISION,redjs::aot::ENGINE_VERSION,redjs::aot::BUILD_TABLE_ID,redjs::aot::COMPILE_OPTIONS),
         #[cfg(windows)]
         Some("run-two") => return run_two(args.get(2).ok_or("first container required")?, args.get(3).ok_or("second container required")?),
+        #[cfg(windows)]
+        Some("run-two-teardown") => return run_two_teardown(args.get(2).ok_or("first container required")?, args.get(3).ok_or("second container required")?),
         Some("run-verified") => return run_verified(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?),
         Some("reject-handles") => return reject_handles(args.get(2).ok_or("corrupt image path required")?),
         Some("run-stress") => return run_stress(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?),
@@ -696,6 +698,173 @@ fn run_two(first: &str, second: &str) -> Result<(), Box<dyn std::error::Error>> 
         context.to_rust_string(out).map_err(|e| e.to_string())
     });
     println!("a thread with no image: {}", plain.join().unwrap()?);
+    println!("main at the end: {}", tick(&main)?);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn private_bytes() -> usize {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_faults: u32,
+        sizes: [usize; 8],
+        private_usage: usize,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut counters = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    counters.private_usage
+}
+
+/// Runs `body` on a new 8 MiB thread, which hands its context's termination handle back; this
+/// thread keeps ticking `main`, terminates the worker after `after`, and waits for its teardown.
+#[cfg(windows)]
+fn terminate_worker(
+    main: &Context,
+    after: std::time::Duration,
+    body: impl FnOnce(std::sync::mpsc::Sender<redjs::agent::TerminationHandle>) -> Result<String, String>
+        + Send
+        + 'static,
+) -> Result<(String, std::time::Duration), Box<dyn std::error::Error>> {
+    let (to_main, from_worker) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || body(to_main))?;
+    let handle = from_worker.recv()?;
+    let until = std::time::Instant::now() + after;
+    while std::time::Instant::now() < until {
+        tick(main)?;
+    }
+    if !handle.terminate() {
+        return Err("the worker was gone before its termination".into());
+    }
+    let requested = std::time::Instant::now();
+    while !worker.is_finished() {
+        tick(main)?;
+    }
+    let report = worker.join().unwrap()?;
+    Ok((report, requested.elapsed()))
+}
+
+/// Expects `outcome` to be the termination of the script of `context`, then destroys it.
+#[cfg(windows)]
+fn end_terminated(
+    context: Context,
+    handle: &redjs::agent::TerminationHandle,
+    outcome: redjs::api::Result<Value>,
+) -> Result<(), String> {
+    let g = context.raw();
+    let terminated = match outcome {
+        Err(redjs::api::Error::Exception(v)) => unsafe { redjs::agent::is_termination(g, v.0) },
+        _ => false,
+    };
+    if !terminated || !unsafe { redjs::agent::terminating(g) } {
+        return Err(format!(
+            "the script ended without a termination: {outcome:?}"
+        ));
+    }
+    if context.eval("globalThis.__after = 1").is_ok()
+        || !context
+            .global_get("__after")
+            .is_ok_and(|v| v.is_undefined())
+    {
+        return Err("a terminated context ran script".into());
+    }
+    unsafe { redjs::agent::destroy(g, Some(handle)) }.map_err(|_| "script on the stack".to_string())
+}
+
+/// The second image on worker threads, each terminated mid-loop and destroyed before the next
+/// loads it again, while the first image keeps running here; then threads that run no image.
+#[cfg(windows)]
+fn run_two_teardown(first: &str, second: &str) -> Result<(), Box<dyn std::error::Error>> {
+    const ROUNDS: usize = 60;
+    const WARM: usize = 10;
+    let (identity, entry) = sidecar(first)?;
+    let bytes = unsafe { image_in_container(first)? };
+    unsafe {
+        redjs::aot::load_module_image_with_profile(
+            bytes,
+            identity,
+            redjs::aot::MemoryProfile::Default,
+        )?
+    };
+    let further = unsafe { image_in_container(second)? };
+    if unsafe { redjs::aot::admit_further_images(&[further]) } != [true] {
+        return Err("the second image was not admitted".into());
+    }
+    let main = start_realm(entry)?;
+    println!("main: {}", tick(&main)?);
+
+    let (identity, entry) = sidecar(second)?;
+    let mut before = 0;
+    for round in 0..ROUNDS {
+        if round == WARM {
+            main.gc();
+            before = private_bytes();
+        }
+        let spin = ["__spin", "__spinEmpty", "__spinNative"][round % 3];
+        let (report, stopped) = terminate_worker(
+            &main,
+            std::time::Duration::from_millis(40),
+            move |to_main| {
+                unsafe { redjs::aot::load_further_image_on_thread(further, identity)? };
+                let context = start_realm(entry)?;
+                let handle = unsafe { redjs::agent::prepare(context.raw()) };
+                let ticked = tick(&context)?;
+                to_main.send(handle.clone()).unwrap();
+                let f = context.global_get(spin).map_err(|e| e.to_string())?;
+                let outcome = context.call(f, context.global(), &[]);
+                let spun = context
+                    .global_get("__spun")
+                    .and_then(|v| context.to_number(v))
+                    .unwrap_or(-1.0);
+                end_terminated(context, &handle, outcome)?;
+                Ok(format!("{ticked}, {spin} ran {spun} times"))
+            },
+        )?;
+        if round % 10 == 0 || round == ROUNDS - 1 {
+            println!(
+                "round {round}: worker {report}, stopped and destroyed in {stopped:?}; main {}",
+                tick(&main)?
+            );
+        }
+    }
+    main.gc();
+    let grown = private_bytes() as f64 - before as f64;
+    println!(
+        "image workers: {:.0} bytes of private memory per round after {WARM} warm rounds",
+        grown / (ROUNDS - WARM) as f64
+    );
+
+    for round in 0..10 {
+        let (report, stopped) =
+            terminate_worker(&main, std::time::Duration::from_millis(40), |to_main| {
+                redjs::aot::use_no_image_on_thread();
+                let context = Context::new();
+                let handle = unsafe { redjs::agent::prepare(context.raw()) };
+                let mapped = context
+                    .eval("[1, 2, 3].map((x) => x * 2).join()")
+                    .and_then(|v| context.to_rust_string(v))
+                    .map_err(|e| e.to_string())?;
+                to_main.send(handle.clone()).unwrap();
+                let outcome = context.eval("globalThis.n = 0; for (;;) { n++; }");
+                end_terminated(context, &handle, outcome)?;
+                Ok(mapped)
+            })?;
+        if round % 5 == 0 {
+            println!(
+                "a thread with no image, round {round}: {report}, stopped and destroyed in {stopped:?}"
+            );
+        }
+    }
     println!("main at the end: {}", tick(&main)?);
     Ok(())
 }

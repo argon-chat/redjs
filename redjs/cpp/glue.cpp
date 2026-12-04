@@ -67,6 +67,7 @@
 #include <wtf/text/StringBuilder.h>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unicode/udata.h>
 
 // JSC registers unwind info for its JIT pool, LLInt and vmEntry with
@@ -128,6 +129,18 @@ inline bool takeException(VM& vm, uint64_t* out)
         return true;
     }
     return false;
+}
+
+// JSC itself never refuses entry to a VM whose execution is forbidden: WebCore
+// and Bun check the flag at every native call into script. A terminated agent
+// answers each one with its termination exception.
+inline bool forbidsExecution(VM& vm, uint64_t* out)
+{
+    if (!vm.executionForbidden()) [[likely]]
+        return false;
+    if (out)
+        *out = JSValue::encode(vm.ensureTerminationException()->value());
+    return true;
 }
 
 // Our stable typed-array kind ids (mirrored in ffi.rs / C#).
@@ -256,9 +269,8 @@ extern "C" const void* rjs_icu_linked_data()
 extern "C" int32_t rjs_init(const char* options)
 {
 #if !defined(__APPLE__)
-    static bool icuReady = false;
-    if (!icuReady) {
-        icuReady = true;
+    static std::once_flag icuReady;
+    std::call_once(icuReady, [] {
         UErrorCode err = U_ZERO_ERROR;
         if (rjsIcuCommonData) {
             udata_setCommonData(rjsIcuCommonData, &err);
@@ -269,7 +281,7 @@ extern "C" int32_t rjs_init(const char* options)
         udata_setCommonData(U_ICUDATA_ENTRY_POINT, &err);
         if (U_FAILURE(err))
             fprintf(stderr, "[redjs] udata_setCommonData failed: %s (%d)\n", u_errorName(err), static_cast<int>(err));
-    }
+    });
 #endif
 #if REDJS_NO_WASM
     // The archive leaves WebAssembly out; with it off the engine leaves `WebAssembly` undefined.
@@ -527,6 +539,8 @@ static int32_t evalCommon(JSGlobalObject* g, const WTF::String& code, const WTF:
 {
     VM& vm = g->vm();
     RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     auto source = makeSource(code, SourceOrigin(), SourceTaintedOrigin::Untainted, file);
     NakedPtr<Exception> exc;
     JSValue result = evaluate(g, source, jsUndefined(), exc);
@@ -582,6 +596,8 @@ extern "C" int32_t rjs_import_module(void* global, const char* url, size_t urlLe
     auto* g = G(global);
     auto& vm = g->vm();
     RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     auto key = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(url), urlLen });
     auto* promise = g->moduleLoader()->requestImportModuleForKey(g, Identifier::fromString(vm, key), Identifier(), nullptr, nullptr);
     if (takeException(vm, out))
@@ -699,6 +715,8 @@ extern "C" int32_t rjs_eval8_cached_for_source(void* global, const char* src, si
     auto* g = G(global);
     VM& vm = g->vm();
     RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     auto code = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(src), len });
     auto file = urlLen ? WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(url), urlLen }) : WTF::String();
     auto evaluateModule = [&](SourceCode source) {
@@ -1228,6 +1246,8 @@ extern "C" int32_t rjs_call(void* g, uint64_t fnVal, uint64_t thisVal, const uin
     auto callData = JSC::getCallData(f);
     if (callData.type == CallData::Type::None)
         return RJS_BAD_ARG;
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     MarkedArgumentBuffer buf;
     buf.ensureCapacity(argc);
     for (uint32_t i = 0; i < argc; i++)
@@ -1255,6 +1275,8 @@ extern "C" int32_t rjs_construct(void* g, uint64_t ctorVal, const uint64_t* args
     auto constructData = JSC::getConstructData(c);
     if (constructData.type == CallData::Type::None)
         return RJS_BAD_ARG;
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     MarkedArgumentBuffer buf;
     buf.ensureCapacity(argc);
     for (uint32_t i = 0; i < argc; i++)
@@ -2142,6 +2164,145 @@ extern "C" void rjs_release_memory(void* g)
         vm.heap.collectNow(Sync, CollectionScope::Full); // finalize weaks/finalizers freed by pass 1
     }
     WTF::releaseFastMallocFreeMemory();
+}
+
+// ---------------------------------------------------------------------------
+// Agents: a context that owns its thread (a worker), stopped from another
+// thread and destroyed on its own.
+// ---------------------------------------------------------------------------
+
+#include <JavaScriptCore/Protect.h>
+#include <JavaScriptCore/TopExceptionScope.h>
+
+// On the agent's thread, before it runs script. Returns its VM for
+// rjs_agent_request_termination. A trap raised from another thread can only
+// throw an exception that already exists, and a terminated worker never runs
+// script again (WorkerOrWorkletScriptController does the same).
+extern "C" void* rjs_agent_prepare(void* g)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    vm.ensureTerminationException();
+    vm.forbidExecutionOnTermination();
+    return &vm;
+}
+
+// Any thread. `vm` must stay alive for the call: the caller holds the lock
+// that rjs_agent_destroy's caller takes before the VM goes.
+extern "C" void rjs_agent_request_termination(void* vm)
+{
+    static_cast<VM*>(vm)->notifyNeedTermination();
+}
+
+// 1 once termination was requested or has run. The agent's thread.
+extern "C" int32_t rjs_agent_terminating(void* g)
+{
+    VM& vm = G(g)->vm();
+    return vm.executionForbidden() || vm.hasPendingTermination() ? 1 : 0;
+}
+
+// 1 if `v` is the exception a termination throws, which is never an error.
+// No lock: a VM that was terminated already has that exception, and taking the
+// lock would drain microtasks when it is released.
+extern "C" int32_t rjs_is_termination(void* g, uint64_t v)
+{
+    VM& vm = G(g)->vm();
+    if (!vm.executionForbidden() && !vm.hasPendingTermination())
+        return 0;
+    return JSValue::decode(v) == JSValue(vm.ensureTerminationException()->value()) ? 1 : 0;
+}
+
+// No script of `g`'s VM runs after this, queued microtasks included (Bun's
+// GlobalObject::forbidExecution). 2 when JS of it is on the stack.
+extern "C" int32_t rjs_agent_forbid_execution(void* g)
+{
+    VM& vm = G(g)->vm();
+    if (vm.isEntered())
+        return RJS_BAD_ARG;
+    RjsLock lock(vm);
+    vm.defaultMicrotaskQueue().clear();
+    vm.ensureTerminationException();
+    vm.setExecutionForbidden();
+    return RJS_OK;
+}
+
+// Destroys the context's VM, on the thread that created it, with nothing of
+// it on the stack: Bun's worker teardown. Every context of the VM goes; any
+// reference to them after this is a use after free. 2 when JS is running.
+extern "C" int32_t rjs_agent_destroy(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    if (vm.isEntered())
+        return RJS_BAD_ARG;
+    RjsGcObserver* observer = nullptr;
+    {
+        std::lock_guard guard(gcObserversLock());
+        auto& observers = gcObservers();
+        if (auto found = observers.find(vm.identifier().toUInt64()); found != observers.end()) {
+            observer = found->second;
+            observers.erase(found);
+        }
+    }
+    {
+        // ~VM runs inside ~JSLockHolder, before the unlock, as ~VM requires.
+        JSLockHolder holder(vm);
+        if (observer)
+            vm.heap.removeObserver(observer);
+        vm.clearHasTerminationRequest();
+        {
+            auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            scope.clearException();
+        }
+        vm.defaultMicrotaskQueue().clear();
+        vm.deleteAllCode(PreventCollectionAndDeleteAllCode);
+        gcUnprotect(global);
+        global = nullptr;
+        vm.heap.collectNow(Sync, CollectionScope::Full);
+        // The context's own reference, and any the C API handed out for it.
+        while (vm.refCount() > 1)
+            vm.derefSuppressingSaferCPPChecking();
+    }
+    delete observer;
+    return RJS_OK;
+}
+
+// An ArrayBuffer's contents outside any VM: taken from one (which detaches
+// it, without a copy) and adopted by another, on any thread. Shared,
+// non-detachable (WebAssembly memory) and detached buffers are refused.
+extern "C" void* rjs_arraybuffer_take(void* g, uint64_t v, void** data, uint64_t* length)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    auto* jsBuf = dynamicDowncast<JSArrayBuffer>(JSValue::decode(v));
+    ArrayBuffer* impl = jsBuf ? jsBuf->impl() : nullptr;
+    if (!impl || impl->isShared() || !impl->isDetachable() || impl->isDetached())
+        return nullptr;
+    auto contents = std::make_unique<ArrayBufferContents>();
+    if (!impl->transferTo(vm, *contents) || !contents->data())
+        return nullptr;
+    *data = contents->data();
+    *length = contents->sizeInBytes();
+    return contents.release();
+}
+
+// Consumes `contents`, which no longer exists after the call either way.
+extern "C" int32_t rjs_arraybuffer_adopt(void* g, void* contents, uint64_t* out)
+{
+    std::unique_ptr<ArrayBufferContents> owned(static_cast<ArrayBufferContents*>(contents));
+    auto* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    if (!owned)
+        return RJS_BAD_ARG;
+    auto* buffer = JSArrayBuffer::create(vm, global->arrayBufferStructure(ArrayBufferSharingMode::Default), ArrayBuffer::create(WTF::move(*owned)));
+    *out = JSValue::encode(buffer);
+    return RJS_OK;
+}
+
+extern "C" void rjs_arraybuffer_contents_free(void* contents)
+{
+    delete static_cast<ArrayBufferContents*>(contents);
 }
 
 // ---------------------------------------------------------------------------

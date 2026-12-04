@@ -1,0 +1,466 @@
+use super::*;
+use crate::api::{Context, Error, Value};
+use crate::webapi::testing;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const STACK: usize = 8 << 20;
+
+fn on_thread<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(f)
+        .unwrap()
+}
+
+#[cfg(windows)]
+fn private_bytes() -> Option<usize> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_faults: u32,
+        sizes: [usize; 8],
+        private_usage: usize,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut counters = Counters {
+        cb: core::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.private_usage)
+}
+
+#[cfg(not(windows))]
+fn private_bytes() -> Option<usize> {
+    None
+}
+
+/// Allocates, leaves timers armed and promises pending, then is torn down mid-flight.
+const WORKLOAD: &str = r#"
+globalThis.kept = [];
+for (let i = 0; i < 20000; i++) kept.push({ i, s: 'x' + i, a: [i, i + 1] });
+globalThis.fired = 0;
+for (let i = 0; i < 20; i++) setTimeout(() => { fired++; }, i);
+setInterval(() => { kept.push({}); }, 1);
+Promise.resolve().then(() => new Promise((r) => setTimeout(r, 1))).then(() => { fired++; });
+new Promise(() => {});
+queueMicrotask(() => { kept.push(new ArrayBuffer(1 << 16)); });
+new Uint8Array(1 << 20).fill(7).length
+"#;
+
+struct Probe(Arc<AtomicBool>);
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A host object reachable from the global: only the end of its heap finalizes it.
+fn probe(c: &Context) -> Arc<AtomicBool> {
+    let finalized = Arc::new(AtomicBool::new(false));
+    unsafe {
+        let class = crate::webapi::util::make_host_class::<Probe>("Probe");
+        let object =
+            crate::webapi::util::host_create(c.raw(), class, 0, Probe(Arc::clone(&finalized)));
+        c.global_set("probe", Value(object)).unwrap();
+    }
+    finalized
+}
+
+/// One worker's life on the calling thread: create, install the web layer, run, pump, destroy.
+fn worker_cycle() {
+    let c = testing::ctx();
+    let g = c.raw();
+    let handle = unsafe { prepare(g) };
+    let finalized = probe(&c);
+    testing::s(&c, WORKLOAD);
+    let until = Instant::now() + Duration::from_millis(25);
+    while Instant::now() < until {
+        unsafe { crate::web::pump(g, 7, core::ptr::null_mut()) };
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_ne!(testing::s(&c, "fired"), "0", "the timers ran");
+    c.gc();
+    assert!(!finalized.load(Ordering::SeqCst));
+    unsafe { destroy(g, Some(&handle)).unwrap() };
+    assert!(finalized.load(Ordering::SeqCst), "the heap was torn down");
+    assert!(!handle.terminate(), "a destroyed agent is out of reach");
+    assert!(crate::context::id_of(g).is_none());
+    assert!(!crate::webapi::util::has_state(g));
+    assert!(!crate::web::has_scheduler(g));
+}
+
+/// The engine alone: a context without the web layer.
+fn bare_cycle() {
+    let c = Context::new();
+    let g = c.raw();
+    let finalized = probe(&c);
+    testing::s(
+        &c,
+        "globalThis.kept = Array.from({ length: 20000 }, (_, i) => ({ i })); 0",
+    );
+    unsafe { destroy(g, None).unwrap() };
+    assert!(finalized.load(Ordering::SeqCst), "the heap was torn down");
+}
+
+/// Bytes of private memory per cycle once warm, with `threads` threads at a time doing
+/// `cycles` cycles each, one thread per cycle, while a context on this thread keeps working.
+fn growth_per_cycle(threads: usize, cycles: usize, cycle: fn()) -> Option<f64> {
+    let main = testing::ctx();
+    let busy = |c: &Context| {
+        testing::s(
+            c,
+            "globalThis.m = []; for (let i = 0; i < 5000; i++) m.push({ i }); m.length",
+        );
+        c.gc();
+    };
+    let round = |count: usize| {
+        for _ in 0..count {
+            let workers: Vec<_> = (0..threads).map(|_| on_thread(cycle)).collect();
+            while workers.iter().any(|w| !w.is_finished()) {
+                busy(&main);
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        }
+    };
+    round(4);
+    unsafe { glue::rjs_release_memory(main.raw()) };
+    let before = private_bytes()?;
+    round(cycles);
+    unsafe { glue::rjs_release_memory(main.raw()) };
+    let after = private_bytes()?;
+    let per = (after as f64 - before as f64) / (threads * cycles) as f64;
+    eprintln!(
+        "{threads} thread(s) x {cycles}: {:.1} MiB -> {:.1} MiB, {per:.0} bytes per cycle",
+        before as f64 / 1048576.0,
+        after as f64 / 1048576.0
+    );
+    Some(per)
+}
+
+/// A leaked VM with this workload holds about 6 MiB; what remains per cycle is the web layer's
+/// per-context registrations, which are leaked by design.
+const LEAK_BOUND: f64 = 1024.0 * 1024.0;
+
+#[test]
+fn a_worker_vm_is_destroyed_on_its_thread() {
+    for cycle in [bare_cycle, worker_cycle, worker_cycle] {
+        on_thread(cycle).join().unwrap();
+    }
+}
+
+/// Measures the whole process: run it alone.
+#[test]
+#[ignore = "soak: 200 sequential cycles, then 4 threads at once"]
+fn soak_worker_vm_teardown() {
+    let bare = growth_per_cycle(1, 200, bare_cycle);
+    let sequential = growth_per_cycle(1, 200, worker_cycle);
+    let parallel = growth_per_cycle(4, 50, worker_cycle);
+    for per in [bare, sequential, parallel].into_iter().flatten() {
+        assert!(per < LEAK_BOUND, "{per} bytes per cycle");
+    }
+}
+
+#[test]
+fn a_context_with_script_on_the_stack_is_not_destroyed() {
+    on_thread(|| {
+        let c = Context::new();
+        let g = c.raw();
+        let refused = c
+            .function("destroyMe", 0, |g, _| {
+                let refused = matches!(unsafe { destroy(g, None) }, Err(Entered));
+                Value::boolean(refused).0
+            })
+            .unwrap();
+        c.global_set("destroyMe", refused).unwrap();
+        assert_eq!(testing::s(&c, "destroyMe()"), "true");
+        unsafe { destroy(g, None).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+struct Terminated {
+    after_request: Duration,
+    ran_again: bool,
+}
+
+/// A worker runs `src` until the main thread, `after` later, terminates it; it then tears down.
+fn terminate_after(src: &'static str, after: Duration) -> Terminated {
+    let (send_handle, handle) = mpsc::channel();
+    let (send_requested, requested) = mpsc::channel::<Instant>();
+    let worker = on_thread(move || {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        send_handle.send(handle.clone()).unwrap();
+        let exception = match c.eval(src) {
+            Err(Error::Exception(v)) => v,
+            other => panic!("the loop ended without a termination: {other:?}"),
+        };
+        let returned = Instant::now();
+        assert!(unsafe { is_termination(g, exception.0) });
+        assert!(unsafe { terminating(g) });
+        let _ = c.eval("globalThis.ranAgain = true");
+        let ran_again = c
+            .global_get("ranAgain")
+            .map(|v| v.as_bool() == Some(true))
+            .unwrap_or(false);
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+        let after_request = returned - requested.recv().unwrap();
+        Terminated {
+            after_request,
+            ran_again,
+        }
+    });
+    let handle: TerminationHandle = handle.recv().unwrap();
+    std::thread::sleep(after);
+    send_requested.send(Instant::now()).unwrap();
+    assert!(handle.terminate());
+    let out = worker.join().unwrap();
+    assert!(!handle.terminate());
+    out
+}
+
+#[test]
+fn terminate_stops_an_empty_loop_after_it_tiered_up() {
+    let out = terminate_after("for (;;) {}", Duration::from_millis(1500));
+    assert!(
+        out.after_request < Duration::from_secs(1),
+        "{:?}",
+        out.after_request
+    );
+    assert!(!out.ran_again, "a terminated agent runs no script");
+}
+
+#[test]
+fn terminate_stops_a_loop_of_native_calls() {
+    let out = terminate_after(
+        "const big = Array.from({ length: 5000 }, (_, i) => ({ i, s: 'v' + i })); while (true) JSON.stringify(big);",
+        Duration::from_millis(800),
+    );
+    assert!(
+        out.after_request < Duration::from_secs(1),
+        "{:?}",
+        out.after_request
+    );
+    assert!(!out.ran_again);
+}
+
+#[test]
+fn terminate_stops_a_timer_callback_inside_the_pump() {
+    let (send_handle, handle) = mpsc::channel();
+    let worker = on_thread(move || {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        testing::s(&c, "globalThis.after = 0; setTimeout(() => { for (;;) {} }, 0); setTimeout(() => { after++; }, 1); 0");
+        send_handle.send(handle.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        unsafe { crate::web::pump(g, 7, core::ptr::null_mut()) };
+        assert!(unsafe { terminating(g) });
+        unsafe { crate::web::pump(g, 7, core::ptr::null_mut()) };
+        let after = c.global_get("after").unwrap();
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+        after.as_number()
+    });
+    let handle: TerminationHandle = handle.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(handle.terminate());
+    assert_eq!(
+        worker.join().unwrap(),
+        Some(0.0),
+        "nothing ran after the termination"
+    );
+}
+
+#[test]
+fn a_termination_requested_before_the_script_stops_it_on_entry() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        assert!(handle.terminate());
+        match c.eval("globalThis.ran = true") {
+            Err(Error::Exception(v)) => assert!(unsafe { is_termination(g, v.0) }),
+            other => panic!("expected a termination, got {other:?}"),
+        }
+        assert!(c.global_get("ran").unwrap().is_undefined());
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn an_agent_terminated_while_idle_is_destroyed() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        testing::s(
+            &c,
+            "setTimeout(() => {}, 1); Promise.resolve().then(() => {}); 0",
+        );
+        assert!(handle.terminate());
+        assert!(unsafe { terminating(g) });
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn an_ordinary_exception_is_not_a_termination() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        match c.eval("throw new Error('plain')") {
+            Err(Error::Exception(v)) => assert!(!unsafe { is_termination(g, v.0) }),
+            other => panic!("expected an exception, got {other:?}"),
+        }
+        assert!(!unsafe { terminating(g) });
+        assert_eq!(
+            testing::s(&c, "1 + 1"),
+            "2",
+            "an agent keeps running after an error"
+        );
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+/// JSC's GC timers are RunLoop timers of the thread that made the VM: a worker's own cycle runs them.
+#[test]
+fn a_worker_run_loop_fires_its_own_gc_timers() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        let before = c.gc_stats();
+        testing::s(&c, "globalThis.junk = []; for (let i = 0; i < 300000; i++) junk.push({ i }); junk = null; 0");
+        assert!(unsafe { glue::rjs_gc_timers_due_s(g) } >= 0.0, "a GC timer is armed");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut after;
+        loop {
+            unsafe { glue::rjs_run_loop_cycle() };
+            after = c.gc_stats();
+            if after.full_collections > before.full_collections || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            after.full_collections > before.full_collections,
+            "no full collection from the worker's timers"
+        );
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn an_array_buffer_moves_between_two_threads_without_a_copy() {
+    const SIZE: usize = 64 << 20;
+    let (send, receive) = mpsc::channel::<(BufferContents, usize)>();
+    let source = on_thread(move || {
+        let c = testing::ctx();
+        let g = c.raw();
+        let buffer = c
+            .eval("globalThis.b = new ArrayBuffer(64 << 20); const v = new Uint8Array(b); v[0] = 11; v[v.length - 1] = 22; b")
+            .unwrap();
+        let contents = unsafe { BufferContents::take(g, buffer.0) }.expect("an ArrayBuffer");
+        assert_eq!(contents.len(), SIZE);
+        assert_eq!(
+            testing::s(&c, "b.byteLength"),
+            "0",
+            "detached in its own context"
+        );
+        assert!(
+            unsafe { BufferContents::take(g, buffer.0) }.is_none(),
+            "taken once"
+        );
+        let at = contents.as_ptr() as usize;
+        send.send((contents, at)).unwrap();
+        unsafe { destroy(g, None).unwrap() };
+    });
+    let target = on_thread(move || {
+        let (contents, at) = receive.recv().unwrap();
+        let c = testing::ctx();
+        let g = c.raw();
+        let buffer = unsafe { contents.adopt(g) };
+        let info = c.arraybuffer_info(Value(buffer)).unwrap();
+        assert_eq!(info.data as usize, at, "the same bytes, not a copy");
+        c.global_set("b", Value(buffer)).unwrap();
+        let seen = testing::s(
+            &c,
+            "const v = new Uint8Array(b); [b.byteLength, v[0], v[v.length - 1]].join()",
+        );
+        unsafe { destroy(g, None).unwrap() };
+        seen
+    });
+    source.join().unwrap();
+    assert_eq!(target.join().unwrap(), format!("{SIZE},11,22"));
+}
+
+#[test]
+fn contents_nobody_adopts_are_freed() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let taken = || {
+            let buffer = c.eval("new ArrayBuffer(64 << 20)").unwrap();
+            unsafe { BufferContents::take(g, buffer.0) }.unwrap()
+        };
+        drop(taken());
+        let before = private_bytes();
+        for _ in 0..24 {
+            let contents = taken();
+            std::thread::spawn(move || drop(contents)).join().unwrap();
+        }
+        if let (Some(before), Some(after)) = (before, private_bytes()) {
+            let grown = after.saturating_sub(before);
+            assert!(
+                grown < 256 << 20,
+                "{grown} bytes kept after dropping 1.5 GiB of contents"
+            );
+        }
+        unsafe { destroy(g, None).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn shared_and_detached_buffers_are_not_taken() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        for src in [
+            "new Uint8Array(8)",
+            "({})",
+            "(() => { const b = new ArrayBuffer(8); b.transfer(); return b; })()",
+            "typeof SharedArrayBuffer == 'function' ? new SharedArrayBuffer(8) : 0",
+        ] {
+            let v = c.eval(src).unwrap();
+            assert!(unsafe { BufferContents::take(g, v.0) }.is_none(), "{src}");
+        }
+        unsafe { destroy(g, None).unwrap() };
+    })
+    .join()
+    .unwrap();
+}

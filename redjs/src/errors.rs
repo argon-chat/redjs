@@ -87,6 +87,10 @@ thread_local! {
 /// # Safety
 /// `g` must be a live context and the caller must be on its VM thread.
 pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
+    // A terminated agent is exiting, not failing.
+    if glue::rjs_is_termination(g, exc) != 0 {
+        return;
+    }
     match kind {
         ErrKind::PumpCallback | ErrKind::Listener => {
             crate::webapi::report_error::report_exception(g, exc, kind)

@@ -27,6 +27,7 @@
 /// Declare a JSC host callback using the ABI of the compilation target.
 pub use redjs_macros::host_fn;
 
+pub mod agent;
 pub mod api;
 pub mod bytecode;
 pub mod capi;

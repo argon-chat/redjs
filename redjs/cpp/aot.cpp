@@ -794,6 +794,11 @@ extern "C" int32_t rjs_aot_run(void* context, uint32_t module, uint64_t* result)
     auto* global = static_cast<JSGlobalObject*>(context);
     auto& vm = global->vm();
     JSLockHolder lock(vm);
+    // As glue.cpp's forbidsExecution: a terminated agent enters no script.
+    if (vm.executionForbidden()) {
+        *result = JSValue::encode(vm.ensureTerminationException()->value());
+        return 1;
+    }
     AotCatchScope scope(vm);
     if (startedRealms.insert(global).second)
         AOT::hostDidCreateRealm(global);

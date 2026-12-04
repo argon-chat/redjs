@@ -271,6 +271,22 @@ extern "C" {
     /// rjs_release_memory after deleting all compiled code that is not running.
     pub fn rjs_release_memory_and_code(g: *mut c_void);
 
+    /// See `crate::agent`.
+    pub fn rjs_agent_prepare(g: *mut c_void) -> *mut c_void;
+    pub fn rjs_agent_request_termination(vm: *mut c_void);
+    pub fn rjs_agent_terminating(g: *mut c_void) -> i32;
+    pub fn rjs_is_termination(g: *mut c_void, v: u64) -> i32;
+    pub fn rjs_agent_forbid_execution(g: *mut c_void) -> i32;
+    pub fn rjs_agent_destroy(g: *mut c_void) -> i32;
+    pub fn rjs_arraybuffer_take(
+        g: *mut c_void,
+        v: u64,
+        data: *mut *mut c_void,
+        length: *mut u64,
+    ) -> *mut c_void;
+    pub fn rjs_arraybuffer_adopt(g: *mut c_void, contents: *mut c_void, out: *mut u64) -> i32;
+    pub fn rjs_arraybuffer_contents_free(contents: *mut c_void);
+
     pub fn rjs_eval16(
         g: *mut c_void,
         src: *const u16,
