@@ -1101,6 +1101,60 @@ fn a_module_worker_from_a_url_with_imports_is_a_load_failure() {
 }
 
 #[test]
+fn a_module_worker_from_a_url_runs_as_a_module_body() {
+    let c = ctx();
+    s(
+        &c,
+        &format!(
+            "globalThis.got = []; globalThis.errors = []; \
+             globalThis.m = new Worker({:?}, {{ type: 'module' }}); \
+             m.onmessage = e => got.push(e.data); m.onerror = e => errors.push(e); 0",
+            data_url(
+                "#!/usr/bin/env worker\n\
+                 var hidden = 1;\n\
+                 const n = await Promise.resolve(41);\n\
+                 postMessage([n + 1, this === undefined, 'hidden' in self, (function () { return this; })() === undefined]);\n\
+                 await null;\n\
+                 throw new Error('late');"
+            ),
+        ),
+    );
+    assert!(pump_until(
+        &c,
+        "got.length === 1 && errors.length === 1",
+        5000
+    ));
+    ok(
+        &c,
+        "got[0].join() === '42,true,false,true' && errors[0] instanceof ErrorEvent \
+         && errors[0].message.includes('late') && errors[0].lineno === 6",
+    );
+    s(&c, "m.terminate(); 0");
+    settle(&c);
+}
+
+#[test]
+fn a_module_worker_from_a_url_reports_the_column_its_text_has() {
+    let c = ctx();
+    let text = data_url("null.missing;");
+    s(
+        &c,
+        &format!(
+            "globalThis.errors = []; \
+             globalThis.m = new Worker({text:?}, {{ type: 'module' }}); m.onerror = e => errors.push(['module', e.lineno, e.colno]); \
+             globalThis.n = new Worker({text:?}); n.onerror = e => errors.push(['classic', e.lineno, e.colno]); 0",
+        ),
+    );
+    assert!(pump_until(&c, "errors.length === 2", 5000));
+    ok(
+        &c,
+        "errors[0][1] === 1 && errors[0][2] > 0 && errors[0][1] === errors[1][1] && errors[0][2] === errors[1][2]",
+    );
+    s(&c, "m.terminate(); n.terminate(); 0");
+    settle(&c);
+}
+
+#[test]
 #[ignore = "long: 100 worker lifetimes"]
 fn create_and_terminate_soak() {
     if let Some(per_cycle) = soak(100) {

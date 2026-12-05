@@ -96,8 +96,62 @@ pub(super) unsafe fn evaluate(g: *mut c_void, source: &[u8], url: &str) -> Resul
     }
 }
 
-/// `exc`, thrown by evaluating `source` as a classic script, is the SyntaxError of module syntax:
-/// the text is a module and not a script.
+/// Around the text of a module worker that no build bundled: an async function, so the text is
+/// strict, has `this` undefined and declarations of its own, may `await`, and what it throws is
+/// reported. It adds no line in front, so a line of the text keeps its number.
+const MODULE_HEAD: &str = "(async function () {\"use strict\";";
+const MODULE_TAIL: &str = "\n}).call(undefined).catch((e) => reportError(e));";
+
+impl Scope {
+    /// A module worker from a `blob:` or `data:` URL: its text runs inside [`MODULE_HEAD`].
+    pub fn runs_as_written(&self) -> bool {
+        self.module && matches!(self.url.scheme(), "blob" | "data")
+    }
+}
+
+/// Runs `source` as the body of a module with no imports or exports. The exception, if the text
+/// does not parse; what it throws while running is reported instead.
+pub(super) unsafe fn evaluate_module_text(
+    g: *mut c_void,
+    source: &[u8],
+    url: &str,
+) -> Result<(), u64> {
+    let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
+    let mut text = Vec::with_capacity(MODULE_HEAD.len() + source.len() + MODULE_TAIL.len());
+    text.extend_from_slice(MODULE_HEAD.as_bytes());
+    let body = text.len();
+    text.extend_from_slice(source);
+    // A hashbang is only allowed at the very start of a source: here it is a comment.
+    if source.starts_with(b"#!") {
+        text[body..body + 2].copy_from_slice(b"//");
+    }
+    text.extend_from_slice(MODULE_TAIL.as_bytes());
+    evaluate(g, &text, url)
+}
+
+/// The column in the script of `g` as written, for a position in what ran: [`MODULE_HEAD`] shares
+/// the first line with a module worker's text.
+pub(crate) fn column_as_written(
+    g: *mut c_void,
+    kind: crate::errors::ErrKind,
+    filename: &str,
+    line: u32,
+    column: u32,
+) -> u32 {
+    // Relayed from a worker of `g`'s own: it has the column its script was written with.
+    if kind == crate::errors::ErrKind::Worker {
+        return column;
+    }
+    match scope(g) {
+        Some(s) if line == 1 && s.runs_as_written() && filename == s.url.as_str() => {
+            column.saturating_sub(MODULE_HEAD.len() as u32)
+        }
+        _ => column,
+    }
+}
+
+/// `exc`, thrown by evaluating `source` as a script, is the SyntaxError of module syntax: the text
+/// parses as a module and not as a script.
 pub(super) unsafe fn failed_as_module_text(g: *mut c_void, exc: u64, source: &[u8]) -> bool {
     let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
     is_cell(exc)
@@ -142,11 +196,10 @@ pub(crate) unsafe fn to_parent(g: *mut c_void, exc: u64, kind: crate::errors::Er
         return true;
     }
     let (filename, lineno, colno) = if is_cell(exc) {
-        (
-            read_string(g, get(g, exc, "sourceURL")).unwrap_or_default(),
-            number(g, exc, "line"),
-            number(g, exc, "column"),
-        )
+        let filename = read_string(g, get(g, exc, "sourceURL")).unwrap_or_default();
+        let line = number(g, exc, "line");
+        let column = column_as_written(g, kind, &filename, line, number(g, exc, "column"));
+        (filename, line, column)
     } else {
         (String::new(), 0, 0)
     };

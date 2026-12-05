@@ -168,7 +168,7 @@ unsafe fn run_worker(start: Start) {
         messaging::bind(g, glue::rjs_global(g), &inside);
         super::run_init_hook(&shared.info, g);
         glue::rjs_lock(g);
-        let started = start_script(&context, &bytes, &url, module, entry);
+        let started = start_script(&context, &bytes, &url, entry);
         crate::web::checkpoint(g);
         glue::rjs_unlock(g);
         if started {
@@ -191,7 +191,6 @@ unsafe fn start_script(
     context: &crate::api::Context,
     bytes: &[u8],
     url: &::url::Url,
-    module: bool,
     entry: Option<u32>,
 ) -> bool {
     let g = context.raw();
@@ -209,13 +208,15 @@ unsafe fn start_script(
     }
     #[cfg(not(feature = "native-aot"))]
     let _ = entry;
-    match scope::evaluate(g, bytes, url.as_str()) {
+    let as_written = scope::current(g).is_some_and(|s| s.runs_as_written());
+    let evaluated = if as_written {
+        scope::evaluate_module_text(g, bytes, url.as_str())
+    } else {
+        scope::evaluate(g, bytes, url.as_str())
+    };
+    match evaluated {
         Ok(()) => true,
-        Err(exc)
-            if module
-                && matches!(url.scheme(), "blob" | "data")
-                && scope::failed_as_module_text(g, exc, bytes) =>
-        {
+        Err(exc) if as_written && scope::failed_as_module_text(g, exc, bytes) => {
             eprintln!(
                 "[redjs] worker {}: a module worker from a {} URL must not contain import or export \
                  statements, because it is not bundled",

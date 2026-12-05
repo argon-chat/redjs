@@ -221,11 +221,12 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
     let (header, _) = crate::errors::describe(g, exc);
     let message = format!("Uncaught {header}");
     let (filename, lineno, colno) = if is_cell(exc) {
-        (
-            read_string(g, get(g, exc, "sourceURL")).unwrap_or_default(),
-            number_prop(g, exc, "line"),
-            number_prop(g, exc, "column"),
-        )
+        let filename = read_string(g, get(g, exc, "sourceURL")).unwrap_or_default();
+        let line = number_prop(g, exc, "line");
+        let column = number_prop(g, exc, "column");
+        #[cfg(feature = "workers")]
+        let column = super::worker::column_as_written(g, kind, &filename, line, column);
+        (filename, line, column)
     } else {
         (String::new(), 0, 0)
     };

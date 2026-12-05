@@ -21,7 +21,7 @@ use super::util::*;
 use crate::agent::TerminationHandle;
 use crate::context::ContextId;
 
-pub(crate) use scope::{console_to_parent, install_scope, label, to_parent};
+pub(crate) use scope::{column_as_written, console_to_parent, install_scope, label, to_parent};
 
 /// What a script image is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

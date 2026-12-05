@@ -468,9 +468,14 @@ pub(super) unsafe fn string_list(g: *mut c_void, mut items: Vec<Vec<u16>>, sort:
         items.sort();
     }
     let c = cls(g);
-    let strs: Vec<u64> = items.iter().map(|s| js_string16(g, s)).collect();
+    let count = items.len();
     let obj = host_create(g, c.string_list, c.string_list_proto, ListData { items });
-    for (i, s) in strs.into_iter().enumerate() {
+    // Each string goes into the list as it is made: a Vec of them is not a GC root.
+    for i in 0..count {
+        let Some(list) = host_data::<ListData>(g, c.string_list, obj) else {
+            break;
+        };
+        let s = js_string16(g, &list.items[i]);
         glue::rjs_define_index(g, obj, i as u32, s);
     }
     obj
