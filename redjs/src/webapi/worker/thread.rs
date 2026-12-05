@@ -25,19 +25,22 @@ pub(super) struct Start {
     pub inside: Arc<PortCore>,
     pub source: fsutil::Source,
     pub blob: Option<super::super::url::BlobEntry>,
+    pub origin: super::super::origin::Origin,
 }
 
-pub(super) fn spawn(start: Start) {
-    let shared = Arc::clone(&start.shared);
-    let spawned = std::thread::Builder::new()
-        .name(format!("redjs-worker:{}", shared.label()))
-        .stack_size(STACK)
-        .spawn(move || run(start));
-    if spawned.is_err() {
-        super::load_failed(&shared);
-        super::ended(&shared);
-        super::exited(shared.info.id);
+/// Starts the worker's thread. False when the system would not make one.
+pub(super) fn spawn(start: Start) -> bool {
+    #[cfg(test)]
+    if super::tests::spawn_fails(start.shared.info.parent) {
+        return false;
     }
+    // A thread's name cannot hold a NUL; a worker's can.
+    let name = format!("redjs-worker:{}", start.shared.label().replace('\0', ""));
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(STACK)
+        .spawn(move || run(start))
+        .is_ok()
 }
 
 /// However the thread ends, a panic included, the worker lets go of its thread slot, its entry in
@@ -45,16 +48,12 @@ pub(super) fn spawn(start: Start) {
 struct Exit {
     shared: Arc<Shared>,
     inside: Arc<PortCore>,
-    context: Cell<Option<ContextId>>,
 }
 
 impl Drop for Exit {
     fn drop(&mut self) {
         if std::thread::panicking() {
             super::load_failed(&self.shared);
-            if let Some(id) = self.context.get() {
-                super::terminate_children(id);
-            }
         }
         self.inside.close();
         super::ended(&self.shared);
@@ -66,15 +65,41 @@ fn run(start: Start) {
     let exit = Exit {
         shared: Arc::clone(&start.shared),
         inside: Arc::clone(&start.inside),
-        context: Cell::new(None),
     };
     if !exit.shared.stopped() {
         // SAFETY: this thread owns the context it makes and nothing else.
-        unsafe { run_worker(start, &exit.context) };
+        unsafe { run_worker(start) };
     }
 }
 
-unsafe fn run_worker(start: Start, context_id: &Cell<Option<ContextId>>) {
+/// However the thread leaves its context, a panic included, the context and its VM are destroyed.
+struct Teardown<'a> {
+    g: *mut c_void,
+    id: ContextId,
+    handle: crate::agent::TerminationHandle,
+    inside: &'a Arc<PortCore>,
+    url: &'a ::url::Url,
+}
+
+impl Drop for Teardown<'_> {
+    fn drop(&mut self) {
+        super::terminate_children(self.id);
+        // SAFETY: on the thread that made the context, with no script of it on the stack.
+        unsafe {
+            messaging::unbind(self.g, self.inside);
+            scope::leave();
+            crate::web::set_thread_pump_budget_us(None);
+            if crate::agent::destroy(self.g, Some(&self.handle)).is_err() {
+                eprintln!(
+                    "[redjs] worker {}: its context could not be destroyed",
+                    self.url
+                );
+            }
+        }
+    }
+}
+
+unsafe fn run_worker(start: Start) {
     let Start {
         shared,
         url,
@@ -82,6 +107,7 @@ unsafe fn run_worker(start: Start, context_id: &Cell<Option<ContextId>>) {
         inside,
         source,
         blob,
+        origin,
     } = start;
     let Some(bytes) = scope::load(&source, &url, &url, blob.as_ref()) else {
         super::load_failed(&shared);
@@ -105,15 +131,22 @@ unsafe fn run_worker(start: Start, context_id: &Cell<Option<ContextId>>) {
     let Some(id) = crate::context::id_of(g) else {
         return;
     };
-    context_id.set(Some(id));
+    super::super::origin::set(g, origin);
     let handle = crate::agent::prepare(g);
-    shared.publish(id, handle.clone());
+    let _teardown = Teardown {
+        g,
+        id,
+        handle: handle.clone(),
+        inside: &inside,
+        url: &url,
+    };
+    shared.publish(id, handle);
     #[cfg(test)]
     super::tests::after_publish(&shared);
     let waker = crate::web::set_own_loop(id);
     crate::web::set_thread_pump_budget_us(Some(0));
 
-    let scope = scope::enter(Scope {
+    scope::enter(Scope {
         g,
         shared: Arc::clone(&shared),
         url: url.clone(),
@@ -150,16 +183,6 @@ unsafe fn run_worker(start: Start, context_id: &Cell<Option<ContextId>>) {
         super::tests::install_failed(shared.info.parent);
         super::load_failed(&shared);
     }
-
-    super::terminate_children(id);
-    messaging::unbind(g, &inside);
-    inside.close();
-    drop(scope);
-    scope::leave();
-    crate::web::set_thread_pump_budget_us(None);
-    if crate::agent::destroy(g, Some(&handle)).is_err() {
-        eprintln!("[redjs] worker {url}: its context could not be destroyed");
-    }
 }
 
 /// Evaluates the script, or starts the image's entry module. What either throws is reported. False
@@ -175,10 +198,14 @@ unsafe fn start_script(
     #[cfg(feature = "native-aot")]
     if let Some(entry) = entry {
         let _ = context.global_set("__SK_AOT_HOST__", context.global());
-        if let Err(crate::api::Error::Exception(exc)) = context.run_aot_module(entry) {
-            crate::errors::report(g, exc.0, crate::errors::ErrKind::PumpCallback);
-        }
-        return true;
+        return match context.run_aot_module(entry) {
+            Ok(_) => true,
+            Err(crate::api::Error::Exception(exc)) => {
+                crate::errors::report(g, exc.0, crate::errors::ErrKind::PumpCallback);
+                true
+            }
+            Err(_) => false,
+        };
     }
     #[cfg(not(feature = "native-aot"))]
     let _ = entry;

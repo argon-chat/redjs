@@ -13,6 +13,8 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "workers")]
+use super::origin::Origin;
 use super::util::*;
 use super::{events, fsutil, serialize, websocket};
 use crate::glue;
@@ -49,8 +51,8 @@ fn channels() -> &'static Mutex<HashMap<usize, HashMap<String, Vec<u64>>>> {
 
 /// The contexts that have opened a channel: their id and origin, for the other agents' posts.
 #[cfg(feature = "workers")]
-fn agents() -> &'static Mutex<HashMap<usize, (crate::context::ContextId, String)>> {
-    static A: OnceLock<Mutex<HashMap<usize, (crate::context::ContextId, String)>>> =
+fn agents() -> &'static Mutex<HashMap<usize, (crate::context::ContextId, Origin)>> {
+    static A: OnceLock<Mutex<HashMap<usize, (crate::context::ContextId, Origin)>>> =
         OnceLock::new();
     A.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -233,12 +235,11 @@ unsafe fn bc_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     crate::ffi::redjs_protect(g, obj);
     #[cfg(feature = "workers")]
     if let Some(id) = crate::context::id_of(g) {
-        let origin = location_origin(g);
         agents()
             .lock()
             .unwrap()
             .entry(g as usize)
-            .or_insert((id, origin));
+            .or_insert((id, super::origin::of(g)));
     }
     channels()
         .lock()
@@ -329,7 +330,8 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
             return UNDEF;
         }
     };
-    let origin = location_origin(g);
+    let sender = super::origin::of(g);
+    let origin = sender.serialized().to_string();
 
     // The destinations are fixed NOW: every other open channel of this name,
     // in creation order — each gets its own queued task.
@@ -347,7 +349,7 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
                 .iter()
                 .filter(|(k, m)| **k != g as usize && m.get(&name).is_some_and(|v| !v.is_empty()))
                 .filter_map(|(k, _)| agents.get(k))
-                .filter(|(_, o)| *o == origin)
+                .filter(|(_, o)| *o == sender)
                 .map(|(id, _)| *id)
                 .collect()
         };

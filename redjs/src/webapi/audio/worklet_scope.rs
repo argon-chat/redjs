@@ -5,7 +5,7 @@
 //! `import`. The page reaches the thread through [`Command`]s and hears back through [`Reply`]s.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -418,13 +418,12 @@ unsafe fn load_module(g: *mut c_void, id: u64, url: &str, source: &str) {
         url.len(),
         &mut out,
     );
-    let fresh = with(|s| core::mem::take(&mut s.fresh)).unwrap_or_default();
     let result = if status == 0 {
-        Ok(fresh)
+        Ok(())
     } else {
         Err(exception_text(g, out))
     };
-    reply(Reply::Module { id, result });
+    reply_module(id, result);
 }
 
 unsafe fn construct(
@@ -616,21 +615,50 @@ fn first_module_image(first: &Command) -> Option<u32> {
     select_image(image, url)
 }
 
-/// Runs the image's entry module as the module `id`.
-#[cfg(feature = "native-aot")]
-unsafe fn load_image_module(context: &crate::api::Context, id: u64, entry: u32) {
-    let g = context.raw();
-    let _ = context.global_set("__SK_AOT_HOST__", context.global());
-    let result = match context.run_aot_module(entry) {
-        Ok(_) => Ok(()),
-        Err(crate::api::Error::Exception(exception)) => Err(exception_text(g, exception.0)),
-        Err(other) => Err(other.to_string()),
-    };
+/// Answers module `id` with what was registered since the last answer.
+fn reply_module(id: u64, result: Result<(), String>) {
     let fresh = with(|s| core::mem::take(&mut s.fresh)).unwrap_or_default();
     reply(Reply::Module {
         id,
         result: result.map(|()| fresh),
     });
+}
+
+/// Runs the image's entry module as the module `id`. An entry that awaits is answered once it
+/// settles: its promise, protected, is returned.
+#[cfg(feature = "native-aot")]
+unsafe fn load_image_module(context: &crate::api::Context, id: u64, entry: u32) -> Option<u64> {
+    use crate::aot::ModuleEvaluation;
+    let g = context.raw();
+    let _ = context.global_set("__SK_AOT_HOST__", context.global());
+    let result = match context.run_aot_module(entry) {
+        Ok(ModuleEvaluation::Pending(promise)) => {
+            crate::ffi::redjs_protect(g, promise.0);
+            return Some(promise.0);
+        }
+        Ok(ModuleEvaluation::Fulfilled(_)) => Ok(()),
+        Err(crate::api::Error::Exception(exception)) => Err(exception_text(g, exception.0)),
+        Err(other) => Err(other.to_string()),
+    };
+    reply_module(id, result);
+    None
+}
+
+/// Answers module `id` if its entry's `promise` has settled. False while it has not.
+unsafe fn settle_image_module(g: *mut c_void, id: u64, promise: u64) -> bool {
+    let (mut status, mut value) = (0u32, UNDEF);
+    glue::rjs_promise_info(g, promise, &mut status, &mut value);
+    let result = match status {
+        0 => return false,
+        1 => Ok(()),
+        _ => {
+            glue::rjs_promise_mark_handled(g, promise);
+            Err(exception_text(g, value))
+        }
+    };
+    crate::ffi::redjs_unprotect(g, promise);
+    reply_module(id, result);
+    true
 }
 
 unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, sample_rate: u32) {
@@ -646,19 +674,37 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
     let g = context.raw();
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();
-    let mut pending = Some(first);
+    let mut held = VecDeque::from([first]);
+    // A module whose entry awaits, and its promise. Until it settles no other command runs, so
+    // what it registers meanwhile is its own.
+    let mut awaited: Option<(u64, u64)> = None;
     loop {
         loop {
-            let next = match pending.take() {
-                Some(command) => Ok(command),
-                None => commands.try_recv(),
+            let next = match awaited {
+                Some(_) => match commands.try_recv() {
+                    Ok(command) => {
+                        held.push_back(command);
+                        continue;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                },
+                None => match held.pop_front() {
+                    Some(command) => Ok(command),
+                    None => commands.try_recv(),
+                },
             };
             match next {
-                Ok(Command::Module { id, url, source }) => match image.take() {
-                    #[cfg(feature = "native-aot")]
-                    Some(entry) => load_image_module(&context, id, entry),
-                    _ => load_module(g, id, &url, &source),
-                },
+                Ok(Command::Module { id, url, source }) => {
+                    awaited = match image.take() {
+                        #[cfg(feature = "native-aot")]
+                        Some(entry) => load_image_module(&context, id, entry).map(|p| (id, p)),
+                        _ => {
+                            load_module(g, id, &url, &source);
+                            None
+                        }
+                    };
+                }
                 Ok(Command::Construct {
                     node,
                     name,
@@ -710,6 +756,12 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
             }
         }
         glue::rjs_drain_microtasks(g);
+        if let Some((id, promise)) = awaited {
+            if settle_image_module(g, id, promise) {
+                awaited = None;
+                worked = true;
+            }
+        }
         if !worked {
             std::thread::park_timeout(Duration::from_millis(20));
         }

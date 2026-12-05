@@ -402,6 +402,18 @@ pub(super) unsafe fn install(g: *mut c_void) -> Result<(), u64> {
         define(g, location, "reload", make_fn(g, "reload", 0, noop), 0);
         publish(g, "location", location)?;
     }
+    let location = property(g, global, "location")?;
+    let origin = if is_cell(location) {
+        property(g, location, "origin")?
+    } else {
+        UNDEF
+    };
+    let origin = if glue::rjs_kind(g, origin) == 5 {
+        read_string(g, origin).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    super::origin::set_once(g, || super::origin::Origin::parse(&origin));
     Ok(())
 }
 

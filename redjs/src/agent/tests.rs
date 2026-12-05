@@ -72,6 +72,21 @@ fn worker_cycle() {
     assert!(!crate::web::has_scheduler(g));
 }
 
+#[test]
+fn a_second_preparation_is_out_of_reach_after_destroy_too() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let first = unsafe { prepare(g) };
+        let second = unsafe { prepare(g) };
+        unsafe { destroy(g, Some(&second)).unwrap() };
+        assert!(!first.terminate());
+        assert!(!second.terminate());
+    })
+    .join()
+    .unwrap();
+}
+
 /// The engine alone: a context without the web layer.
 fn bare_cycle() {
     let c = Context::new();
@@ -230,6 +245,7 @@ fn terminate_stops_a_loop_of_native_calls() {
 #[test]
 fn terminate_stops_a_timer_callback_inside_the_pump() {
     let (send_handle, handle) = mpsc::channel();
+    let (send_done, done) = mpsc::channel();
     let worker = on_thread(move || {
         let c = testing::ctx();
         let g = c.raw();
@@ -242,16 +258,21 @@ fn terminate_stops_a_timer_callback_inside_the_pump() {
         unsafe { crate::web::pump(g, 7, core::ptr::null_mut()) };
         let after = c.global_get("after").unwrap();
         unsafe { destroy(g, Some(&handle)).unwrap() };
-        after.as_number()
+        send_done.send(after.as_number()).unwrap();
     });
     let handle: TerminationHandle = handle.recv().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(handle.terminate());
-    assert_eq!(
-        worker.join().unwrap(),
-        Some(0.0),
-        "nothing ran after the termination"
-    );
+    let after = match done.recv_timeout(WATCHDOG) {
+        Ok(after) => after,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(worker.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the timer callback kept running after its termination")
+        }
+    };
+    assert_eq!(after, Some(0.0), "nothing ran after the termination");
 }
 
 #[test]

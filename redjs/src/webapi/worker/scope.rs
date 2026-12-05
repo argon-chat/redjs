@@ -63,30 +63,10 @@ pub(super) unsafe fn base_url(g: *mut c_void) -> ::url::Url {
     ::url::Url::parse(&href).unwrap_or_else(|_| ::url::Url::parse("app://redjs/").unwrap())
 }
 
-/// The URL whose origin `url` has: a `blob:` URL's inner one, else `url`.
-pub(super) fn origin_url(url: &::url::Url) -> ::url::Url {
-    if url.scheme() == "blob" {
-        if let Ok(inner) = ::url::Url::parse(url.path()) {
-            return inner;
-        }
-    }
-    url.clone()
-}
+pub(super) use super::super::origin::{inner_url as origin_url, serialize as origin_of};
 
-/// The serialized origin of `url`; `null` when it is opaque (`data:`).
-pub(super) fn origin_of(url: &::url::Url) -> String {
-    let url = origin_url(url);
-    match url.host_str() {
-        Some(host) if url.scheme() != "data" => match url.port() {
-            Some(port) => format!("{}://{host}:{port}", url.scheme()),
-            None => format!("{}://{host}", url.scheme()),
-        },
-        _ => "null".to_string(),
-    }
-}
-
-/// The bytes of `url` for a script of the worker `g`: a same-origin app file, a `blob:` or a
-/// `data:` URL.
+/// The bytes of `url` for a script loaded from `base`: a same-origin app file, a `data:` URL, or
+/// the `blob` its `blob:` URL resolved to for the loading context.
 pub(super) unsafe fn load(
     source: &super::super::fsutil::Source,
     base: &::url::Url,
@@ -94,13 +74,7 @@ pub(super) unsafe fn load(
     blob: Option<&super::super::url::BlobEntry>,
 ) -> Option<Vec<u8>> {
     match url.scheme() {
-        "blob" => match blob {
-            Some(entry) => entry.range.read().ok(),
-            None => super::super::url::lookup_any(url.as_str())?
-                .range
-                .read()
-                .ok(),
-        },
+        "blob" => blob?.range.read().ok(),
         _ => super::super::fsutil::read_script(source, &origin_url(base), url),
     }
 }
@@ -302,8 +276,11 @@ unsafe fn import_scripts(g: *mut c_void, cf: *mut c_void) -> u64 {
             "blob" | "data" => true,
             _ => same_origin(url, &origin),
         };
+        let blob = (url.scheme() == "blob")
+            .then(|| super::super::url::lookup(g, url.as_str()))
+            .flatten();
         let bytes = if local {
-            load(&source, &s.url, url, None)
+            load(&source, &s.url, url, blob.as_ref())
         } else {
             None
         };

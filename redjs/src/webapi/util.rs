@@ -645,20 +645,6 @@ pub fn same_origin(a: &::url::Url, b: &::url::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// `location.origin` of `g`'s global; `""` when it has none.
-pub unsafe fn location_origin(g: *mut c_void) -> String {
-    let loc = get(g, glue::rjs_global(g), "location");
-    if !is_cell(loc) {
-        return String::new();
-    }
-    let o = get(g, loc, "origin");
-    if glue::rjs_kind(g, o) == 5 {
-        read_string(g, o).unwrap_or_default()
-    } else {
-        String::new()
-    }
-}
-
 /// Throws a TypeError into the VM; returns undefined (host-fn return value).
 pub unsafe fn throw_type_error(g: *mut c_void, msg: &str) -> u64 {
     let m: Vec<u16> = msg.encode_utf16().collect();

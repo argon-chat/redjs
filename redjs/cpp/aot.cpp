@@ -406,6 +406,7 @@ struct AdmissionReport {
     size_t bytesReserved;
 };
 AdmissionReport lastAdmission { };
+std::mutex lastAdmissionLock;
 #if defined(_WIN32)
 std::span<const uint8_t> moduleSpanOf(const uint8_t* address)
 {
@@ -736,7 +737,10 @@ extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, con
         admitted[index] = 1;
         ++admittedCount;
     }
-    lastAdmission = report;
+    {
+        std::lock_guard guard(lastAdmissionLock);
+        lastAdmission = report;
+    }
     storageOfImages = { low, static_cast<size_t>(high - low) };
     JSCellButterfly::setStorageOutsideHeap(storageOfImages);
     return admittedCount;
@@ -750,9 +754,14 @@ extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, con
 // What the last rjs_aot_admit_further_images added to the range besides the admitted modules.
 extern "C" void rjs_aot_admission_report(size_t* foreignModulesPinned, size_t* regionsReserved, size_t* bytesReserved)
 {
-    *foreignModulesPinned = lastAdmission.foreignModulesPinned;
-    *regionsReserved = lastAdmission.regionsReserved;
-    *bytesReserved = lastAdmission.bytesReserved;
+    AdmissionReport report;
+    {
+        std::lock_guard guard(lastAdmissionLock);
+        report = lastAdmission;
+    }
+    *foreignModulesPinned = report.foreignModulesPinned;
+    *regionsReserved = report.regionsReserved;
+    *bytesReserved = report.bytesReserved;
 }
 
 // One of the admitted images, for the calling thread: the contexts this thread makes afterwards

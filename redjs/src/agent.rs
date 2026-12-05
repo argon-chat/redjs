@@ -3,7 +3,8 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::glue;
 
@@ -34,13 +35,33 @@ impl TerminationHandle {
     }
 }
 
-/// Makes `g` an agent: a termination ends its script for good. Call before it runs any.
+/// The one handle of each prepared context, so that destroying it leaves none that reaches its VM.
+fn handles() -> MutexGuard<'static, HashMap<usize, TerminationHandle>> {
+    static H: OnceLock<Mutex<HashMap<usize, TerminationHandle>>> = OnceLock::new();
+    H.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Makes `g` an agent: a termination ends its script for good. Call before it runs any. Called
+/// again, it returns the same handle.
 ///
 /// # Safety
 /// `g` is a live context created on this thread, which is the only one that enters it.
 pub unsafe fn prepare(g: *mut c_void) -> TerminationHandle {
-    let vm = glue::rjs_agent_prepare(g);
-    TerminationHandle(Arc::new(Mutex::new(Some(vm as usize))))
+    let vm = glue::rjs_agent_prepare(g) as usize;
+    let mut handles = handles();
+    if let Some(known) = handles.get(&(g as usize)) {
+        let mut slot = known.vm();
+        if *slot == Some(vm) {
+            return known.clone();
+        }
+        // A context that went without `destroy` had this address.
+        *slot = None;
+    }
+    let handle = TerminationHandle(Arc::new(Mutex::new(Some(vm))));
+    handles.insert(g as usize, handle.clone());
+    handle
 }
 
 /// Termination was requested or has run. Then every entry into the agent returns at once.
@@ -73,7 +94,8 @@ pub unsafe fn destroy(g: *mut c_void, handle: Option<&TerminationHandle>) -> Res
     if glue::rjs_agent_forbid_execution(g) != 0 {
         return Err(Entered);
     }
-    if let Some(handle) = handle {
+    let prepared = handles().remove(&(g as usize));
+    for handle in prepared.iter().chain(handle) {
         *handle.vm() = None;
     }
     #[cfg(feature = "native-aot")]

@@ -93,6 +93,7 @@ pub mod mediastream;
 pub mod messaging;
 pub mod mime;
 pub mod navigator;
+mod origin;
 #[cfg(feature = "audio")]
 pub mod osc;
 pub mod path2d;
@@ -277,6 +278,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     #[cfg(feature = "indexeddb")]
     indexeddb::forget(gone);
     navigator::forget(gone);
+    origin::forget(gone);
     path2d::forget(gone);
     permissions::forget(gone);
     platform::forget(gone);

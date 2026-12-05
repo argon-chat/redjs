@@ -246,6 +246,15 @@ impl XhrData {
     }
 }
 
+/// Only the end of its heap finalizes a request that is still in flight.
+impl Drop for XhrData {
+    fn drop(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.abort();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-context classes and the in-flight registry
 // ---------------------------------------------------------------------------

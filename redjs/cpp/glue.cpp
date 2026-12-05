@@ -1022,11 +1022,35 @@ extern "C" void rjs_atom_free(void* g, void* atom)
 // Properties
 // ---------------------------------------------------------------------------
 
+// A terminated agent still answers reads of plain values, which its teardown makes. False for a
+// property that needs script to answer.
+static bool getWithoutScript(JSGlobalObject* go, JSValue base, PropertyName name, JSValue& value)
+{
+    VM& vm = go->vm();
+    if (!base.isObject())
+        return false;
+    PropertySlot slot(base, PropertySlot::InternalMethodType::VMInquiry, &vm);
+    bool found = asObject(base)->getPropertySlot(go, name, slot);
+    if (takeException(vm, nullptr) || slot.isTaintedByOpaqueObject() || (found && !slot.isValue()))
+        return false;
+    value = found ? slot.getValue(go, name) : jsUndefined();
+    return true;
+}
+
 extern "C" int32_t rjs_get(void* g, uint64_t base, void* atom, uint64_t* out)
 {
     JSGlobalObject* go = G(g);
     VM& vm = go->vm();
     RjsLock lock(vm);
+    if (vm.executionForbidden()) [[unlikely]] {
+        JSValue value;
+        if (!getWithoutScript(go, JSValue::decode(base), *static_cast<Identifier*>(atom), value)) {
+            forbidsExecution(vm, out);
+            return RJS_EXCEPTION;
+        }
+        *out = JSValue::encode(value);
+        return RJS_OK;
+    }
     JSValue r = JSValue::decode(base).get(go, *static_cast<Identifier*>(atom));
     if (takeException(vm, out))
         return RJS_EXCEPTION;
@@ -1044,6 +1068,11 @@ extern "C" int32_t rjs_get_many(void* g, uint64_t base, void* const* atoms, size
     if (!b.isObject())
         return RJS_BAD_ARG;
     for (size_t i = 0; i < n; ++i) {
+        if (vm.executionForbidden()) [[unlikely]] {
+            JSValue value;
+            out[i] = JSValue::encode(getWithoutScript(go, b, *static_cast<Identifier*>(atoms[i]), value) ? value : jsUndefined());
+            continue;
+        }
         JSValue r = b.get(go, *static_cast<Identifier*>(atoms[i]));
         out[i] = takeException(vm, nullptr) ? JSValue::encode(jsUndefined()) : JSValue::encode(r);
     }
@@ -1060,6 +1089,13 @@ extern "C" int32_t rjs_get_path(void* g, uint64_t base, void* const* atoms, size
     for (size_t i = 0; i < n; ++i) {
         if (!v.isObject())
             return RJS_BAD_ARG;
+        if (vm.executionForbidden()) [[unlikely]] {
+            if (!getWithoutScript(go, v, *static_cast<Identifier*>(atoms[i]), v)) {
+                forbidsExecution(vm, out);
+                return RJS_EXCEPTION;
+            }
+            continue;
+        }
         v = v.get(go, *static_cast<Identifier*>(atoms[i]));
         if (takeException(vm, out))
             return RJS_EXCEPTION;
@@ -2665,16 +2701,18 @@ struct FieldKeyHash {
 // Field names are `&'static str`s of the program: their atoms are made once
 // per VM and kept for good (an Identifier must not outlive its VM's lock).
 struct FieldAtoms {
-    VM* vm { nullptr };
+    // The address of a destroyed VM is given to a later one; its identifier is not.
+    uint64_t vm { 0 };
     std::unordered_map<std::pair<uintptr_t, size_t>, FieldAtom*, FieldKeyHash> map;
 };
 
 const FieldAtom& fieldAtom(VM& vm, const char* p, size_t n)
 {
     static thread_local FieldAtoms* atoms = nullptr;
-    if (!atoms || atoms->vm != &vm) {
+    uint64_t id = vm.identifier().toUInt64();
+    if (!atoms || atoms->vm != id) {
         atoms = new FieldAtoms;
-        atoms->vm = &vm;
+        atoms->vm = id;
     }
     auto key = std::make_pair(reinterpret_cast<uintptr_t>(p), n);
     auto it = atoms->map.find(key);

@@ -1136,14 +1136,26 @@ fn classes(g: *mut c_void) -> &'static WsClasses {
         .expect("webapi::websocket not installed")
 }
 
-/// `crate::context` fan-out. The protections died with the gone heap; only the
-/// bookkeeping is dropped (no unprotect — there is no VM to call into). The
-/// connection threads run on until the peer closes, exactly as a context
-/// release left them before this hook existed.
+/// `crate::context` fan-out. The protections died with the gone heap, so
+/// nothing is unprotected (there is no VM to call into). The context's
+/// connections are cut and their records dropped: nothing can deliver their
+/// events any more.
 pub(crate) fn forget(gone: crate::context::Gone) {
     classes_reg().lock().unwrap().remove(&gone.key);
     if let Some(v) = live().lock().unwrap().remove(&gone.key) {
         LIVE_COUNT.fetch_sub(v.len(), Ordering::SeqCst);
+    }
+    let owned: Vec<Arc<Shared>> = {
+        let mut conns = conns().lock().unwrap();
+        let ids: Vec<u64> = conns
+            .iter()
+            .filter(|(_, sh)| sh.owner == Some(gone.id))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.iter().filter_map(|id| conns.remove(id)).collect()
+    };
+    for sh in owned {
+        sh.cancel.abort();
     }
 }
 
@@ -1848,6 +1860,9 @@ pub unsafe fn pump(g: *mut c_void) {
             continue;
         }
         for ev in batch {
+            if crate::web::closed(g) {
+                return;
+            }
             // `binaryType` is read per message, as in a browser: a listener
             // that flips it changes only the messages after its own.
             let (origin, binary) = match host_data::<WsData>(g, socket_class, obj) {

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::messaging::{self, PortCore};
+use super::origin::Origin;
 use super::util::*;
 use crate::agent::TerminationHandle;
 use crate::context::ContextId;
@@ -293,12 +294,41 @@ fn launch(start: thread::Start) {
         }
     };
     if let Some(start) = run {
-        thread::spawn(start);
+        run_on_slot(start);
+    }
+}
+
+/// Starts `start` on a thread slot held for it. A worker whose thread cannot be made fails to load
+/// and the next waiting one gets the slot.
+fn run_on_slot(mut start: thread::Start) {
+    loop {
+        let shared = Arc::clone(&start.shared);
+        // Kept until the failure is on its way: the worker's end going first would retire the
+        // `Worker` before its `error` event.
+        let inside = Arc::clone(&start.inside);
+        if thread::spawn(start) {
+            return;
+        }
+        load_failed(&shared);
+        inside.close();
+        ended(&shared);
+        match next_waiting(shared.info.id) {
+            Some(next) => start = next,
+            None => return,
+        }
     }
 }
 
 /// A worker thread is done: the next waiting worker takes its place.
 fn exited(id: u64) {
+    if let Some(start) = next_waiting(id) {
+        run_on_slot(start);
+    }
+}
+
+/// Worker `id` is done with its thread slot: the next waiting worker to run on it, or `None` with
+/// the slot released.
+fn next_waiting(id: u64) -> Option<thread::Start> {
     let (next, dropped) = {
         let mut r = registry().lock().unwrap();
         r.live.remove(&id);
@@ -321,9 +351,7 @@ fn exited(id: u64) {
     for start in &dropped {
         ended(&start.shared);
     }
-    if let Some(start) = next {
-        thread::spawn(start);
-    }
+    next
 }
 
 // ---------------------------------------------------------------------------
@@ -515,23 +543,26 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Ok((module, name)) = options(g, cf_arg(cf, 1)) else {
         return UNDEF;
     };
-    let allowed = match url.scheme() {
-        "blob" | "data" => true,
-        _ => same_origin(&url, &scope::origin_url(&base)),
-    };
-    if !allowed {
+    let creator = super::origin::of(g);
+    if !matches!(url.scheme(), "blob" | "data") && !creator.has(&url) {
         return super::domexception::throw(
             g,
             "SecurityError",
             &format!(
                 "{CONSTRUCT}: Script at '{url}' cannot be accessed from origin '{}'.",
-                scope::origin_of(&base)
+                creator.serialized()
             ),
         );
     }
+    // Held from here on, so revoking the URL after construction does not fail the load. A URL
+    // another origin made resolves to nothing, which is the worker's load failure.
     let blob = (url.scheme() == "blob")
-        .then(|| super::url::lookup_any(url.as_str()))
+        .then(|| super::url::lookup(g, url.as_str()))
         .flatten();
+    let origin = match url.scheme() {
+        "data" => Origin::opaque(),
+        _ => creator,
+    };
 
     let (outside, inside) = PortCore::pair();
     let shared = Arc::new(Shared {
@@ -567,6 +598,7 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         inside,
         source: super::fsutil::source_of(g),
         blob,
+        origin,
     });
     obj
 }

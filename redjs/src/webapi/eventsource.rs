@@ -151,6 +151,15 @@ pub struct EsData {
     retry_ms: u64,
 }
 
+/// Only the end of its heap finalizes a source that is still connected.
+impl Drop for EsData {
+    fn drop(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.abort();
+        }
+    }
+}
+
 struct Classes {
     host: capi::JSClassRef,
     source: Class,

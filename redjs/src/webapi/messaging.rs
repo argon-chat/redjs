@@ -265,11 +265,16 @@ pub(crate) fn post_task(id: ContextId, task: Task) -> bool {
     let Some(inbox) = inbox_of(id) else {
         return false;
     };
-    if inbox.stopped.load(Ordering::Acquire) {
-        return false;
+    {
+        // With the queue locked, as `stop_delivery` stops: a task is queued before the stop and
+        // dropped by it, or not queued at all.
+        let mut tasks = inbox.tasks.lock().unwrap();
+        if inbox.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        tasks.push_back(task);
+        inbox.queued.fetch_add(1, Ordering::AcqRel);
     }
-    inbox.tasks.lock().unwrap().push_back(task);
-    inbox.queued.fetch_add(1, Ordering::AcqRel);
     crate::web::wake(id);
     true
 }
@@ -277,9 +282,12 @@ pub(crate) fn post_task(id: ContextId, task: Task) -> bool {
 /// Drops what is queued for `g` and everything posted to it from now on.
 pub(crate) unsafe fn stop_delivery(g: *mut c_void) {
     let Some(inbox) = inbox(g) else { return };
-    inbox.stopped.store(true, Ordering::Release);
-    let dropped = core::mem::take(&mut *inbox.tasks.lock().unwrap());
-    inbox.queued.store(0, Ordering::Release);
+    let dropped = {
+        let mut tasks = inbox.tasks.lock().unwrap();
+        inbox.stopped.store(true, Ordering::Release);
+        inbox.queued.store(0, Ordering::Release);
+        core::mem::take(&mut *tasks)
+    };
     drop(dropped);
 }
 

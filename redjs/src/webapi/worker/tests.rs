@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -37,6 +37,11 @@ fn max_waits() -> &'static Mutex<HashMap<u64, f64>> {
     H.get_or_init(Default::default)
 }
 
+fn spawn_failures() -> &'static Mutex<HashSet<u64>> {
+    static H: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
 fn install_failures() -> &'static Mutex<HashMap<u64, usize>> {
     static H: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
     H.get_or_init(Default::default)
@@ -65,6 +70,10 @@ pub(super) fn max_wait_ms(parent: u64) -> Option<f64> {
     max_waits().lock().unwrap().get(&parent).copied()
 }
 
+pub(super) fn spawn_fails(parent: u64) -> bool {
+    spawn_failures().lock().unwrap().contains(&parent)
+}
+
 pub(super) fn install_failed(parent: u64) {
     *install_failures()
         .lock()
@@ -85,6 +94,7 @@ impl Drop for Unhook {
         init_hooks().lock().unwrap().remove(&self.0);
         publish_hooks().lock().unwrap().remove(&self.0);
         max_waits().lock().unwrap().remove(&self.0);
+        spawn_failures().lock().unwrap().remove(&self.0);
     }
 }
 
@@ -371,21 +381,229 @@ fn blob_and_nested_workers_run() {
 }
 
 #[test]
-fn a_window_blob_url_loads_in_a_worker_through_fetch() {
+fn a_window_blob_url_loads_in_a_worker_of_its_origin() {
     let c = ctx();
     s(
         &c,
-        "globalThis.u = URL.createObjectURL(new Blob(['payload'])); 0",
-    );
-    let url = s(&c, "u");
-    worker_from(
-        &c,
-        &format!("fetch({url:?}).then(r => r.text()).then(t => postMessage(t), e => postMessage('failed ' + e));"),
-        "",
+        "globalThis.got = []; globalThis.u = URL.createObjectURL(new Blob(['payload'])); \
+         globalThis.lib = URL.createObjectURL(new Blob(['self.imported = true;'])); \
+         const script = `importScripts(${JSON.stringify(lib)}); \
+            fetch(${JSON.stringify(u)}).then(r => r.text()).then(t => postMessage([imported, t]), e => postMessage('failed ' + e));`; \
+         globalThis.w = new Worker(URL.createObjectURL(new Blob([script]))); w.onmessage = e => got.push(e.data); 0",
     );
     assert!(pump_until(&c, "got.length === 1", 5000));
-    ok(&c, "got[0] === 'payload'");
+    ok(&c, "got[0][0] === true && got[0][1] === 'payload'");
     s(&c, "w.terminate(); 0");
+}
+
+/// `fetch(url)` in `c`: its text, or `refused`.
+fn fetched(c: &Context, url: &str) -> String {
+    s(
+        c,
+        &format!(
+            "globalThis.fetched = null; fetch({url:?}).then(r => r.text()).then(t => fetched = t, () => fetched = 'refused'); 0"
+        ),
+    );
+    assert!(pump_until(c, "fetched !== null", 5000));
+    s(c, "fetched")
+}
+
+#[test]
+fn a_blob_url_serves_only_its_makers_origin() {
+    let c = ctx();
+    let other = ctx();
+    crate::webapi::origin::set(
+        other.raw(),
+        crate::webapi::origin::Origin::parse("app://elsewhere"),
+    );
+    let url = s(&c, "URL.createObjectURL(new Blob(['postMessage(1);']))");
+    assert_eq!(fetched(&other, &url), "refused");
+    s(
+        &other,
+        &format!(
+            "location.origin = 'app://redjs'; URL.revokeObjectURL({url:?}); \
+             globalThis.got = []; globalThis.errors = []; globalThis.w = new Worker({url:?}); \
+             w.onmessage = e => got.push(e.data); w.onerror = e => errors.push(e); 0"
+        ),
+    );
+    assert!(pump_until(&other, "errors.length === 1", 5000));
+    settle(&other);
+    pump_for(&other, 20);
+    ok(
+        &other,
+        "errors[0].constructor === Event && got.length === 0",
+    );
+    assert_eq!(fetched(&other, &url), "refused");
+    assert_eq!(fetched(&c, &url), "postMessage(1);");
+}
+
+#[test]
+fn a_data_url_worker_is_of_no_other_origin() {
+    let c = ctx();
+    s(
+        &c,
+        "globalThis.heard = []; globalThis.bc = new BroadcastChannel('opaque'); bc.onmessage = e => heard.push(e.data); \
+         globalThis.u = URL.createObjectURL(new Blob(['self.imported = true;'])); 0",
+    );
+    let url = s(&c, "u");
+    let script = format!(
+        "const bc = new BroadcastChannel('opaque'); bc.onmessage = e => postMessage('heard ' + e.data); \
+         onmessage = () => {{ bc.postMessage('from the worker'); \
+           let imported; try {{ importScripts({url:?}); imported = 'ran'; }} catch (e) {{ imported = e.name; }} \
+           URL.revokeObjectURL({url:?}); \
+           fetch({url:?}).then(() => 'fetched', () => 'refused').then(f => postMessage([imported, f])); }}; \
+         postMessage('ready');"
+    );
+    s(
+        &c,
+        &format!(
+            "globalThis.got = []; globalThis.twin = []; globalThis.w = new Worker({0:?}); w.onmessage = e => got.push(e.data); \
+             globalThis.v = new Worker({0:?}); v.onmessage = e => twin.push(e.data); 0",
+            data_url(&script)
+        ),
+    );
+    assert!(pump_until(
+        &c,
+        "got.length === 1 && twin.length === 1",
+        5000
+    ));
+    s(&c, "bc.postMessage('from the window'); w.postMessage(0); 0");
+    assert!(pump_until(&c, "got.length === 2", 5000));
+    pump_for(&c, 50);
+    ok(
+        &c,
+        "got[1][0] === 'NetworkError' && got[1][1] === 'refused'",
+    );
+    ok(&c, "heard.length === 0 && twin.length === 1");
+    assert_eq!(fetched(&c, &url), "self.imported = true;");
+    s(&c, "w.terminate(); v.terminate(); 0");
+}
+
+#[test]
+fn a_rewritten_location_origin_does_not_move_a_window() {
+    let dir = std::env::temp_dir().join(format!("redjs-origin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("bc.js"),
+        "const bc = new BroadcastChannel('held'); bc.onmessage = e => bc.postMessage('echo ' + e.data); postMessage('ready');",
+    )
+    .unwrap();
+    let c = ctx();
+    crate::webapi::fsutil::set_roots(c.raw(), dir.to_str().unwrap(), "");
+    s(
+        &c,
+        "location.origin = 'app://elsewhere'; \
+         globalThis.got = []; globalThis.heard = []; globalThis.bc = new BroadcastChannel('held'); \
+         bc.onmessage = e => heard.push(e.data); globalThis.w = new Worker('/bc.js'); w.onmessage = e => got.push(e.data); 0",
+    );
+    assert!(pump_until(&c, "got.length === 1", 5000));
+    s(&c, "bc.postMessage('hi'); 0");
+    assert!(pump_until(&c, "heard.length === 1", 5000));
+    ok(
+        &c,
+        "heard[0] === 'echo hi' && URL.createObjectURL(new Blob([])).startsWith('blob:app://redjs/')",
+    );
+    s(&c, "w.terminate(); 0");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn close_drops_the_tasks_its_pump_had_already_taken() {
+    let c = ctx();
+    worker_from(
+        &c,
+        "for (const tag of ['a', 'b']) { const r = new FileReader(); \
+           r.onloadstart = () => { postMessage(tag); close(); }; r.readAsText(new Blob(['x'])); }",
+        "",
+    );
+    assert!(pump_until(&c, "got.length >= 1", 5000));
+    settle(&c);
+    pump_for(&c, 50);
+    ok(&c, "got.length === 1");
+}
+
+#[test]
+fn a_worker_name_may_hold_a_nul() {
+    let c = ctx();
+    worker_from(&c, "postMessage(name);", "a\0b");
+    assert!(pump_until(&c, "got.length === 1", 5000));
+    ok(&c, "got[0] === 'a\\0b'");
+    s(&c, "w.terminate(); 0");
+}
+
+#[test]
+fn a_worker_whose_thread_cannot_be_made_fails_to_load() {
+    let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    spawn_failures().lock().unwrap().insert(context_id(&c));
+    worker_from(&c, "postMessage('ran');", "");
+    assert!(pump_until(&c, "errors.length === 1", 5000));
+    pump_for(&c, 20);
+    ok(&c, "errors[0].constructor === Event && got.length === 0");
+    assert_eq!(live_children(&c), 0);
+    assert_eq!(bound_len(&c), 0, "its Worker is not kept alive");
+}
+
+/// A WebSocket server for one connection, on loopback. Its port, and a channel that hears when
+/// the client's end of the connection goes.
+fn serve_socket() -> (u16, std::sync::mpsc::Receiver<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (gone, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut head = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match sock.read(&mut buf) {
+                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let key = head
+            .lines()
+            .find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap_or_default();
+        let answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            crate::webapi::websocket::accept_key(&key)
+        );
+        if sock.write_all(answer.as_bytes()).is_err() {
+            return;
+        }
+        while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
+        let _ = gone.send(());
+    });
+    (port, heard)
+}
+
+#[test]
+fn terminating_a_worker_cuts_its_web_sockets() {
+    let (port, gone) = serve_socket();
+    let c = ctx();
+    worker_from(
+        &c,
+        &format!(
+            "const ws = new WebSocket('ws://127.0.0.1:{port}/'); ws.onopen = () => postMessage('open'); \
+             ws.onerror = () => postMessage('error');"
+        ),
+        "",
+    );
+    assert!(pump_until(&c, "got.length === 1", 10_000));
+    ok(&c, "got[0] === 'open'");
+    s(&c, "w.terminate(); 0");
+    assert!(
+        gone.recv_timeout(Duration::from_secs(20)).is_ok(),
+        "the connection outlived its worker"
+    );
 }
 
 #[test]
@@ -833,13 +1051,21 @@ fn an_unhandled_rejection_in_a_worker_is_reported_but_not_an_error_event() {
 fn a_panic_on_a_worker_thread_lets_go_of_the_worker() {
     let c = ctx();
     let _unhook = Unhook(context_id(&c));
+    let freed = Arc::new(AtomicUsize::new(0));
+    let f = Arc::clone(&freed);
     init_hooks().lock().unwrap().insert(
         context_id(&c),
-        Arc::new(|_: &WorkerInfo, _: *mut c_void| panic!("from the init hook")),
+        Arc::new(move |_: &WorkerInfo, g: *mut c_void| unsafe {
+            let class = crate::webapi::util::make_host_class::<Probe>("Probe");
+            let probe = crate::webapi::util::host_create(g, class, 0, Probe(Arc::clone(&f)));
+            crate::webapi::util::define(g, crate::glue::rjs_global(g), "probe", probe, 0);
+            panic!("from the init hook")
+        }),
     );
     worker_from(&c, "postMessage('ran');", "panics");
     assert!(pump_until(&c, "errors.length === 1", 5000));
     settle(&c);
+    assert_eq!(freed.load(Ordering::SeqCst), 1, "its heap was torn down");
     pump_for(&c, 20);
     ok(&c, "errors[0].constructor === Event && got.length === 0");
     assert_eq!(bound_len(&c), 0, "its Worker is not kept alive");

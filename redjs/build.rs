@@ -889,7 +889,9 @@ fn link_engine_dll(
         "rjs_init",
         "rjs_set_icu_decompress",
         "rjs_icu_zstd_dict",
-        "JSGlobalContextCreate",
+        "JSContextGroupCreate",
+        "JSGlobalContextCreateInGroup",
+        "JSContextGroupRelease",
     ] {
         assert!(
             exports.contains(required),

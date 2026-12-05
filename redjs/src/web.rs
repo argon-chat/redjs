@@ -131,6 +131,8 @@ struct Scheduler {
     idle_next_id: u32,
     /// Native one-shot tasks (async semantics for native APIs: image loads…).
     native: Vec<(f64, NativeTask)>,
+    /// A worker that called `close()`: no task of it starts any more.
+    closed: bool,
 }
 
 /// Schedules a native task on this context's pump (spec-async operations of
@@ -236,23 +238,36 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     }
 }
 
+/// `g` was closed to tasks by [`cancel_scheduled`].
+pub(crate) fn closed(g: *mut c_void) -> bool {
+    registry()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .is_some_and(|s| s.closed)
+}
+
 pub(crate) fn has_scheduler(g: *mut c_void) -> bool {
     registry().lock().unwrap().contains_key(&(g as usize))
 }
 
-/// Drops `g`'s timers, animation frame and idle callbacks unrun.
+/// Closes `g` to tasks: its timers, animation frame and idle callbacks and its native tasks are
+/// dropped unrun, those a pump has already taken out included.
 #[cfg(feature = "workers")]
 pub(crate) unsafe fn cancel_scheduled(g: *mut c_void) {
-    let taken = registry().lock().unwrap().get_mut(&(g as usize)).map(|s| {
+    let taken = {
+        let mut reg = registry().lock().unwrap();
+        let s = reg.entry(g as usize).or_default();
+        s.closed = true;
         (
             core::mem::take(&mut s.timers),
             core::mem::take(&mut s.raf),
             core::mem::take(&mut s.idle),
+            core::mem::take(&mut s.native),
         )
-    });
-    let Some((timers, raf, idle)) = taken else {
-        return;
     };
+    let (timers, raf, idle, native) = taken;
+    drop(native);
     for t in timers.values() {
         unprotect_timer(g, t);
     }
@@ -1197,6 +1212,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
             due
         };
         for task in due_native {
+            if closed(g) {
+                break;
+            }
             {
                 let _profile = crate::profiling::span("native", "Async native task");
                 task(g);
@@ -1330,7 +1348,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         }
     }
 
-    if flags & PUMP_TIMERS != 0 {
+    if flags & PUMP_TIMERS != 0 && !closed(g) {
         // Permission `change` delivery. One `drain_changes()` call, and nothing
         // at all unless a host is installed and reports a subscription.
         crate::webapi::permissions::pump(g);
@@ -1351,7 +1369,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     }
 
     #[cfg(feature = "audio")]
-    if flags & PUMP_TIMERS != 0 {
+    if flags & PUMP_TIMERS != 0 && !closed(g) {
         // Web Audio upkeep: firewheel graph update, AudioParam timelines,
         // scheduled starts/stops, `onended` dispatch.
         crate::webapi::audio::pump(g);
