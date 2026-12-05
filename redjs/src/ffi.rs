@@ -234,7 +234,12 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
     #[cfg(not(feature = "native-aot"))]
     let aot_global: *mut c_void = null_mut();
     let g = if aot_global.is_null() {
-        capi::JSGlobalContextCreate(null_mut())
+        // Not `JSGlobalContextCreate`: on Darwin it gives every context of a process that links
+        // the engine statically one shared VM.
+        let group = capi::JSContextGroupCreate();
+        let g = capi::JSGlobalContextCreateInGroup(group, null_mut());
+        capi::JSContextGroupRelease(group);
+        g
     } else {
         aot_global
     };
