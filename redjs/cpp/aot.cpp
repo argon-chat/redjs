@@ -459,8 +459,9 @@ bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, const std::vector<
             auto* base = static_cast<const uint8_t*>(region.AllocationBase);
             if (std::find(known.begin(), known.end(), base) == known.end()) {
                 // A section mapped as an image that the loader does not track can be unmapped at any
-                // time, and so can a module that is not pinned.
-                if (moduleBaseOf(at) != base)
+                // time, and so can a module that is not pinned. Asked by its base: the view of some
+                // system modules (D3D12Core.dll) runs past SizeOfImage, where the loader names none.
+                if (moduleBaseOf(base) != base)
                     return false;
                 if (std::find(gap.foreignModules.begin(), gap.foreignModules.end(), base) == gap.foreignModules.end())
                     gap.foreignModules.push_back(base);
