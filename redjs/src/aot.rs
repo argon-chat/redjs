@@ -10,7 +10,7 @@ use std::path::Path;
 mod macho;
 
 /// Exact experimental frontend/wire-table provenance.
-pub const FRONTEND_REVISION: &str = "237bba51e98a8b3d5b62d2d6c33853c2e83820a7";
+pub const FRONTEND_REVISION: &str = "87cb532dc8681437cdbbf19d612f9cccabdd0037";
 pub const ENGINE_VERSION: &str = env!("REDJS_AOT_ENGINE_VERSION");
 pub const BUILD_TABLE_ID: &str = env!("REDJS_AOT_TABLE_ID");
 #[cfg(windows)]

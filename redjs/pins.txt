@@ -9,40 +9,40 @@
 # Bumping is: edit this file, run ./setup.ps1, run ./build.ps1 -Test.
 # Format: `key = value`, `#` starts a comment.
 
-# oven-sh/WebKit release used by Bun main/canary 237bba51e (2026-11-16).
+# oven-sh/WebKit release used by Bun main 87cb532dc (2026-12-05).
 # Stable Bun 1.4.4 predates AOT; this pin deliberately adopts its tested successor.
-webkit.tag     = autobuild-3bc94211496460feda299ef85eef710eb67fafb3
+webkit.tag     = autobuild-21a350edab3cbc4a789d6515e14213a408af6868
 # What the prebuilt says about itself: `BUN_WEBKIT_VERSION` in
 # include/cmakeconfig.h. build.rs compares this, so a hand-extracted tarball is
 # held to the same pin as a fetched one.
-webkit.version = 3bc94211496460feda299ef85eef710eb67fafb3
+webkit.version = 21a350edab3cbc4a789d6515e14213a408af6868
 # The non-LTO AOT variant contains the compiler/image runtime AND normal JIT.
 # The plain twin has ENABLE_AOT=0 even at the same commit; verify both fields.
 # Never -lto: link.exe cannot consume the ThinLTO archive.
 webkit.aot     = 1
 webkit.asset   = bun-webkit-windows-amd64-aot.tar.gz
-webkit.sha256  = 837f06ecd569791d4497ea7e8703f636fac5a1869ca5ee7c5f49b4c4eaa40e3d
+webkit.sha256  = 7a9c37929a71558d76844e9f617287766a2192c38fa422c6c64b640ed64b0410
 
 # Unix builds of the SAME engine and AOT variant. Keep Windows keys above
 # stable: existing embedders read them directly.
 webkit.linux-amd64.asset = bun-webkit-linux-amd64-aot.tar.gz
-webkit.linux-amd64.sha256 = 58078c31149baa320f2b4481289086d63f9a0323a06e98e180c6d78f0dbb8655
+webkit.linux-amd64.sha256 = 67ad33b7736e4423d47431fa3bdf7c436b85912dd8a556cb786c55b01f498a4c
 webkit.linux-arm64.asset = bun-webkit-linux-arm64-aot.tar.gz
-webkit.linux-arm64.sha256 = 20d362a68b6cd83a06ce42ebbe18ddcf8df8d8998374ee7665d71fe6944c7e0b
+webkit.linux-arm64.sha256 = b4c86236550e3d9d9a150e7d8570f7f481b8908d9b05a65a6556bf7a283c2bcb
 webkit.macos-amd64.asset = bun-webkit-macos-amd64-aot.tar.gz
-webkit.macos-amd64.sha256 = 2a0b8ea265cef41d3c2860b4f44da38c77f949c721f626dc867cbe62c094b5f6
+webkit.macos-amd64.sha256 = 670be698a2b4371bf9d0be40229ca58fbdb8be70ab8e1e0ef39504acd368c62a
 webkit.macos-arm64.asset = bun-webkit-macos-arm64-aot.tar.gz
-webkit.macos-arm64.sha256 = e98ec1a90c0594f607c3aaadc1da599c9da1488e208f7d391e00de7c090b0be4
+webkit.macos-arm64.sha256 = cc6969b6373db9e82eb1c4577efc4aff6410410be0fe89fce2c597c7706e22f8
 
 # sha256 of the root-only ICU data package the `icu-root` feature links: the
 # items icu-root.txt names, cut from each platform's prebuilt (build_icu.rs).
-icu.root.windows-amd64.sha256 = af5e0bd80970780ae1a710b14308364c74f02a2dc789a5eeae7141e46d35ca71
-icu.root.linux-amd64.sha256   = af5e0bd80970780ae1a710b14308364c74f02a2dc789a5eeae7141e46d35ca71
-icu.root.linux-arm64.sha256   = af5e0bd80970780ae1a710b14308364c74f02a2dc789a5eeae7141e46d35ca71
+icu.root.windows-amd64.sha256 = a904bd6af1b4539e746b3195e577d22d384d2dbf777ce6da2610218c6ee3efe1
+icu.root.linux-amd64.sha256   = a904bd6af1b4539e746b3195e577d22d384d2dbf777ce6da2610218c6ee3efe1
+icu.root.linux-arm64.sha256   = a904bd6af1b4539e746b3195e577d22d384d2dbf777ce6da2610218c6ee3efe1
 
 # oven-sh/mimalloc, the allocator this JSC build calls
 # directly (USE_MIMALLOC=1, USE_EXTERNAL_MIMALLOC=1): the embedder links it.
-# Same commit as Bun 237bba51e's scripts/build/deps/mimalloc.ts. MIT.
+# Same commit as Bun 87cb532dc's scripts/build/deps/mimalloc.ts. MIT.
 mimalloc.commit = 5945551d9ea1e3c83dbf5b198b00a3ec51aee395
 # sha256 over the EXTRACTED tree (src/, include/, LICENSE) rather than over the
 # GitHub archive, whose gzip bytes GitHub does not promise to keep stable. It is

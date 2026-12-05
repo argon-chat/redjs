@@ -675,7 +675,7 @@ extern "C" size_t rjs_bytecode_cache_options(void* g, uint8_t* destination, size
     RjsLock lock(G(g)->vm());
     WTF::StringBuilder builder;
     Options::dumpAllOptionsInALine(builder);
-    auto options = builder.toString().utf8();
+    auto options = makeUTF8CString(builder.toString());
     if (destination && capacity >= options.length())
         std::memcpy(destination, options.data(), options.length());
     return options.length();
@@ -1295,7 +1295,7 @@ extern "C" int32_t rjs_profile_function_info(void* g, uint64_t value, RjsProfile
         return 0;
     std::memset(out, 0, sizeof(*out));
     auto copy = [](const String& value, char* destination, size_t capacity) -> uint32_t {
-        auto bytes = value.utf8();
+        auto bytes = makeUTF8CString(value);
         size_t length = bytes.length() < capacity ? bytes.length() : capacity;
         if (length)
             std::memcpy(destination, bytes.data(), length);

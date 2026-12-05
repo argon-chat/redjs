@@ -160,7 +160,7 @@ extern "C" void* rjs_aot_compile(const uint8_t* program, size_t length, const ui
         for (const auto& record : output.records<AOT::Wire::InternalErrorRecord>(AOT::Wire::ResultSection::InternalErrors))
             append(record.message);
     }
-    compilation->diagnostic = messages.toString().utf8();
+    compilation->diagnostic = makeUTF8CString(messages.toString());
     return compilation.release();
 }
 
@@ -628,7 +628,7 @@ extern "C" uint32_t rjs_aot_load_file_with_profile(const char16_t* path, size_t 
     // uses the descriptor entry point so non-UTF-8 filesystem paths also work.
     if (std::find(path, path + length, char16_t { 0 }) != path + length)
         return static_cast<uint32_t>(AOT::Wire::ImageVerdict::CannotReadExecutable);
-    auto terminated = String(std::span<const char16_t> { path, length }).utf8();
+    auto terminated = makeUTF8CString(String(std::span<const char16_t> { path, length }));
     int file = open(reinterpret_cast<const char*>(terminated.data()), O_RDONLY | O_CLOEXEC);
     if (file < 0)
         return static_cast<uint32_t>(AOT::Wire::ImageVerdict::CannotReadExecutable);
