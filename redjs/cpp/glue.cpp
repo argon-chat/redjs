@@ -2343,6 +2343,10 @@ extern "C" int32_t rjs_agent_forbid_execution(void* g)
     return RJS_OK;
 }
 
+namespace {
+void dropFieldAtoms(VM&);
+}
+
 // Destroys the context's VM, on the thread that created it, with nothing of
 // it on the stack. Every context of the VM goes; any
 // reference to them after this is a use after free. 2 when JS is running.
@@ -2372,6 +2376,7 @@ extern "C" int32_t rjs_agent_destroy(void* g)
             scope.clearException();
         }
         vm.defaultMicrotaskQueue().clear();
+        dropFieldAtoms(vm);
         vm.deleteAllCode(PreventCollectionAndDeleteAllCode);
         gcUnprotect(global);
         global = nullptr;
@@ -2699,30 +2704,36 @@ struct FieldKeyHash {
 };
 
 // Field names are `&'static str`s of the program: their atoms are made once
-// per VM and kept for good (an Identifier must not outlive its VM's lock).
-struct FieldAtoms {
-    // The address of a destroyed VM is given to a later one; its identifier is not.
-    uint64_t vm { 0 };
-    std::unordered_map<std::pair<uintptr_t, size_t>, FieldAtom*, FieldKeyHash> map;
-};
+// per VM and kept until it is destroyed (an Identifier must not outlive its
+// VM's lock).
+using FieldAtoms = std::unordered_map<std::pair<uintptr_t, size_t>, std::unique_ptr<FieldAtom>, FieldKeyHash>;
+
+// Keyed by the VM's identifier: the address of a destroyed VM is given to a
+// later one, its identifier is not.
+std::unordered_map<uint64_t, FieldAtoms>& fieldAtomsOfThread()
+{
+    // Never destroyed: a thread may end with its VM alive, and an Identifier
+    // is released under its VM's lock only.
+    static thread_local auto* atoms = new std::unordered_map<uint64_t, FieldAtoms>;
+    return *atoms;
+}
+
+void dropFieldAtoms(VM& vm)
+{
+    fieldAtomsOfThread().erase(vm.identifier().toUInt64());
+}
 
 const FieldAtom& fieldAtom(VM& vm, const char* p, size_t n)
 {
-    static thread_local FieldAtoms* atoms = nullptr;
-    uint64_t id = vm.identifier().toUInt64();
-    if (!atoms || atoms->vm != id) {
-        atoms = new FieldAtoms;
-        atoms->vm = id;
-    }
+    FieldAtoms& atoms = fieldAtomsOfThread()[vm.identifier().toUInt64()];
     auto key = std::make_pair(reinterpret_cast<uintptr_t>(p), n);
-    auto it = atoms->map.find(key);
-    if (it != atoms->map.end())
+    auto it = atoms.find(key);
+    if (it != atoms.end())
         return *it->second;
     auto s = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(p), n });
-    auto* atom = new FieldAtom { Identifier::fromString(vm, s), std::nullopt };
+    auto atom = std::make_unique<FieldAtom>(FieldAtom { Identifier::fromString(vm, s), std::nullopt });
     atom->index = parseIndex(atom->id);
-    atoms->map.emplace(key, atom);
-    return *atom;
+    return *atoms.emplace(key, std::move(atom)).first->second;
 }
 
 struct JsonBuilder {

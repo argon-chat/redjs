@@ -675,24 +675,25 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();
     let mut held = VecDeque::from([first]);
-    // A module whose entry awaits, and its promise. Until it settles no other command runs, so
-    // what it registers meanwhile is its own.
+    // A module whose entry awaits, and its promise. Modules evaluate one at a time: later ones are
+    // held until it settles, so what is registered meanwhile is its own. Other commands run.
     let mut awaited: Option<(u64, u64)> = None;
     loop {
         loop {
-            let next = match awaited {
-                Some(_) => match commands.try_recv() {
-                    Ok(command) => {
-                        held.push_back(command);
-                        continue;
+            let next = match held.pop_front() {
+                Some(command) if awaited.is_none() => Ok(command),
+                front => {
+                    if let Some(command) = front {
+                        held.push_front(command);
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return,
-                },
-                None => match held.pop_front() {
-                    Some(command) => Ok(command),
-                    None => commands.try_recv(),
-                },
+                    match commands.try_recv() {
+                        Ok(module @ Command::Module { .. }) if awaited.is_some() => {
+                            held.push_back(module);
+                            continue;
+                        }
+                        other => other,
+                    }
+                }
             };
             match next {
                 Ok(Command::Module { id, url, source }) => {

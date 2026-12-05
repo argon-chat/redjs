@@ -11,6 +11,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "workers")]
@@ -43,11 +44,16 @@ fn classes(g: *mut c_void) -> &'static PlatformClasses {
         .expect("webapi::platform not installed")
 }
 
-/// Open channels per context: name → protected channel objects.
-fn channels() -> &'static Mutex<HashMap<usize, HashMap<String, Vec<u64>>>> {
-    static C: OnceLock<Mutex<HashMap<usize, HashMap<String, Vec<u64>>>>> = OnceLock::new();
+/// A protected channel object and its place in the order all channels were opened in.
+type Channel = (u64, u64);
+
+/// Open channels per context, by name.
+fn channels() -> &'static Mutex<HashMap<usize, HashMap<String, Vec<Channel>>>> {
+    static C: OnceLock<Mutex<HashMap<usize, HashMap<String, Vec<Channel>>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// The contexts that have opened a channel: their id and origin, for the other agents' posts.
 #[cfg(feature = "workers")]
@@ -248,7 +254,7 @@ unsafe fn bc_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         .or_default()
         .entry(name)
         .or_default()
-        .push(obj);
+        .push((obj, OPENED.fetch_add(1, Ordering::Relaxed)));
     obj
 }
 
@@ -278,14 +284,19 @@ unsafe fn queue_delivery(
     );
 }
 
-/// Every open channel `name` of `g` other than `except`, in creation order.
-fn open_channels(g: *mut c_void, name: &str, except: u64) -> Vec<u64> {
+/// Every open channel `name` of `g` other than `except` opened before `until`, in creation order.
+fn open_channels(g: *mut c_void, name: &str, except: u64, until: u64) -> Vec<u64> {
     channels()
         .lock()
         .unwrap()
         .get(&(g as usize))
         .and_then(|m| m.get(name))
-        .map(|v| v.iter().copied().filter(|&t| t != except).collect())
+        .map(|v| {
+            v.iter()
+                .filter(|&&(t, opened)| t != except && opened < until)
+                .map(|&(t, _)| t)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -335,11 +346,12 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
 
     // The destinations are fixed NOW: every other open channel of this name,
     // in creation order — each gets its own queued task.
-    for dest in open_channels(g, &name, this) {
+    let posted = OPENED.load(Ordering::Relaxed);
+    for dest in open_channels(g, &name, this, posted) {
         queue_delivery(g, dest, Arc::clone(&serialized), origin.clone());
     }
-    // Other agents of the same origin (workers, their creator): each picks its channels of this
-    // name when the task reaches it.
+    // Other agents of the same origin (workers, their creator): each delivers to its channels of
+    // this name that were open at this post.
     #[cfg(feature = "workers")]
     {
         let others: Vec<crate::context::ContextId> = {
@@ -357,7 +369,7 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
             let serialized = Arc::clone(&serialized);
             let (name, origin) = (name.clone(), origin.clone());
             super::messaging::run_on(id, move |g| unsafe {
-                for dest in open_channels(g, &name, UNDEF) {
+                for dest in open_channels(g, &name, UNDEF, posted) {
                     queue_delivery(g, dest, Arc::clone(&serialized), origin.clone());
                 }
             });
@@ -383,7 +395,7 @@ unsafe fn bc_close(g: *mut c_void, cf: *mut c_void) -> u64 {
         match reg.get_mut(&(g as usize)).and_then(|m| m.get_mut(&name)) {
             Some(list) => {
                 let before = list.len();
-                list.retain(|&t| t != this);
+                list.retain(|&(t, _)| t != this);
                 before != list.len()
             }
             None => false,
