@@ -34,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_set>
+#include <vector>
 #include <utility>
 #if defined(_WIN32)
 #include <windows.h>
@@ -393,8 +394,87 @@ std::span<const uint8_t> mappedMachOImage(const void* address)
 }
 #endif
 
+// The engine tells an image's data from heap storage by one range of addresses, which the first
+// image sets to itself. Further images have to lie in it, so before any context exists the range
+// grows over the modules that hold them, and what is free between those modules is reserved for
+// the life of the process. Every module in the range is pinned: nothing but mapped modules and
+// those reservations is ever in it, so heap storage never is.
+std::span<const uint8_t> storageOfImages;
+struct AdmissionReport {
+    size_t foreignModulesPinned;
+    size_t regionsReserved;
+    size_t bytesReserved;
+};
+AdmissionReport lastAdmission { };
+std::mutex lastAdmissionLock;
+#if defined(_WIN32)
+std::span<const uint8_t> moduleSpanOf(const uint8_t* address)
+{
+    const uint8_t* base = moduleBaseOf(address);
+    if (!base)
+        return { };
+    auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    return { base, headers->OptionalHeader.SizeOfImage };
+}
+bool pinModule(const uint8_t* base)
+{
+    HMODULE module = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(base), &module)
+        && reinterpret_cast<const uint8_t*>(module) == base;
+}
+// What lies between two modules that are to share the range.
+struct Gap {
+    std::vector<uint8_t*> reserved;
+    std::vector<size_t> reservedSizes;
+    std::vector<const uint8_t*> foreignModules;
+    void release()
+    {
+        for (auto* start : reserved)
+            VirtualFree(start, 0, MEM_RELEASE);
+        reserved.clear();
+        reservedSizes.clear();
+    }
+};
+// [from, to) holds only modules the loader tracks and free space, which is reserved. `known` are the
+// modules already in the range; the others found are listed in `gap` to be pinned.
+bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, const std::vector<const uint8_t*>& known, Gap& gap)
+{
+    constexpr uintptr_t granule = 65536;
+    for (const uint8_t* at = from; at < to;) {
+        MEMORY_BASIC_INFORMATION region;
+        if (!VirtualQuery(at, &region, sizeof(region)))
+            return false;
+        const uint8_t* end = std::min(static_cast<const uint8_t*>(region.BaseAddress) + region.RegionSize, to);
+        if (region.State == MEM_FREE) {
+            // What is left of a granule after a module cannot be allocated by anyone.
+            auto* start = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(at) + granule - 1) & ~(granule - 1));
+            if (start < end) {
+                auto* reservation = static_cast<uint8_t*>(VirtualAlloc(start, end - start, MEM_RESERVE, PAGE_NOACCESS));
+                if (!reservation)
+                    return false;
+                gap.reserved.push_back(reservation);
+                gap.reservedSizes.push_back(static_cast<size_t>(end - start));
+            }
+        } else if (region.Type == MEM_IMAGE) {
+            auto* base = static_cast<const uint8_t*>(region.AllocationBase);
+            if (std::find(known.begin(), known.end(), base) == known.end()) {
+                // A section mapped as an image that the loader does not track can be unmapped at any
+                // time, and so can a module that is not pinned.
+                if (moduleBaseOf(at) != base)
+                    return false;
+                if (std::find(gap.foreignModules.begin(), gap.foreignModules.end(), base) == gap.foreignModules.end())
+                    gap.foreignModules.push_back(base);
+            }
+        } else
+            return false;
+        at = end;
+    }
+    return true;
+}
+#endif
+
 #if defined(_WIN32) || defined(__APPLE__)
-AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const std::array<uint8_t, 16>& identity)
+AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const std::array<uint8_t, 16>& identity, bool further)
 {
     using AOT::Wire::ImageVerdict;
     static Lock lock;
@@ -403,6 +483,9 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
         AOT::Image::setCurrentOfThread(image);
         return ImageVerdict::Accepted;
     }
+    if (further && (bytes.data() < storageOfImages.data() || bytes.size() > storageOfImages.size()
+        || static_cast<size_t>(bytes.data() - storageOfImages.data()) > storageOfImages.size() - bytes.size()))
+        return ImageVerdict::OutsideItsSegments;
     if (auto verdict = AOT::Image::check(bytes, identity); verdict != ImageVerdict::Accepted)
         return verdict;
     const auto& header = *reinterpret_cast<const AOT::ImageHeader*>(bytes.data());
@@ -413,7 +496,7 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
 #if defined(_WIN32)
     const uint8_t* base = moduleBaseOf(bytes.data());
     size_t endOfExecutedPart = header.codeOffset + header.executableSize;
-    if (!base || base == reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr))
+    if (!base || (!further && base == reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr)))
         || moduleBaseOf(bytes.data() + header.size - 1) != base
         || !liesInOneSectionOf(base, bytes.first(header.codeOffset), false)
         || !liesInOneSectionOf(base, executed, true)
@@ -453,7 +536,7 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
 #endif
 // Without a file, the image must already lie in the sections of the executable's own module, or
 // with `inModule` in those of a module the host loaded.
-AOT::Wire::ImageVerdict useImageAt(std::span<const uint8_t> imageBytes, std::optional<AOT::ImageFile> file, const uint8_t* identity, uint32_t rawProfile, bool inModule = false)
+AOT::Wire::ImageVerdict useImageAt(std::span<const uint8_t> imageBytes, std::optional<AOT::ImageFile> file, const uint8_t* identity, uint32_t rawProfile, bool inModule = false, bool further = false)
 {
     using AOT::Wire::ImageVerdict;
     auto initialized = initializeForImage(rawProfile);
@@ -469,7 +552,7 @@ AOT::Wire::ImageVerdict useImageAt(std::span<const uint8_t> imageBytes, std::opt
     if (!header.options.useWideReferences() && !MarkedBlockCage::require())
         return ImageVerdict::NeedsCellCage;
 #if defined(_WIN32) || defined(__APPLE__)
-    auto verdict = inModule ? useImageInModule(imageBytes, expected) : AOT::useImage(imageBytes, file, expected);
+    auto verdict = inModule ? useImageInModule(imageBytes, expected, further) : AOT::useImage(imageBytes, file, expected);
 #else
     if (inModule)
         return ImageVerdict::Unsupported;
@@ -590,6 +673,127 @@ extern "C" uint32_t rjs_aot_load_module_with_profile(const uint8_t* bytes, size_
     return static_cast<uint32_t>(verdict);
 }
 
+// Makes room for the images of `count` modules the host has loaded, next to the image this thread
+// runs. Called once, before any context exists. `admitted[i]` says whether image `i` can be loaded
+// later; one is refused when anything but modules lies between it and the first image.
+extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, const size_t* lengths, size_t count, uint8_t* admitted)
+{
+    for (size_t index = 0; index < count; ++index)
+        admitted[index] = 0;
+#if defined(_WIN32)
+    if (!imageActive || contextWasCreated.load(std::memory_order_acquire) || !storageOfImages.empty() || !initialImageView)
+        return 0;
+    auto first = moduleSpanOf(static_cast<const uint8_t*>(initialImageView));
+    if (first.empty())
+        return 0;
+    const uint8_t* low = first.data();
+    const uint8_t* high = first.data() + first.size();
+    std::vector<std::pair<std::span<const uint8_t>, size_t>> modules;
+    for (size_t index = 0; index < count; ++index) {
+        auto module = images[index] ? moduleSpanOf(images[index]) : std::span<const uint8_t> { };
+        if (!module.empty() && moduleBaseOf(images[index] + lengths[index] - 1) == module.data())
+            modules.push_back({ module, index });
+    }
+    // Nearest first, so a module that cannot be reached costs only those beyond it.
+    std::sort(modules.begin(), modules.end(), [&](const auto& a, const auto& b) {
+        auto distance = [&](std::span<const uint8_t> module) {
+            return module.data() < low ? static_cast<size_t>(low - module.data()) : static_cast<size_t>(module.data() - low);
+        };
+        return distance(a.first) < distance(b.first);
+    });
+    std::vector<const uint8_t*> known { first.data() };
+    AdmissionReport report { };
+    size_t admittedCount = 0;
+    for (const auto& [module, index] : modules) {
+        const uint8_t* start = module.data();
+        const uint8_t* end = start + module.size();
+        bool inRange = std::find(known.begin(), known.end(), start) != known.end();
+        Gap gap;
+        bool fits = inRange
+            || ((start >= low || holdsOnlyModules(end, low, known, gap)) && (end <= high || holdsOnlyModules(high, start, known, gap)));
+        if (fits && !inRange) {
+            fits = pinModule(start);
+            for (auto* foreign : gap.foreignModules)
+                fits = fits && pinModule(foreign);
+        }
+        if (!fits) {
+            gap.release();
+            continue;
+        }
+        if (!inRange) {
+            if (known.size() == 1 && !pinModule(first.data())) {
+                gap.release();
+                continue;
+            }
+            known.push_back(start);
+            known.insert(known.end(), gap.foreignModules.begin(), gap.foreignModules.end());
+            report.foreignModulesPinned += gap.foreignModules.size();
+            report.regionsReserved += gap.reserved.size();
+            for (size_t size : gap.reservedSizes)
+                report.bytesReserved += size;
+        }
+        low = std::min(low, start);
+        high = std::max(high, end);
+        admitted[index] = 1;
+        ++admittedCount;
+    }
+    {
+        std::lock_guard guard(lastAdmissionLock);
+        lastAdmission = report;
+    }
+    storageOfImages = { low, static_cast<size_t>(high - low) };
+    JSCellButterfly::setStorageOutsideHeap(storageOfImages);
+    return admittedCount;
+#else
+    UNUSED_PARAM(images);
+    UNUSED_PARAM(lengths);
+    return 0;
+#endif
+}
+
+// What the last rjs_aot_admit_further_images added to the range besides the admitted modules.
+extern "C" void rjs_aot_admission_report(size_t* foreignModulesPinned, size_t* regionsReserved, size_t* bytesReserved)
+{
+    AdmissionReport report;
+    {
+        std::lock_guard guard(lastAdmissionLock);
+        report = lastAdmission;
+    }
+    *foreignModulesPinned = report.foreignModulesPinned;
+    *regionsReserved = report.regionsReserved;
+    *bytesReserved = report.bytesReserved;
+}
+
+// One of the admitted images, for the calling thread: the contexts this thread makes afterwards
+// run it, and those of other threads keep theirs.
+extern "C" uint32_t rjs_aot_load_further_on_thread(const uint8_t* bytes, size_t length, const uint8_t* identity)
+{
+    using AOT::Wire::ImageVerdict;
+#if defined(_WIN32)
+    auto profile = initializedMemoryProfile.load(std::memory_order_acquire);
+    if (profile == noMemoryProfile || compilerInitialized.load(std::memory_order_acquire) || imageActive)
+        return static_cast<uint32_t>(ImageVerdict::OptionsConflict);
+    if (!bytes || !length || !identity)
+        return static_cast<uint32_t>(ImageVerdict::CannotReadExecutable);
+    auto verdict = useImageAt({ bytes, length }, std::nullopt, identity, profile, true, true);
+    if (verdict == ImageVerdict::Accepted)
+        initialImageView = bytes;
+    return static_cast<uint32_t>(verdict);
+#else
+    UNUSED_PARAM(bytes);
+    UNUSED_PARAM(length);
+    UNUSED_PARAM(identity);
+    return static_cast<uint32_t>(ImageVerdict::Unsupported);
+#endif
+}
+
+// For a thread whose contexts run no image, in a process that has one.
+extern "C" void rjs_aot_use_no_image_on_thread()
+{
+    if (!imageActive && AOT::Image::isRegistered())
+        AOT::Image::disableOnThisThread();
+}
+
 extern "C" uint32_t rjs_aot_load_handle_with_profile(intptr_t rawFile, const uint8_t* identity, uint32_t rawProfile)
 {
     auto verdict = checkLoad(rawProfile);
@@ -667,6 +871,11 @@ extern "C" int32_t rjs_aot_run(void* context, uint32_t module, uint64_t* result)
     auto* global = static_cast<JSGlobalObject*>(context);
     auto& vm = global->vm();
     JSLockHolder lock(vm);
+    // As glue.cpp's forbidsExecution: a terminated agent enters no script.
+    if (vm.executionForbidden()) {
+        *result = JSValue::encode(vm.ensureTerminationException()->value());
+        return 1;
+    }
     AotCatchScope scope(vm);
     if (startedRealms.insert(global).second)
         AOT::hostDidCreateRealm(global);

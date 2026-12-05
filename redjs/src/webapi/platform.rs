@@ -6,12 +6,16 @@
 //! task per destination — every OTHER open channel of that name in this
 //! context, in creation order — that deserializes its own copy and fires a
 //! trusted `MessageEvent` (`messageerror` if that deserialization throws).
-//! The same observable semantics as same-agent channels in a browser.
+//! The same observable semantics as same-agent channels in a browser. With
+//! `workers`, the channels of other agents of the same origin get it too.
 
 use core::ffi::c_void;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "workers")]
+use super::origin::Origin;
 use super::util::*;
 use super::{events, fsutil, serialize, websocket};
 use crate::glue;
@@ -40,15 +44,30 @@ fn classes(g: *mut c_void) -> &'static PlatformClasses {
         .expect("webapi::platform not installed")
 }
 
-/// Open channels per context: name → protected channel objects.
-fn channels() -> &'static Mutex<HashMap<usize, HashMap<String, Vec<u64>>>> {
-    static C: OnceLock<Mutex<HashMap<usize, HashMap<String, Vec<u64>>>>> = OnceLock::new();
+/// A protected channel object and its place in the order all channels were opened in.
+type Channel = (u64, u64);
+
+/// Open channels per context, by name.
+fn channels() -> &'static Mutex<HashMap<usize, HashMap<String, Vec<Channel>>>> {
+    static C: OnceLock<Mutex<HashMap<usize, HashMap<String, Vec<Channel>>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// The contexts that have opened a channel: their id and origin, for the other agents' posts.
+#[cfg(feature = "workers")]
+fn agents() -> &'static Mutex<HashMap<usize, (crate::context::ContextId, Origin)>> {
+    static A: OnceLock<Mutex<HashMap<usize, (crate::context::ContextId, Origin)>>> =
+        OnceLock::new();
+    A.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn forget(gone: crate::context::Gone) {
     registry().lock().unwrap().remove(&gone.key);
     channels().lock().unwrap().remove(&gone.key);
+    #[cfg(feature = "workers")]
+    agents().lock().unwrap().remove(&gone.key);
 }
 
 unsafe fn slots_of(g: *mut c_void, obj: u64) -> u64 {
@@ -220,6 +239,14 @@ unsafe fn bc_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     glue::rjs_define(g, obj, c.s_plat, slots, 0);
 
     crate::ffi::redjs_protect(g, obj);
+    #[cfg(feature = "workers")]
+    if let Some(id) = crate::context::id_of(g) {
+        agents()
+            .lock()
+            .unwrap()
+            .entry(g as usize)
+            .or_insert((id, super::origin::of(g)));
+    }
     channels()
         .lock()
         .unwrap()
@@ -227,8 +254,50 @@ unsafe fn bc_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         .or_default()
         .entry(name)
         .or_default()
-        .push(obj);
+        .push((obj, OPENED.fetch_add(1, Ordering::Relaxed)));
     obj
+}
+
+/// Queues the task that hands `dest` its copy of `serialized`.
+unsafe fn queue_delivery(
+    g: *mut c_void,
+    dest: u64,
+    serialized: Arc<serialize::Serialized>,
+    origin: String,
+) {
+    crate::ffi::redjs_protect(g, dest);
+    crate::web::schedule_native(
+        g,
+        0.0,
+        Box::new(move |g| {
+            let slots = slots_of(g, dest);
+            if is_cell(slots) && get(g, slots, "closed") != TRUE {
+                // A deserialization that throws is a `messageerror`, not a throw.
+                let ev = match serialize::deserialize_ref(g, &serialized) {
+                    Ok(data) => websocket::new_message_event_of(g, "message", data, &origin),
+                    Err(_) => websocket::new_message_event_of(g, "messageerror", NULL, &origin),
+                };
+                events::dispatch(g, dest, ev);
+            }
+            crate::ffi::redjs_unprotect(g, dest);
+        }),
+    );
+}
+
+/// Every open channel `name` of `g` other than `except` opened before `until`, in creation order.
+fn open_channels(g: *mut c_void, name: &str, except: u64, until: u64) -> Vec<u64> {
+    channels()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .and_then(|m| m.get(name))
+        .map(|v| {
+            v.iter()
+                .filter(|&&(t, opened)| t != except && opened < until)
+                .map(|&(t, _)| t)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[crate::host_fn]
@@ -272,54 +341,41 @@ unsafe fn bc_post_message(g: *mut c_void, cf: *mut c_void) -> u64 {
             return UNDEF;
         }
     };
-    let origin = source_origin(g);
+    let sender = super::origin::of(g);
+    let origin = sender.serialized().to_string();
 
     // The destinations are fixed NOW: every other open channel of this name,
     // in creation order — each gets its own queued task.
-    let destinations: Vec<u64> = channels()
-        .lock()
-        .unwrap()
-        .get(&(g as usize))
-        .and_then(|m| m.get(&name))
-        .map(|v| v.iter().copied().filter(|&t| t != this).collect())
-        .unwrap_or_default();
-    for dest in destinations {
-        crate::ffi::redjs_protect(g, dest);
-        let serialized = Arc::clone(&serialized);
-        let origin = origin.clone();
-        crate::web::schedule_native(
-            g,
-            0.0,
-            Box::new(move |g| {
-                let slots = slots_of(g, dest);
-                if is_cell(slots) && get(g, slots, "closed") != TRUE {
-                    // A deserialization that throws is a `messageerror`, not a throw.
-                    let ev = match serialize::deserialize_ref(g, &serialized) {
-                        Ok(data) => websocket::new_message_event_of(g, "message", data, &origin),
-                        Err(_) => websocket::new_message_event_of(g, "messageerror", NULL, &origin),
-                    };
-                    events::dispatch(g, dest, ev);
+    let posted = OPENED.load(Ordering::Relaxed);
+    for dest in open_channels(g, &name, this, posted) {
+        queue_delivery(g, dest, Arc::clone(&serialized), origin.clone());
+    }
+    // Other agents of the same origin (workers, their creator): each delivers to its channels of
+    // this name that were open at this post.
+    #[cfg(feature = "workers")]
+    {
+        let others: Vec<crate::context::ContextId> = {
+            let chans = channels().lock().unwrap();
+            let agents = agents().lock().unwrap();
+            chans
+                .iter()
+                .filter(|(k, m)| **k != g as usize && m.get(&name).is_some_and(|v| !v.is_empty()))
+                .filter_map(|(k, _)| agents.get(k))
+                .filter(|(_, o)| *o == sender)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        for id in others {
+            let serialized = Arc::clone(&serialized);
+            let (name, origin) = (name.clone(), origin.clone());
+            super::messaging::run_on(id, move |g| unsafe {
+                for dest in open_channels(g, &name, UNDEF, posted) {
+                    queue_delivery(g, dest, Arc::clone(&serialized), origin.clone());
                 }
-                crate::ffi::redjs_unprotect(g, dest);
-            }),
-        );
+            });
+        }
     }
     UNDEF
-}
-
-/// The serialization of the source origin for `MessageEvent.origin`:
-/// `location.origin` when the global has one, else `""`.
-unsafe fn source_origin(g: *mut c_void) -> String {
-    let loc = get(g, glue::rjs_global(g), "location");
-    if !is_cell(loc) {
-        return String::new();
-    }
-    let o = get(g, loc, "origin");
-    if glue::rjs_kind(g, o) == 5 {
-        read_string(g, o).unwrap_or_default()
-    } else {
-        String::new()
-    }
 }
 
 #[crate::host_fn]
@@ -339,7 +395,7 @@ unsafe fn bc_close(g: *mut c_void, cf: *mut c_void) -> u64 {
         match reg.get_mut(&(g as usize)).and_then(|m| m.get_mut(&name)) {
             Some(list) => {
                 let before = list.len();
-                list.retain(|&t| t != this);
+                list.retain(|&(t, _)| t != this);
                 before != list.len()
             }
             None => false,

@@ -146,7 +146,10 @@ icu-root = []
 # Native Windows, UPower (Linux), and IOPowerSources (macOS) notifications.
 # D-Bus dependencies compile only on Linux.
 battery = ["dep:zbus", "dep:futures-lite", "dep:async-channel"]
-default = ["audio", "indexeddb", "svg-images", "canvas"]
+default = ["audio", "indexeddb", "svg-images", "canvas", "workers"]
+# Dedicated workers (`Worker`, one OS thread and VM each), MessageChannel / MessagePort and
+# zero-copy ArrayBuffer transfer.
+workers = []
 # Web Audio (AudioContext & co) + navigator.mediaDevices over the Firewheel graph.
 audio = ["dep:firewheel", "dep:symphonium"]
 # decodeAudioData beyond the base formats: AAC-LC + the MP4/M4A, CAF, MKV and

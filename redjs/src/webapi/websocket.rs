@@ -676,10 +676,12 @@ pub struct Shared {
     /// Reused from `http.rs`: holds a dup of the socket so the JS thread can
     /// cut a blocked connect or handshake short.
     cancel: Arc<http::Cancel>,
+    /// The context whose pump delivers this socket's events.
+    owner: Option<crate::context::ContextId>,
 }
 
 impl Shared {
-    fn new() -> Arc<Shared> {
+    fn new(owner: Option<crate::context::ContextId>) -> Arc<Shared> {
         Arc::new(Shared {
             state: AtomicU8::new(CONNECTING),
             buffered: AtomicU64::new(0),
@@ -687,6 +689,7 @@ impl Shared {
             inbox: Mutex::new(Vec::new()),
             meta: Mutex::new(Meta::default()),
             cancel: http::Cancel::new(),
+            owner,
         })
     }
 
@@ -700,7 +703,10 @@ impl Shared {
 
     fn post(&self, ev: Incoming) {
         self.inbox.lock().unwrap().push(ev);
-        crate::web::notify_embedder();
+        match self.owner {
+            Some(id) => crate::web::wake(id),
+            None => crate::web::notify_embedder(),
+        }
     }
 
     fn drain_inbox(&self) -> Vec<Incoming> {
@@ -1130,14 +1136,26 @@ fn classes(g: *mut c_void) -> &'static WsClasses {
         .expect("webapi::websocket not installed")
 }
 
-/// `crate::context` fan-out. The protections died with the gone heap; only the
-/// bookkeeping is dropped (no unprotect — there is no VM to call into). The
-/// connection threads run on until the peer closes, exactly as a context
-/// release left them before this hook existed.
+/// `crate::context` fan-out. The protections died with the gone heap, so
+/// nothing is unprotected (there is no VM to call into). The context's
+/// connections are cut and their records dropped: nothing can deliver their
+/// events any more.
 pub(crate) fn forget(gone: crate::context::Gone) {
     classes_reg().lock().unwrap().remove(&gone.key);
     if let Some(v) = live().lock().unwrap().remove(&gone.key) {
         LIVE_COUNT.fetch_sub(v.len(), Ordering::SeqCst);
+    }
+    let owned: Vec<Arc<Shared>> = {
+        let mut conns = conns().lock().unwrap();
+        let ids: Vec<u64> = conns
+            .iter()
+            .filter(|(_, sh)| sh.owner == Some(gone.id))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.iter().filter_map(|id| conns.remove(id)).collect()
+    };
+    for sh in owned {
+        sh.cancel.abort();
     }
 }
 
@@ -1204,10 +1222,19 @@ slot_getters! {
 }
 
 #[crate::host_fn]
-unsafe fn me_ports(g: *mut c_void, _cf: *mut c_void) -> u64 {
-    // There is no MessagePort in this runtime; the spec's own default for a
-    // MessageEvent that carries none is an empty list.
-    new_array(g)
+unsafe fn me_ports(g: *mut c_void, cf: *mut c_void) -> u64 {
+    match slots(g, cf_this(cf)) {
+        Some(s) => {
+            let ports = get(g, s, "ports");
+            if is_cell(ports) {
+                return ports;
+            }
+            let frozen = frozen_array(g, &[]);
+            define(g, s, "ports", frozen, 0);
+            frozen
+        }
+        None => throw_type_error(g, "MessageEvent.ports called on a non-Event"),
+    }
 }
 
 unsafe fn init_message_event(g: *mut c_void, obj: u64, ty: u64, init: u64) {
@@ -1232,6 +1259,13 @@ unsafe fn init_message_event(g: *mut c_void, obj: u64, ty: u64, init: u64) {
         0,
     );
     define(g, s, "source", from("source", NULL), 0);
+    let ports = from("ports", UNDEF);
+    if is_cell(ports) {
+        let items: Vec<u64> = (0..array_len(g, ports))
+            .map(|i| get_i(g, ports, i))
+            .collect();
+        define(g, s, "ports", frozen_array(g, &items), 0);
+    }
 }
 
 #[crate::host_fn]
@@ -1333,6 +1367,21 @@ pub(crate) unsafe fn new_message_event_with_id(
         define(g, s, "origin", js_string(g, origin), 0);
         define(g, s, "lastEventId", js_string(g, last_event_id), 0);
         define(g, s, "source", NULL, 0);
+    }
+    obj
+}
+
+/// A trusted `MessageEvent` that carries transferred `ports`.
+#[cfg(feature = "workers")]
+pub(crate) unsafe fn new_message_event_with_ports(
+    g: *mut c_void,
+    ty: &str,
+    data: u64,
+    ports: &[u64],
+) -> u64 {
+    let obj = new_message_event_with_id(g, ty, data, "", "");
+    if let Some(s) = slots(g, obj) {
+        define(g, s, "ports", frozen_array(g, ports), 0);
     }
     obj
 }
@@ -1469,7 +1518,7 @@ unsafe fn ws_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let c = classes(g);
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let sh = Shared::new();
+    let sh = Shared::new(crate::context::id_of(g));
     conns().lock().unwrap().insert(id, Arc::clone(&sh));
 
     let proto = {
@@ -1811,6 +1860,9 @@ pub unsafe fn pump(g: *mut c_void) {
             continue;
         }
         for ev in batch {
+            if crate::web::closed(g) {
+                return;
+            }
             // `binaryType` is read per message, as in a browser: a listener
             // that flips it changes only the messages after its own.
             let (origin, binary) = match host_data::<WsData>(g, socket_class, obj) {

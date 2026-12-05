@@ -89,8 +89,11 @@ mod interface_tags;
 pub mod mediadevices;
 #[cfg(feature = "audio")]
 pub mod mediastream;
+#[cfg(feature = "workers")]
+pub mod messaging;
 pub mod mime;
 pub mod navigator;
+mod origin;
 #[cfg(feature = "audio")]
 pub mod osc;
 pub mod path2d;
@@ -111,6 +114,8 @@ pub mod url;
 pub mod urlpattern;
 pub mod util;
 pub mod websocket;
+#[cfg(feature = "workers")]
+pub mod worker;
 pub mod xhr;
 pub mod xmlser;
 
@@ -185,12 +190,46 @@ pub mod testing {
             }
         }
     }
+
+    /// The process's private bytes (commit charge), where the platform reports them.
+    #[cfg(windows)]
+    pub fn private_bytes() -> Option<usize> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_faults: u32,
+            sizes: [usize; 8],
+            private_usage: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+        }
+        let mut counters = Counters {
+            cb: core::mem::size_of::<Counters>() as u32,
+            ..Default::default()
+        };
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        (ok != 0).then_some(counters.private_usage)
+    }
+
+    #[cfg(not(windows))]
+    pub fn private_bytes() -> Option<usize> {
+        None
+    }
 }
 
 #[crate::host_fn]
 unsafe fn print(g: *mut c_void, cf: *mut c_void) -> u64 {
     let level = dec_f64(cf_arg(cf, 0)).unwrap_or(0.0) as i32;
     let msg = read_string(g, cf_arg(cf, 1)).unwrap_or_default();
+    #[cfg(feature = "workers")]
+    let msg = match worker::label(g) {
+        Some(label) => format!("[worker {label}] {msg}"),
+        None => msg,
+    };
     match level {
         2 => eprintln!("[js:warn] {msg}"),
         3 => eprintln!("[js:error] {msg}"),
@@ -205,6 +244,9 @@ unsafe fn print(g: *mut c_void, cf: *mut c_void) -> u64 {
 /// here touches JS — the heap these entries pointed into no longer exists.
 pub(crate) fn forget(gone: crate::context::Gone) {
     util::forget_state(gone);
+    worker_scopes().lock().unwrap().remove(&gone.key);
+    #[cfg(feature = "workers")]
+    worker::forget(gone);
     abort::forget(gone);
     #[cfg(feature = "battery")]
     battery::forget(gone);
@@ -222,6 +264,8 @@ pub(crate) fn forget(gone: crate::context::Gone) {
         mediadevices::forget(gone);
         mediastream::forget(gone);
     }
+    #[cfg(feature = "workers")]
+    messaging::forget(gone);
     compression::forget(gone);
     dialogs::forget(gone);
     event_interfaces::forget(gone);
@@ -234,6 +278,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     #[cfg(feature = "indexeddb")]
     indexeddb::forget(gone);
     navigator::forget(gone);
+    origin::forget(gone);
     path2d::forget(gone);
     permissions::forget(gone);
     platform::forget(gone);
@@ -252,7 +297,61 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     xhr::forget(gone);
 }
 
+fn worker_scopes() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+/// `g`'s global is a dedicated worker's, not a window's.
+pub(crate) fn is_worker_scope(g: *mut c_void) -> bool {
+    cfg!(feature = "workers") && worker_scopes().lock().unwrap().contains(&(g as usize))
+}
+
+/// The window's globals.
 pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> i32 {
+    install_profile(g, scripts_root, assets_root, false)
+}
+
+/// A dedicated worker's globals: the window's without the document, UI, media and canvas.
+#[cfg(feature = "workers")]
+pub(crate) unsafe fn install_worker(g: *mut c_void) -> i32 {
+    crate::context::ensure(g);
+    worker_scopes().lock().unwrap().insert(g as usize);
+    install_profile(g, "", "", true)
+}
+
+/// Globals only a window has; a worker's install leaves them out.
+#[cfg(feature = "workers")]
+const WINDOW_ONLY: &[&str] = &[
+    "Image",
+    "HTMLImageElement",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "requestIdleCallback",
+    "cancelIdleCallback",
+    "TransitionEvent",
+    "AnimationEvent",
+    "CompositionEvent",
+    "HashChangeEvent",
+    "PopStateEvent",
+    "PageTransitionEvent",
+    "ToggleEvent",
+    "MediaQueryListEvent",
+    "FormDataEvent",
+    "SubmitEvent",
+    "ClipboardEvent",
+    "TouchEvent",
+    "Touch",
+    "TouchList",
+];
+
+unsafe fn install_profile(
+    g: *mut c_void,
+    scripts_root: &str,
+    assets_root: &str,
+    worker: bool,
+) -> i32 {
     // Before the idempotence check: a recycled address whose old registrations
     // were never released is detected here, purged, and installed afresh.
     crate::context::ensure(g);
@@ -422,23 +521,29 @@ pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> 
     (*st_mut).response_class = resp_cls;
     (*st_mut).response = response;
 
-    let (document, elements) = dom::install(g, et_proto);
-    (*st_mut).document = document;
-    (*st_mut).elements = elements;
+    if !worker {
+        let (document, elements) = dom::install(g, et_proto);
+        (*st_mut).document = document;
+        (*st_mut).elements = elements;
+    }
 
     crypto::install(g);
     formdata::install(g);
     geometry::install(g);
-    path2d::install(g);
-    xmlser::install(g);
-    dialogs::install(g);
+    if !worker {
+        path2d::install(g);
+        xmlser::install(g);
+        dialogs::install(g);
+    }
     abort::install(g, et_proto);
     streams::install(g);
     compression::install(g);
     streams::install_surface(g);
     // `Blob.prototype.stream` builds on the ReadableStream that just appeared.
     blob::install_stream(g);
-    uievents::install(g, ev_proto);
+    if !worker {
+        uievents::install(g, ev_proto);
+    }
     report_error::install(g, ev_proto);
     event_interfaces::install(g, ev_proto);
     urlpattern::install(g);
@@ -451,12 +556,14 @@ pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> 
     // whatever `navigator` exists, and it should be the real Navigator.
     navigator::install(g);
     #[cfg(feature = "battery")]
-    battery::install(g, et_proto);
-    if let Some(ext) = gpu_ext::get() {
+    if !worker {
+        battery::install(g, et_proto);
+    }
+    if let Some(ext) = gpu_ext::get().filter(|_| !worker) {
         ext.install(g);
     }
     #[cfg(feature = "audio")]
-    {
+    if !worker {
         audio::install(g, et_proto);
         // After audio: `navigator.mediaDevices` only ever hands out ids that
         // `AudioContext.setSinkId` can select, so the two belong together.
@@ -473,6 +580,14 @@ pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> 
     // must follow `events::install`. Nothing connects at install time; the
     // first socket is the first `new WebSocket(...)`.
     websocket::install(g, ev_proto, et_proto);
+    #[cfg(feature = "workers")]
+    {
+        messaging::install(g, et_proto);
+        worker::install(g, et_proto);
+        if worker {
+            worker::install_scope(g, et_proto);
+        }
+    }
     // `XMLHttpRequest` / `XMLHttpRequestUpload` / `ProgressEvent`, over the
     // transport `fetch` uses. Same needs as `WebSocket`: `Event.prototype`
     // (ProgressEvent) and `EventTarget.prototype`.
@@ -483,12 +598,14 @@ pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> 
     // installed. AFTER `dom::install`, because it also lands `execCommand` on
     // `document`; the hook itself is read per call, so nothing else orders it.
     #[cfg(feature = "clipboard")]
-    clipboard::install(g, et_proto);
+    if !worker {
+        clipboard::install(g, et_proto);
+    }
     // `localStorage` / `sessionStorage` + `StorageEvent`, over whatever
     // `StorageHost` the embedder installed. Needs `Event.prototype`
     // (StorageEvent subclasses it). Both Storage proxies must be usable.
     #[cfg(feature = "storages")]
-    if storage::install(g, ev_proto) != 0 {
+    if !worker && storage::install(g, ev_proto) != 0 {
         return 1;
     }
     // `indexedDB` & co. After `domexception` (every IDB failure is a real
@@ -503,7 +620,9 @@ pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> 
     // BEFORE bootstrap.js, whose pixel-copy OffscreenCanvas stub only fills
     // in when there is none.
     #[cfg(feature = "canvas")]
-    canvas2d::install(g, et_proto);
+    if !worker {
+        canvas2d::install(g, et_proto);
+    }
 
     if let Err(exception) = bootstrap::install(g) {
         let (mut msg, mut stack) = (UNDEF, UNDEF);
@@ -513,6 +632,16 @@ pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> 
             read_string(g, msg).unwrap_or_default()
         );
         return 1;
+    }
+    #[cfg(feature = "workers")]
+    if worker {
+        let global = crate::glue::rjs_global(g);
+        for name in WINDOW_ONLY {
+            let key = atom(g, name);
+            crate::glue::rjs_delete(g, global, key);
+            crate::glue::rjs_atom_free(g, key);
+        }
+        return 0;
     }
     #[cfg(not(feature = "canvas"))]
     if crate::glue::rjs_kind(g, get(g, st.global_proxy, "OffscreenCanvas")) != 9 {

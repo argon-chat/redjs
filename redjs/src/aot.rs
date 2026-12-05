@@ -108,6 +108,19 @@ unsafe extern "C" {
         identity: *const u8,
         profile: u32,
     ) -> u32;
+    fn rjs_aot_admit_further_images(
+        images: *const *const u8,
+        lengths: *const usize,
+        count: usize,
+        admitted: *mut u8,
+    ) -> usize;
+    fn rjs_aot_admission_report(
+        foreign_modules_pinned: *mut usize,
+        regions_reserved: *mut usize,
+        bytes_reserved: *mut usize,
+    );
+    fn rjs_aot_load_further_on_thread(bytes: *const u8, length: usize, identity: *const u8) -> u32;
+    fn rjs_aot_use_no_image_on_thread();
     fn rjs_aot_memory_settings(
         structure_heap_kb: *mut u64,
         cell_cage_mb: *mut u64,
@@ -329,6 +342,74 @@ pub unsafe fn load_module_image_with_profile(
         )
     };
     verdict_result(verdict, profile)
+}
+
+/// Makes room for further images, each in a module of its own that the host has loaded, next to
+/// the image this thread runs. Call it once, after that image is loaded and before the first
+/// context exists. The answer says, for each image, whether [`load_further_image_on_thread`] can
+/// take it: one is refused when something other than loaded modules lies between it and the first.
+///
+/// # Safety
+/// Every image is mapped by the loader and stays mapped for the life of the process.
+pub unsafe fn admit_further_images(images: &[&'static [u8]]) -> Vec<bool> {
+    let starts: Vec<*const u8> = images.iter().map(|image| image.as_ptr()).collect();
+    let lengths: Vec<usize> = images.iter().map(|image| image.len()).collect();
+    let mut admitted = vec![0u8; images.len()];
+    unsafe {
+        rjs_aot_admit_further_images(
+            starts.as_ptr(),
+            lengths.as_ptr(),
+            images.len(),
+            admitted.as_mut_ptr(),
+        )
+    };
+    admitted.into_iter().map(|flag| flag != 0).collect()
+}
+
+/// What [`admit_further_images`] put in the range besides the admitted modules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionReport {
+    /// Modules of other code between the admitted ones, pinned for the life of the process.
+    pub foreign_modules_pinned: usize,
+    /// Free regions between them, reserved for the life of the process.
+    pub regions_reserved: usize,
+    pub bytes_reserved: usize,
+}
+
+/// What the last [`admit_further_images`] call kept in the range.
+pub fn admission_report() -> AdmissionReport {
+    let mut report = AdmissionReport::default();
+    unsafe {
+        rjs_aot_admission_report(
+            &mut report.foreign_modules_pinned,
+            &mut report.regions_reserved,
+            &mut report.bytes_reserved,
+        )
+    };
+    report
+}
+
+/// Selects an admitted image for the calling thread: the contexts this thread makes afterwards
+/// run it, and other threads keep theirs. The thread must have no image yet.
+///
+/// # Safety
+/// As for [`load_module_image_with_profile`].
+pub unsafe fn load_further_image_on_thread(
+    bytes: &'static [u8],
+    identity: [u8; 16],
+) -> Result<(), String> {
+    let verdict =
+        unsafe { rjs_aot_load_further_on_thread(bytes.as_ptr(), bytes.len(), identity.as_ptr()) };
+    if verdict == 1 {
+        Ok(())
+    } else {
+        Err(format!("native AOT image rejected (verdict {verdict})"))
+    }
+}
+
+/// Says that the contexts of the calling thread run no image, in a process that has one.
+pub fn use_no_image_on_thread() {
+    unsafe { rjs_aot_use_no_image_on_thread() }
 }
 
 /// Maps a trusted Mach-O AOT dylib and returns its native image for validation.

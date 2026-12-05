@@ -72,14 +72,101 @@ pub fn set_content_provider(g: *mut c_void, read: Option<ContentReadFn>) {
     }
 }
 
+fn bases() -> &'static Mutex<HashMap<usize, ::url::Url>> {
+    static B: OnceLock<Mutex<HashMap<usize, ::url::Url>>> = OnceLock::new();
+    B.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Local reads of `g` resolve against `base` (a worker's URL): relative URLs and absolute ones of
+/// its origin name the file at their path; anything else is not local to it.
+#[cfg(feature = "workers")]
+pub(crate) fn set_base(g: *mut c_void, base: ::url::Url) {
+    bases().lock().unwrap().insert(g as usize, base);
+}
+
 /// A recycled address must not inherit another context's roots or provider.
 pub(crate) fn forget(gone: crate::context::Gone) {
     roots().lock().unwrap().remove(&gone.key);
     providers().lock().unwrap().remove(&gone.key);
+    bases().lock().unwrap().remove(&gone.key);
 }
 
 fn get_content_provider(g: *mut c_void) -> Option<ContentReadFn> {
     providers().lock().unwrap().get(&(g as usize)).copied()
+}
+
+#[cfg(feature = "workers")]
+/// Where a context's local reads come from, to hand to a context that reads the same files.
+#[derive(Clone, Default)]
+pub(crate) struct Source {
+    pub roots: Roots,
+    pub provider: Option<ContentReadFn>,
+}
+
+#[cfg(feature = "workers")]
+pub(crate) fn source_of(g: *mut c_void) -> Source {
+    Source {
+        roots: get_roots(g),
+        provider: get_content_provider(g),
+    }
+}
+
+#[cfg(feature = "workers")]
+pub(crate) fn set_source(g: *mut c_void, source: &Source) {
+    roots()
+        .lock()
+        .unwrap()
+        .insert(g as usize, source.roots.clone());
+    set_content_provider(g, source.provider);
+}
+
+/// `url` as seen from `base`: the path it names when it is local to `base`'s origin.
+fn path_key(base: &::url::Url, url: &str) -> Option<String> {
+    let abs = base.join(url).ok()?;
+    if !super::util::same_origin(&abs, base) {
+        return None;
+    }
+    let path = abs.path();
+    let decoded = percent_decode(path.trim_start_matches('/'));
+    String::from_utf8(decoded).ok().filter(|p| !p.is_empty())
+}
+
+/// The bytes of an app file by its content key (`dir/file.js`): the provider first, then the roots.
+#[cfg(feature = "workers")]
+pub(crate) fn read_key(source: &Source, key: &str) -> Option<Vec<u8>> {
+    if let Some(read) = source.provider {
+        if let Some(key) = clean_relative(key) {
+            let mut bytes: Vec<u8> = Vec::new();
+            // SAFETY: the embedder's provider, called as `fetch_url` calls it.
+            let rc = unsafe {
+                read(
+                    key.as_ptr(),
+                    key.len(),
+                    vec_sink,
+                    &mut bytes as *mut Vec<u8> as *mut c_void,
+                )
+            };
+            if rc == 0 {
+                return Some(bytes);
+            }
+        }
+    }
+    if clean_relative(key).is_none() {
+        return None;
+    }
+    let path = resolve_local(&source.roots, key)?;
+    std::fs::read(path).ok()
+}
+
+/// The bytes `url` names for a script loaded from `base`: a `data:` URL, or a file of `base`'s
+/// origin through `source`.
+#[cfg(feature = "workers")]
+pub(crate) fn read_script(source: &Source, base: &::url::Url, url: &::url::Url) -> Option<Vec<u8>> {
+    if url.scheme() == "data" {
+        let f = fetch_data_uri(&url.as_str()["data:".len()..]);
+        return f.ok.then_some(f.bytes);
+    }
+    read_key(source, &path_key(base, url.as_str())?)
 }
 
 unsafe extern "C" fn vec_sink(sink_ctx: *mut c_void, ptr: *const u8, len: usize) {
@@ -178,6 +265,26 @@ pub fn fetch_url(g: *mut c_void, url: &str) -> Fetched {
             bytes: Vec::new(),
         };
     }
+    let base = bases().lock().unwrap().get(&(g as usize)).cloned();
+    let rebased;
+    let url = match base {
+        Some(base) => match path_key(&base, url) {
+            Some(key) => {
+                rebased = key;
+                rebased.as_str()
+            }
+            None => {
+                return Fetched {
+                    ok: false,
+                    status: 0,
+                    status_text: "",
+                    mime: "text/plain".into(),
+                    bytes: Vec::new(),
+                }
+            }
+        },
+        None => url,
+    };
     // Host content provider: content-relative reads are served by the embedder's registered
     // provider (bank or loose files). A miss falls through to the on-disk resolution below
     // (absolute paths, dev layouts without a provider).

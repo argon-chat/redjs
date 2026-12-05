@@ -1054,7 +1054,7 @@ unsafe fn fetch_blob(g: *mut c_void, plan: &Plan) -> u64 {
         );
     }
     let Some(entry) = super::url::lookup(g, &plan.url) else {
-        return reject_refusal(g, "Failed to fetch: this blob: URL is not in the blob URL store (it was revoked, or never created in this context)");
+        return reject_refusal(g, "Failed to fetch: this blob: URL is not in the blob URL store (it was revoked, or never created)");
     };
     let (start, len, content_range) = match blob_range(entry.range.len, &plan.headers) {
         Ok(r) => r,

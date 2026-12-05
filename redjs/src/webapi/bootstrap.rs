@@ -183,9 +183,7 @@ unsafe fn forward(g: *mut c_void, cf: *mut c_void) -> u64 {
     let args: Vec<_> = (0..cf_argc(cf)).map(|i| cf_arg(cf, i)).collect();
     let host = get_i(g, capture, 0);
     let host_console = to_bool(g, host);
-    let hook = CONSOLE_HOOK
-        .get()
-        .filter(|_| CONSOLE_HOOK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed));
+    let hook = console_hook();
     let formatted = if hook.is_some() || !host_console {
         format(g, &args, get_i(g, capture, 3)).ok()
     } else {
@@ -193,9 +191,35 @@ unsafe fn forward(g: *mut c_void, cf: *mut c_void) -> u64 {
     };
     if let (Some(hook), Some(units)) = (hook, &formatted) {
         if let Some(method) = read_string(g, get_i(g, capture, 1)) {
-            hook(&method, &String::from_utf16_lossy(units));
+            let line = String::from_utf16_lossy(units);
+            #[cfg(feature = "workers")]
+            let forwarded = super::worker::console_to_parent(g, &method, &line);
+            #[cfg(not(feature = "workers"))]
+            let forwarded = false;
+            if !forwarded {
+                hook(&method, &line);
+            }
         }
     }
+    finish(g, capture, &args, host_console, formatted)
+}
+
+/// The console hook, when one is set and on.
+pub(crate) fn console_hook() -> Option<fn(&str, &str)> {
+    CONSOLE_HOOK
+        .get()
+        .copied()
+        .filter(|_| CONSOLE_HOOK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+unsafe fn finish(
+    g: *mut c_void,
+    capture: u64,
+    args: &[u64],
+    host_console: bool,
+    formatted: Option<Vec<u16>>,
+) -> u64 {
+    let host = get_i(g, capture, 0);
     if host_console {
         if let Some(method) = read_string(g, get_i(g, capture, 1)) {
             let _ = invoke(g, host, &method, &args);
@@ -355,6 +379,9 @@ unsafe fn publish(g: *mut c_void, name: &str, value: u64) -> Result<(), u64> {
 pub(super) unsafe fn install(g: *mut c_void) -> Result<(), u64> {
     let global = state(g).global_proxy;
     publish(g, "console", console(g, global)?)?;
+    if super::is_worker_scope(g) {
+        return Ok(());
+    }
     publish(g, "HTMLCanvasElement", element(g, true)?)?;
     if glue::rjs_kind(g, property(g, global, "HTMLVideoElement")?) != 9 {
         publish(g, "HTMLVideoElement", element(g, false)?)?;
@@ -375,6 +402,18 @@ pub(super) unsafe fn install(g: *mut c_void) -> Result<(), u64> {
         define(g, location, "reload", make_fn(g, "reload", 0, noop), 0);
         publish(g, "location", location)?;
     }
+    let location = property(g, global, "location")?;
+    let origin = if is_cell(location) {
+        property(g, location, "origin")?
+    } else {
+        UNDEF
+    };
+    let origin = if glue::rjs_kind(g, origin) == 5 {
+        read_string(g, origin).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    super::origin::set_once(g, || super::origin::Origin::parse(&origin));
     Ok(())
 }
 

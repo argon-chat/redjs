@@ -179,8 +179,8 @@ In C#, these are `InstallWebGlobals()`,
 `InstallWebShims(scriptsRoot, assetsRoot)`, and `Pump()`.
 A render loop can pump once per frame.
 
-The default Cargo features include `audio`, `indexeddb`, `svg-images` and
-`canvas`. WebGPU is the separate `redjs-webgpu` crate (`redjs/webgpu`): call
+The default Cargo features include `audio`, `indexeddb`, `svg-images`, `canvas`
+and `workers`. WebGPU is the separate `redjs-webgpu` crate (`redjs/webgpu`): call
 `redjs_webgpu::register()` before installing the web shims. Native GPU
 acquisition is lazy; see the [WebGPU support notes](redjs/webgpu/WEBGPU.md). Use
 `--no-default-features` for a smaller starting point, then enable what you need.
@@ -213,11 +213,24 @@ pumped. Native callbacks publish no JavaScript values, and cleanup never
 joins a worker on the JS thread. No battery, unavailable status / services,
 and unsupported platforms use the specification's defaults (`true`, `0`,
 `Infinity`, `1`). Linux requires the UPower system service; a lost bus
-connection falls back to defaults for that subscription. The native web
-installer provides a Window-like application context; there is no Worker installer or Document permissions-policy model.
+connection falls back to defaults for that subscription. Dedicated workers
+do not get it, and there is no Document permissions-policy model.
 The feature is off by default in redjs and the generic SDK host; Argon enables
 it by default. SDK consumers opt in with `sk-app/battery` (forwarded through
 `sk-runtime/battery`); building Argon with `--no-default-features` omits it.
+
+With `workers` (default), `new Worker(url)` runs a classic script on a thread
+and VM of its own, with the web APIs that do not need a document (no DOM,
+canvas, audio, storage, clipboard or animation frames). The script is an app
+file of the creator's origin, a `blob:` or a `data:` URL. `postMessage`,
+`MessageChannel` and `BroadcastChannel` cross between agents; transferred
+`ArrayBuffer`s move without a copy, except host memory (`redjs_arraybuffer_external`)
+and resizable buffers, which are copied. At most 32 worker threads run at once.
+The host pumps its window as before; workers run their own loops. From Rust,
+[`webapi::worker`](redjs/src/webapi/worker.rs) lists and terminates workers,
+runs a hook on each new one, and can run their scripts from native images.
+Shared workers, `SharedArrayBuffer` across workers, transferable streams and
+`OffscreenCanvas` are not there.
 
 These APIs cover parts of the web platform. DOM, rendering, permissions, and
 OS integration depend on what the host provides. The
@@ -228,7 +241,8 @@ OS integration depend on what the host provides. The
 - **Keep contexts for the process lifetime.** The current prebuilt has a
   known crash during VM teardown. C# deliberately has no `Dispose` for a context.
 - **Use one thread per context.** Pump on that same thread. Separate contexts
-  have separate VMs; values cannot be passed directly between them.
+  have separate VMs; values cannot be passed directly between them. A worker's
+  context is made, run and destroyed on its own thread by redjs.
 - **Protect values you keep.** A value stored in a field or collection needs
   `protect` / `unprotect` (`Protect` / `Unprotect` in C#). Copying a `Value`
   does not keep the JavaScript object alive.

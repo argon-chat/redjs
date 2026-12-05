@@ -101,7 +101,12 @@ impl JSClassDefinition {
 }
 
 extern "C" {
-    pub fn JSGlobalContextCreate(global_object_class: JSClassRef) -> JSGlobalContextRef;
+    pub fn JSContextGroupCreate() -> *mut c_void;
+    pub fn JSContextGroupRelease(group: *mut c_void);
+    pub fn JSGlobalContextCreateInGroup(
+        group: *mut c_void,
+        global_object_class: JSClassRef,
+    ) -> JSGlobalContextRef;
     pub fn JSGlobalContextRelease(ctx: JSGlobalContextRef);
     pub fn JSContextGetGlobalObject(ctx: JSContextRef) -> JSObjectRef;
 

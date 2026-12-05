@@ -18,6 +18,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use super::origin::Origin;
 use super::util::*;
 use crate::glue;
 
@@ -274,14 +275,14 @@ unsafe fn can_parse(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Blob URLs (File API §8): the per-context store
+// Blob URLs (File API §8): the process-wide store
 // ---------------------------------------------------------------------------
 //
 // An entry holds the Blob's SOURCE — the `Arc` of its bytes or its path, and
 // its window — never the Blob object: no JS value is protected, so the store
 // cannot keep a heap alive, and a host consumer on another thread (sk-tree's
-// `<img>`) can read it. The bytes stay alive until `revokeObjectURL`, or until
-// the context goes, as in a browser.
+// `<img>`, a worker) can read it. The bytes stay alive until `revokeObjectURL`,
+// or until the context that made the URL goes, as in a browser.
 
 /// What a blob URL resolves to.
 #[derive(Clone, Debug)]
@@ -290,21 +291,36 @@ pub(crate) struct BlobEntry {
     pub mime: String,
 }
 
+struct Stored {
+    /// The context that made it.
+    owner: usize,
+    origin: Origin,
+    entry: BlobEntry,
+}
+
 #[derive(Default)]
 struct BlobUrls {
-    /// The origin part of this context's blob URLs, made on first use.
-    origin: Option<String>,
-    urls: HashMap<String, BlobEntry>,
+    urls: HashMap<String, Stored>,
 }
 
-fn blob_urls() -> &'static Mutex<HashMap<usize, BlobUrls>> {
-    static S: OnceLock<Mutex<HashMap<usize, BlobUrls>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+fn blob_urls() -> &'static Mutex<BlobUrls> {
+    static S: OnceLock<Mutex<BlobUrls>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(BlobUrls::default()))
 }
 
-/// The store belonged to a context that is gone; its bytes go with it.
+/// The URLs a context made are revoked when it goes; their bytes go with them.
 pub(crate) fn forget(gone: crate::context::Gone) {
-    blob_urls().lock().unwrap().remove(&gone.key);
+    let dropped: Vec<Stored> = {
+        let mut s = blob_urls().lock().unwrap();
+        let keys: Vec<String> = s
+            .urls
+            .iter()
+            .filter(|(_, v)| v.owner == gone.key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.iter().filter_map(|k| s.urls.remove(k)).collect()
+    };
+    drop(dropped);
 }
 
 /// A random (version 4) UUID, lowercase — the shape every browser uses.
@@ -345,38 +361,13 @@ fn store_key(url: &str) -> Option<String> {
     Some(u.as_str().to_string())
 }
 
-/// File API "generate a new blob URL": `blob:` + the serialization of the
-/// environment's origin + `/` + a UUID. The origin is this context's
-/// `location.origin`, read once; where there is none, or it is opaque
-/// (`"null"`), the spec lets the value be implementation-defined, and it is
-/// `sk`.
-unsafe fn origin_part(g: *mut c_void) -> String {
-    if let Some(o) = blob_urls()
-        .lock()
-        .unwrap()
-        .get(&(g as usize))
-        .and_then(|s| s.origin.clone())
-    {
-        return o;
+/// File API "generate a new blob URL": `blob:` + the serialization of the environment's origin +
+/// `/` + a UUID. For an opaque origin the spec leaves the value to the implementation: `sk`.
+fn origin_part(origin: &Origin) -> &str {
+    match origin {
+        Origin::Tuple(s) => s,
+        Origin::Opaque(_) => "sk",
     }
-    let loc = get(g, glue::rjs_global(g), "location");
-    let o = if is_cell(loc) {
-        read_string(g, get(g, loc, "origin")).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let o = if o.is_empty() || o == "null" {
-        "sk".to_string()
-    } else {
-        o
-    };
-    blob_urls()
-        .lock()
-        .unwrap()
-        .entry(g as usize)
-        .or_default()
-        .origin = Some(o.clone());
-    o
 }
 
 #[crate::host_fn]
@@ -384,7 +375,7 @@ unsafe fn create_object_url(g: *mut c_void, cf: *mut c_void) -> u64 {
     if cf_argc(cf) < 1 {
         return throw_type_error(g, "Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.");
     }
-    let origin = origin_part(g);
+    let origin = super::origin::of(g);
     // `(Blob or MediaSource)`: there is no MediaSource here.
     let Some(b) = super::blob::data_of(g, cf_arg(cf, 0)) else {
         return throw_type_error(
@@ -396,20 +387,21 @@ unsafe fn create_object_url(g: *mut c_void, cf: *mut c_void) -> u64 {
         range: b.range(),
         mime: b.mime.clone(),
     };
-    let url = format!("blob:{origin}/{}", uuid_v4());
+    let url = format!("blob:{}/{}", origin_part(&origin), uuid_v4());
     let key = store_key(&url).unwrap_or_else(|| url.clone());
-    blob_urls()
-        .lock()
-        .unwrap()
-        .entry(g as usize)
-        .or_default()
-        .urls
-        .insert(key, entry);
+    blob_urls().lock().unwrap().urls.insert(
+        key,
+        Stored {
+            owner: g as usize,
+            origin,
+            entry,
+        },
+    );
     js_string(g, &url)
 }
 
 /// `revokeObjectURL(url)`: anything that is not a `blob:` URL of this
-/// context's store is ignored, as the spec says — never an error.
+/// context's origin is ignored, as the spec says — never an error.
 #[crate::host_fn]
 unsafe fn revoke_object_url(g: *mut c_void, cf: *mut c_void) -> u64 {
     if cf_argc(cf) < 1 {
@@ -420,23 +412,31 @@ unsafe fn revoke_object_url(g: *mut c_void, cf: *mut c_void) -> u64 {
     };
     let url = read_string(g, s).unwrap_or_default();
     if let Some(key) = store_key(&url) {
-        if let Some(st) = blob_urls().lock().unwrap().get_mut(&(g as usize)) {
-            st.urls.remove(&key);
-        }
+        let origin = super::origin::of(g);
+        let removed = {
+            let mut s = blob_urls().lock().unwrap();
+            if s.urls.get(&key).is_some_and(|v| v.origin == origin) {
+                s.urls.remove(&key)
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
     UNDEF
 }
 
-/// This context's entry for `url` (fetch's blob scheme).
+/// The entry for `url` when a context of `g`'s origin made it.
 pub(crate) fn lookup(g: *mut c_void, url: &str) -> Option<BlobEntry> {
     let key = store_key(url)?;
+    let origin = super::origin::of(g);
     blob_urls()
         .lock()
         .unwrap()
-        .get(&(g as usize))?
         .urls
         .get(&key)
-        .cloned()
+        .filter(|v| v.origin == origin)
+        .map(|v| v.entry.clone())
 }
 
 /// A blob URL, resolved for a HOST consumer (sk-tree's `<img>` / `<video>`).
@@ -483,10 +483,10 @@ impl BlobTarget {
     }
 }
 
-/// Resolves a `blob:` URL against context `g`'s store. `None` for a URL
-/// that was never created here, was revoked, or names a Blob that could no
-/// longer be read when it was made. Takes no JS lock and runs no JS: the
-/// store is plain Rust data.
+/// Resolves a `blob:` URL against the process's store. `None` for a URL
+/// that was never created, was revoked, was made by another origin than
+/// `g`'s, or names a Blob that could no longer be read when it was made.
+/// Takes no JS lock and runs no JS: the store is plain Rust data.
 pub fn resolve_blob_url(g: *mut c_void, url: &str) -> Option<BlobTarget> {
     use super::blob::Source;
     let e = lookup(g, url)?;

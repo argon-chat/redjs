@@ -383,7 +383,7 @@ unsafe fn item_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         define(g, record, &name, v, 0);
         set_i(g, types, i, key);
     }
-    let _ = call_static(g, "Object", "freeze", &[types]);
+    freeze(g, types);
     // `options.presentationStyle`: an enum, "unspecified" by default.
     let mut style = "unspecified".to_string();
     let options = cf_arg(cf, 1);
@@ -521,7 +521,7 @@ unsafe fn clipboard_read(g: *mut c_void, _cf: *mut c_void) -> u64 {
         define(g, record, &ty, blob, 0);
         set_i(g, types, i as u32, js_string(g, &ty));
     }
-    let _ = call_static(g, "Object", "freeze", &[types]);
+    freeze(g, types);
     let proto = slots(g).map_or(UNDEF, |s| s.proto);
     let list = new_array(g);
     set_i(

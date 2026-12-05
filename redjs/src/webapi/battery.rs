@@ -223,7 +223,7 @@ unsafe fn get_handler(g: *mut c_void, cf: *mut c_void, name: &str) -> u64 {
     let Some((_, slot, _)) = branded(g, value) else {
         return throw_type_error(g, "Illegal invocation");
     };
-    get(g, get_a(g, value, slot as *mut c_void), name)
+    handler_in(g, get_a(g, value, slot as *mut c_void), name)
 }
 
 unsafe fn set_handler(g: *mut c_void, cf: *mut c_void, name: &str) -> u64 {
@@ -231,18 +231,7 @@ unsafe fn set_handler(g: *mut c_void, cf: *mut c_void, name: &str) -> u64 {
     let Some((_, slot, _)) = branded(g, value) else {
         return throw_type_error(g, "Illegal invocation");
     };
-    let handler = cf_arg(cf, 0);
-    define(
-        g,
-        get_a(g, value, slot as *mut c_void),
-        name,
-        if glue::rjs_kind(g, handler) == 9 {
-            handler
-        } else {
-            NULL
-        },
-        0,
-    );
+    set_handler_in(g, get_a(g, value, slot as *mut c_void), name, cf_arg(cf, 0));
     UNDEF
 }
 

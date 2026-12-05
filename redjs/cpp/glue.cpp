@@ -67,6 +67,7 @@
 #include <wtf/text/StringBuilder.h>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unicode/udata.h>
 
 // JSC registers unwind info for its JIT pool, LLInt and vmEntry with
@@ -128,6 +129,18 @@ inline bool takeException(VM& vm, uint64_t* out)
         return true;
     }
     return false;
+}
+
+// JSC itself never refuses entry to a VM whose execution is forbidden, so
+// every native call into script checks the flag. A terminated agent answers
+// each one with its termination exception.
+inline bool forbidsExecution(VM& vm, uint64_t* out)
+{
+    if (!vm.executionForbidden()) [[likely]]
+        return false;
+    if (out)
+        *out = JSValue::encode(vm.ensureTerminationException()->value());
+    return true;
 }
 
 // Our stable typed-array kind ids (mirrored in ffi.rs / C#).
@@ -256,9 +269,8 @@ extern "C" const void* rjs_icu_linked_data()
 extern "C" int32_t rjs_init(const char* options)
 {
 #if !defined(__APPLE__)
-    static bool icuReady = false;
-    if (!icuReady) {
-        icuReady = true;
+    static std::once_flag icuReady;
+    std::call_once(icuReady, [] {
         UErrorCode err = U_ZERO_ERROR;
         if (rjsIcuCommonData) {
             udata_setCommonData(rjsIcuCommonData, &err);
@@ -269,7 +281,7 @@ extern "C" int32_t rjs_init(const char* options)
         udata_setCommonData(U_ICUDATA_ENTRY_POINT, &err);
         if (U_FAILURE(err))
             fprintf(stderr, "[redjs] udata_setCommonData failed: %s (%d)\n", u_errorName(err), static_cast<int>(err));
-    }
+    });
 #endif
 #if REDJS_NO_WASM
     // The archive leaves WebAssembly out; with it off the engine leaves `WebAssembly` undefined.
@@ -294,6 +306,18 @@ extern "C" int32_t rjs_set_options(const char* options)
 extern "C" uint64_t rjs_global(void* g)
 {
     return JSValue::encode(JSValue(G(g)));
+}
+
+// The global object's prototype is immutable to script and to JSObjectSetPrototype.
+extern "C" int32_t rjs_global_reset_prototype(void* g, uint64_t prototype)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    JSValue value = JSValue::decode(prototype);
+    if (!value.isObject())
+        return RJS_BAD_ARG;
+    G(g)->resetPrototype(vm, value);
+    return RJS_OK;
 }
 
 extern "C" void rjs_lock(void* g)
@@ -327,6 +351,18 @@ extern "C" int32_t rjs_in_js(void* g)
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
     return vm.isEntered() ? 1 : 0;
+}
+
+// 1 when the last collection of `g`'s heap found the cell `v` live. For tests that check what a
+// collection keeps; meaningful only until the next one starts.
+extern "C" int32_t rjs_marked_by_last_collection(void* g, uint64_t v)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    JSValue value = JSValue::decode(v);
+    if (!value.isCell())
+        return 0;
+    return vm.heap.isMarked(value.asCell()) ? 1 : 0;
 }
 
 extern "C" void rjs_gc(void* g, int32_t mode)
@@ -527,6 +563,8 @@ static int32_t evalCommon(JSGlobalObject* g, const WTF::String& code, const WTF:
 {
     VM& vm = g->vm();
     RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     auto source = makeSource(code, SourceOrigin(), SourceTaintedOrigin::Untainted, file);
     NakedPtr<Exception> exc;
     JSValue result = evaluate(g, source, jsUndefined(), exc);
@@ -582,6 +620,8 @@ extern "C" int32_t rjs_import_module(void* global, const char* url, size_t urlLe
     auto* g = G(global);
     auto& vm = g->vm();
     RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     auto key = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(url), urlLen });
     auto* promise = g->moduleLoader()->requestImportModuleForKey(g, Identifier::fromString(vm, key), Identifier(), nullptr, nullptr);
     if (takeException(vm, out))
@@ -690,6 +730,25 @@ extern "C" void rjs_bytecode_free(void* handle)
         static_cast<CachedBytecode*>(handle)->deref();
 }
 
+// 1 when `src` (UTF-8) is not a valid classic script but is a valid module.
+extern "C" int32_t rjs_parses_only_as_module(void* global, const char* src, size_t len)
+{
+    if (!global || (!src && len))
+        return 0;
+    auto* g = G(global);
+    VM& vm = g->vm();
+    RjsLock lock(vm);
+    auto code = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(src), len });
+    ParserError classicError;
+    if (checkSyntax(vm, makeSource(code, SourceOrigin(), SourceTaintedOrigin::Untainted), classicError))
+        return 0;
+    auto name = WTF::String("redjs:module-check"_s);
+    ParserError moduleError;
+    bool module = checkModuleSyntax(g, makeSource(code, SourceOrigin(URL { name }), SourceTaintedOrigin::Untainted, name, TextPosition(), SourceProviderSourceType::Module), moduleError);
+    takeException(vm, nullptr);
+    return module ? 1 : 0;
+}
+
 extern "C" int32_t rjs_eval8_cached_for_source(void* global, const char* src, size_t len, const char* url, size_t urlLen,
     uint32_t module, const uint8_t* bytes, size_t byteLength, uint32_t* used, uint64_t* out)
 {
@@ -699,6 +758,8 @@ extern "C" int32_t rjs_eval8_cached_for_source(void* global, const char* src, si
     auto* g = G(global);
     VM& vm = g->vm();
     RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     auto code = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(src), len });
     auto file = urlLen ? WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(url), urlLen }) : WTF::String();
     auto evaluateModule = [&](SourceCode source) {
@@ -961,11 +1022,35 @@ extern "C" void rjs_atom_free(void* g, void* atom)
 // Properties
 // ---------------------------------------------------------------------------
 
+// A terminated agent still answers reads of plain values, which its teardown makes. False for a
+// property that needs script to answer.
+static bool getWithoutScript(JSGlobalObject* go, JSValue base, PropertyName name, JSValue& value)
+{
+    VM& vm = go->vm();
+    if (!base.isObject())
+        return false;
+    PropertySlot slot(base, PropertySlot::InternalMethodType::VMInquiry, &vm);
+    bool found = asObject(base)->getPropertySlot(go, name, slot);
+    if (takeException(vm, nullptr) || slot.isTaintedByOpaqueObject() || (found && !slot.isValue()))
+        return false;
+    value = found ? slot.getValue(go, name) : jsUndefined();
+    return true;
+}
+
 extern "C" int32_t rjs_get(void* g, uint64_t base, void* atom, uint64_t* out)
 {
     JSGlobalObject* go = G(g);
     VM& vm = go->vm();
     RjsLock lock(vm);
+    if (vm.executionForbidden()) [[unlikely]] {
+        JSValue value;
+        if (!getWithoutScript(go, JSValue::decode(base), *static_cast<Identifier*>(atom), value)) {
+            forbidsExecution(vm, out);
+            return RJS_EXCEPTION;
+        }
+        *out = JSValue::encode(value);
+        return RJS_OK;
+    }
     JSValue r = JSValue::decode(base).get(go, *static_cast<Identifier*>(atom));
     if (takeException(vm, out))
         return RJS_EXCEPTION;
@@ -983,6 +1068,11 @@ extern "C" int32_t rjs_get_many(void* g, uint64_t base, void* const* atoms, size
     if (!b.isObject())
         return RJS_BAD_ARG;
     for (size_t i = 0; i < n; ++i) {
+        if (vm.executionForbidden()) [[unlikely]] {
+            JSValue value;
+            out[i] = JSValue::encode(getWithoutScript(go, b, *static_cast<Identifier*>(atoms[i]), value) ? value : jsUndefined());
+            continue;
+        }
         JSValue r = b.get(go, *static_cast<Identifier*>(atoms[i]));
         out[i] = takeException(vm, nullptr) ? JSValue::encode(jsUndefined()) : JSValue::encode(r);
     }
@@ -999,6 +1089,13 @@ extern "C" int32_t rjs_get_path(void* g, uint64_t base, void* const* atoms, size
     for (size_t i = 0; i < n; ++i) {
         if (!v.isObject())
             return RJS_BAD_ARG;
+        if (vm.executionForbidden()) [[unlikely]] {
+            if (!getWithoutScript(go, v, *static_cast<Identifier*>(atoms[i]), v)) {
+                forbidsExecution(vm, out);
+                return RJS_EXCEPTION;
+            }
+            continue;
+        }
         v = v.get(go, *static_cast<Identifier*>(atoms[i]));
         if (takeException(vm, out))
             return RJS_EXCEPTION;
@@ -1228,6 +1325,8 @@ extern "C" int32_t rjs_call(void* g, uint64_t fnVal, uint64_t thisVal, const uin
     auto callData = JSC::getCallData(f);
     if (callData.type == CallData::Type::None)
         return RJS_BAD_ARG;
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     MarkedArgumentBuffer buf;
     buf.ensureCapacity(argc);
     for (uint32_t i = 0; i < argc; i++)
@@ -1255,6 +1354,8 @@ extern "C" int32_t rjs_construct(void* g, uint64_t ctorVal, const uint64_t* args
     auto constructData = JSC::getConstructData(c);
     if (constructData.type == CallData::Type::None)
         return RJS_BAD_ARG;
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
     MarkedArgumentBuffer buf;
     buf.ensureCapacity(argc);
     for (uint32_t i = 0; i < argc; i++)
@@ -1664,7 +1765,41 @@ enum : uint32_t {
     RJS_BF_RESIZABLE = 2,        // AB: resizable/growable; view: backed by one
     RJS_BF_LENGTH_TRACKING = 4,  // view: length follows its buffer
     RJS_BF_REDJS_SLOT = 8,       // carries a "redjs#…" private-name slot (a redjs platform object)
+    RJS_BF_NOT_DETACHABLE = 16,  // AB: cannot be detached
+    RJS_BF_MOVABLE = 32,         // AB: rjs_arraybuffer_take moves its contents
 };
+
+namespace {
+
+// ArrayBuffer keeps its contents, and their deallocator, private. An explicit instantiation may name
+// private members; these hand out pointers to the two that tell the engine's own allocations apart.
+template<typename Tag, typename Tag::type Member>
+struct MemberOf {
+    friend typename Tag::type memberPointer(Tag) { return Member; }
+};
+struct ContentsOfBuffer {
+    using type = ArrayBufferContents ArrayBuffer::*;
+    friend type memberPointer(ContentsOfBuffer);
+};
+struct DestructorOfContents {
+    using type = ArrayBufferDestructorFunction ArrayBufferContents::*;
+    friend type memberPointer(DestructorOfContents);
+};
+template struct MemberOf<ContentsOfBuffer, &ArrayBuffer::m_contents>;
+template struct MemberOf<DestructorOfContents, &ArrayBufferContents::m_destructor>;
+
+// Contents the engine allocated and frees itself. Others (host memory a deallocator or nobody frees,
+// a resizable buffer's reservation, a WebAssembly memory) never leave their VM without a copy.
+bool hasMovableContents(ArrayBuffer& buffer)
+{
+    if (buffer.isShared() || !buffer.isDetachable() || buffer.isDetached() || buffer.isWasmMemory()
+        || buffer.isResizableOrGrowableShared())
+        return false;
+    auto& destructor = (buffer.*memberPointer(ContentsOfBuffer {})).*memberPointer(DestructorOfContents {});
+    return destructor && destructor.get() == ArrayBuffer::primitiveGigacageDestructor().ptr();
+}
+
+} // namespace
 
 struct RjsBrandInfo {
     uint32_t brand;
@@ -1747,6 +1882,10 @@ extern "C" uint32_t rjs_brand(void* g, uint64_t v, RjsBrandInfo* out)
             out->flags |= RJS_BF_RESIZABLE;
             out->maxByteLength = impl->maxByteLength().value_or(impl->byteLength());
         }
+        if (!impl->isDetachable())
+            out->flags |= RJS_BF_NOT_DETACHABLE;
+        if (hasMovableContents(*impl))
+            out->flags |= RJS_BF_MOVABLE;
         break;
     }
     case Int8ArrayType:
@@ -2145,6 +2284,150 @@ extern "C" void rjs_release_memory(void* g)
 }
 
 // ---------------------------------------------------------------------------
+// Agents: a context that owns its thread (a worker), stopped from another
+// thread and destroyed on its own.
+// ---------------------------------------------------------------------------
+
+#include <JavaScriptCore/Protect.h>
+#include <JavaScriptCore/TopExceptionScope.h>
+
+// On the agent's thread, before it runs script. Returns its VM for
+// rjs_agent_request_termination. A trap raised from another thread can only
+// throw an exception that already exists, and a terminated worker never runs
+// script again.
+extern "C" void* rjs_agent_prepare(void* g)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    vm.ensureTerminationException();
+    vm.forbidExecutionOnTermination();
+    return &vm;
+}
+
+// Any thread. `vm` must stay alive for the call: the caller holds the lock
+// that rjs_agent_destroy's caller takes before the VM goes.
+extern "C" void rjs_agent_request_termination(void* vm)
+{
+    static_cast<VM*>(vm)->notifyNeedTermination();
+}
+
+// 1 once termination was requested or has run. The agent's thread.
+extern "C" int32_t rjs_agent_terminating(void* g)
+{
+    VM& vm = G(g)->vm();
+    return vm.executionForbidden() || vm.hasPendingTermination() ? 1 : 0;
+}
+
+// 1 if `v` is the exception a termination throws, which is never an error.
+// No lock: a VM that was terminated already has that exception, and taking the
+// lock would drain microtasks when it is released.
+extern "C" int32_t rjs_is_termination(void* g, uint64_t v)
+{
+    VM& vm = G(g)->vm();
+    if (!vm.executionForbidden() && !vm.hasPendingTermination())
+        return 0;
+    return JSValue::decode(v) == JSValue(vm.ensureTerminationException()->value()) ? 1 : 0;
+}
+
+// No script of `g`'s VM runs after this, queued microtasks included. 2 when
+// JS of it is on the stack.
+extern "C" int32_t rjs_agent_forbid_execution(void* g)
+{
+    VM& vm = G(g)->vm();
+    if (vm.isEntered())
+        return RJS_BAD_ARG;
+    RjsLock lock(vm);
+    vm.defaultMicrotaskQueue().clear();
+    vm.ensureTerminationException();
+    vm.setExecutionForbidden();
+    return RJS_OK;
+}
+
+namespace {
+void dropFieldAtoms(VM&);
+}
+
+// Destroys the context's VM, on the thread that created it, with nothing of
+// it on the stack. Every context of the VM goes; any
+// reference to them after this is a use after free. 2 when JS is running.
+extern "C" int32_t rjs_agent_destroy(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    if (vm.isEntered())
+        return RJS_BAD_ARG;
+    RjsGcObserver* observer = nullptr;
+    {
+        std::lock_guard guard(gcObserversLock());
+        auto& observers = gcObservers();
+        if (auto found = observers.find(vm.identifier().toUInt64()); found != observers.end()) {
+            observer = found->second;
+            observers.erase(found);
+        }
+    }
+    {
+        // ~VM runs inside ~JSLockHolder, before the unlock, as ~VM requires.
+        JSLockHolder holder(vm);
+        if (observer)
+            vm.heap.removeObserver(observer);
+        vm.clearHasTerminationRequest();
+        {
+            auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            scope.clearException();
+        }
+        vm.defaultMicrotaskQueue().clear();
+        dropFieldAtoms(vm);
+        vm.deleteAllCode(PreventCollectionAndDeleteAllCode);
+        gcUnprotect(global);
+        global = nullptr;
+        vm.heap.collectNow(Sync, CollectionScope::Full);
+        // The context's own reference, and any the C API handed out for it.
+        while (vm.refCount() > 1)
+            vm.derefSuppressingSaferCPPChecking();
+    }
+    delete observer;
+    return RJS_OK;
+}
+
+// An ArrayBuffer's contents outside any VM: taken from one (which detaches
+// it, without a copy) and adopted by another, on any thread. Only contents
+// the engine allocated itself move (RJS_BF_MOVABLE); null for the rest.
+extern "C" void* rjs_arraybuffer_take(void* g, uint64_t v, void** data, uint64_t* length)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    auto* jsBuf = dynamicDowncast<JSArrayBuffer>(JSValue::decode(v));
+    ArrayBuffer* impl = jsBuf ? jsBuf->impl() : nullptr;
+    if (!impl || !hasMovableContents(*impl))
+        return nullptr;
+    auto contents = std::make_unique<ArrayBufferContents>();
+    if (!impl->transferTo(vm, *contents) || !contents->data())
+        return nullptr;
+    *data = contents->data();
+    *length = contents->sizeInBytes();
+    return contents.release();
+}
+
+// Consumes `contents`, which no longer exists after the call either way.
+extern "C" int32_t rjs_arraybuffer_adopt(void* g, void* contents, uint64_t* out)
+{
+    std::unique_ptr<ArrayBufferContents> owned(static_cast<ArrayBufferContents*>(contents));
+    auto* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    if (!owned)
+        return RJS_BAD_ARG;
+    auto* buffer = JSArrayBuffer::create(vm, global->arrayBufferStructure(ArrayBufferSharingMode::Default), ArrayBuffer::create(WTF::move(*owned)));
+    *out = JSValue::encode(buffer);
+    return RJS_OK;
+}
+
+extern "C" void rjs_arraybuffer_contents_free(void* contents)
+{
+    delete static_cast<ArrayBufferContents*>(contents);
+}
+
+// ---------------------------------------------------------------------------
 // JSON-shaped values, for embedders that exchange values with the meaning a
 // JSON round trip gives them (JSON.stringify on the way in, JSON.parse on the
 // way out) without the text: one value as JSON.stringify sees it, an object's
@@ -2421,28 +2704,36 @@ struct FieldKeyHash {
 };
 
 // Field names are `&'static str`s of the program: their atoms are made once
-// per VM and kept for good (an Identifier must not outlive its VM's lock).
-struct FieldAtoms {
-    VM* vm { nullptr };
-    std::unordered_map<std::pair<uintptr_t, size_t>, FieldAtom*, FieldKeyHash> map;
-};
+// per VM and kept until it is destroyed (an Identifier must not outlive its
+// VM's lock).
+using FieldAtoms = std::unordered_map<std::pair<uintptr_t, size_t>, std::unique_ptr<FieldAtom>, FieldKeyHash>;
+
+// Keyed by the VM's identifier: the address of a destroyed VM is given to a
+// later one, its identifier is not.
+std::unordered_map<uint64_t, FieldAtoms>& fieldAtomsOfThread()
+{
+    // Never destroyed: a thread may end with its VM alive, and an Identifier
+    // is released under its VM's lock only.
+    static thread_local auto* atoms = new std::unordered_map<uint64_t, FieldAtoms>;
+    return *atoms;
+}
+
+void dropFieldAtoms(VM& vm)
+{
+    fieldAtomsOfThread().erase(vm.identifier().toUInt64());
+}
 
 const FieldAtom& fieldAtom(VM& vm, const char* p, size_t n)
 {
-    static thread_local FieldAtoms* atoms = nullptr;
-    if (!atoms || atoms->vm != &vm) {
-        atoms = new FieldAtoms;
-        atoms->vm = &vm;
-    }
+    FieldAtoms& atoms = fieldAtomsOfThread()[vm.identifier().toUInt64()];
     auto key = std::make_pair(reinterpret_cast<uintptr_t>(p), n);
-    auto it = atoms->map.find(key);
-    if (it != atoms->map.end())
+    auto it = atoms.find(key);
+    if (it != atoms.end())
         return *it->second;
     auto s = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(p), n });
-    auto* atom = new FieldAtom { Identifier::fromString(vm, s), std::nullopt };
+    auto atom = std::make_unique<FieldAtom>(FieldAtom { Identifier::fromString(vm, s), std::nullopt });
     atom->index = parseIndex(atom->id);
-    atoms->map.emplace(key, atom);
-    return *atom;
+    return *atoms.emplace(key, std::move(atom)).first->second;
 }
 
 struct JsonBuilder {

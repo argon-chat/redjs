@@ -234,7 +234,12 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
     #[cfg(not(feature = "native-aot"))]
     let aot_global: *mut c_void = null_mut();
     let g = if aot_global.is_null() {
-        capi::JSGlobalContextCreate(null_mut())
+        // Not `JSGlobalContextCreate`: on Darwin it gives every context of a process that links
+        // the engine statically one shared VM.
+        let group = capi::JSContextGroupCreate();
+        let g = capi::JSGlobalContextCreateInGroup(group, null_mut());
+        capi::JSContextGroupRelease(group);
+        g
     } else {
         aot_global
     };
@@ -847,7 +852,8 @@ pub unsafe extern "C" fn redjs_exception_pending(ctx: *mut c_void, out: *mut u64
 /// Creates an ArrayBuffer VIEWING host memory (zero copy). `dealloc(bytes,
 /// dealloc_ctx)` fires when the buffer is GC'd or detached; pass null to keep
 /// ownership on the host (the JS side must then be detached before the memory
-/// dies — see `redjs_arraybuffer_detach`).
+/// dies — see `redjs_arraybuffer_detach`). Transferring it (`postMessage`,
+/// `structuredClone`) copies the bytes and detaches it.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_arraybuffer_external(
     ctx: *mut c_void,
