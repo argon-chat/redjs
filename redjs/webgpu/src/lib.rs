@@ -879,7 +879,10 @@ unsafe fn plain(g: *mut c_void, kind: Kind) -> u64 {
 }
 use wgpu::Features;
 const WEB_FEATURES: &[(&str, Features)] = &[
-    ("core-features-and-limits", Features::empty()),
+    (
+        "core-features-and-limits",
+        Features::CORE_FEATURES_AND_LIMITS,
+    ),
     ("depth-clip-control", Features::DEPTH_CLIP_CONTROL),
     ("depth32float-stencil8", Features::DEPTH32FLOAT_STENCIL8),
     ("texture-compression-bc", Features::TEXTURE_COMPRESSION_BC),
@@ -913,6 +916,10 @@ const WEB_FEATURES: &[(&str, Features)] = &[
     ("dual-source-blending", Features::DUAL_SOURCE_BLENDING),
     ("subgroups", Features::SUBGROUP),
     ("primitive-index", Features::PRIMITIVE_INDEX),
+    (
+        "texture-component-swizzle",
+        Features::TEXTURE_COMPONENT_SWIZZLE,
+    ),
 ];
 #[redjs::host_fn]
 unsafe fn adapter_features(g: *mut c_void, cf: *mut c_void) -> u64 {
@@ -955,36 +962,26 @@ unsafe fn device_features(g: *mut c_void, cf: *mut c_void) -> u64 {
         }))
     })
 }
-macro_rules! limits_fields {($m:ident)=>{$m!{maxTextureDimension1D=>max_texture_dimension_1d,maxTextureDimension2D=>max_texture_dimension_2d,maxTextureDimension3D=>max_texture_dimension_3d,maxTextureArrayLayers=>max_texture_array_layers,maxBindGroups=>max_bind_groups,maxBindingsPerBindGroup=>max_bindings_per_bind_group,maxDynamicUniformBuffersPerPipelineLayout=>max_dynamic_uniform_buffers_per_pipeline_layout,maxDynamicStorageBuffersPerPipelineLayout=>max_dynamic_storage_buffers_per_pipeline_layout,maxSampledTexturesPerShaderStage=>max_sampled_textures_per_shader_stage,maxSamplersPerShaderStage=>max_samplers_per_shader_stage,maxStorageBuffersPerShaderStage=>max_storage_buffers_per_shader_stage,maxStorageTexturesPerShaderStage=>max_storage_textures_per_shader_stage,maxUniformBuffersPerShaderStage=>max_uniform_buffers_per_shader_stage,maxUniformBufferBindingSize=>max_uniform_buffer_binding_size,maxStorageBufferBindingSize=>max_storage_buffer_binding_size,minUniformBufferOffsetAlignment=>min_uniform_buffer_offset_alignment,minStorageBufferOffsetAlignment=>min_storage_buffer_offset_alignment,maxVertexBuffers=>max_vertex_buffers,maxBufferSize=>max_buffer_size,maxVertexAttributes=>max_vertex_attributes,maxVertexBufferArrayStride=>max_vertex_buffer_array_stride,maxInterStageShaderVariables=>max_inter_stage_shader_variables,maxColorAttachments=>max_color_attachments,maxColorAttachmentBytesPerSample=>max_color_attachment_bytes_per_sample,maxComputeWorkgroupStorageSize=>max_compute_workgroup_storage_size,maxComputeInvocationsPerWorkgroup=>max_compute_invocations_per_workgroup,maxComputeWorkgroupSizeX=>max_compute_workgroup_size_x,maxComputeWorkgroupSizeY=>max_compute_workgroup_size_y,maxComputeWorkgroupSizeZ=>max_compute_workgroup_size_z,maxComputeWorkgroupsPerDimension=>max_compute_workgroups_per_dimension,maxBindGroupsPlusVertexBuffers=>max_bind_groups_plus_vertex_buffers,maxImmediateSize=>max_immediate_size}};}
-// With core-features-and-limits the per-stage storage limits are the
-// vertex/fragment ones; wgpu has no separate fields for them.
-fn stage_limit_aliases(l: &wgpu::Limits) -> [(&'static str, u32); 4] {
-    [
-        (
-            "maxStorageBuffersInVertexStage",
-            l.max_storage_buffers_per_shader_stage,
-        ),
-        (
-            "maxStorageBuffersInFragmentStage",
-            l.max_storage_buffers_per_shader_stage,
-        ),
-        (
-            "maxStorageTexturesInVertexStage",
-            l.max_storage_textures_per_shader_stage,
-        ),
-        (
-            "maxStorageTexturesInFragmentStage",
-            l.max_storage_textures_per_shader_stage,
-        ),
-    ]
+macro_rules! limits_fields {($m:ident)=>{$m!{maxTextureDimension1D=>max_texture_dimension_1d,maxTextureDimension2D=>max_texture_dimension_2d,maxTextureDimension3D=>max_texture_dimension_3d,maxTextureArrayLayers=>max_texture_array_layers,maxBindGroups=>max_bind_groups,maxBindingsPerBindGroup=>max_bindings_per_bind_group,maxDynamicUniformBuffersPerPipelineLayout=>max_dynamic_uniform_buffers_per_pipeline_layout,maxDynamicStorageBuffersPerPipelineLayout=>max_dynamic_storage_buffers_per_pipeline_layout,maxSampledTexturesPerShaderStage=>max_sampled_textures_per_shader_stage,maxSamplersPerShaderStage=>max_samplers_per_shader_stage,maxStorageBuffersPerShaderStage=>max_storage_buffers_per_shader_stage,maxStorageTexturesPerShaderStage=>max_storage_textures_per_shader_stage,maxUniformBuffersPerShaderStage=>max_uniform_buffers_per_shader_stage,maxUniformBufferBindingSize=>max_uniform_buffer_binding_size,maxStorageBufferBindingSize=>max_storage_buffer_binding_size,minUniformBufferOffsetAlignment=>min_uniform_buffer_offset_alignment,minStorageBufferOffsetAlignment=>min_storage_buffer_offset_alignment,maxVertexBuffers=>max_vertex_buffers,maxBufferSize=>max_buffer_size,maxVertexAttributes=>max_vertex_attributes,maxVertexBufferArrayStride=>max_vertex_buffer_array_stride,maxInterStageShaderVariables=>max_inter_stage_shader_variables,maxColorAttachments=>max_color_attachments,maxColorAttachmentBytesPerSample=>max_color_attachment_bytes_per_sample,maxComputeWorkgroupStorageSize=>max_compute_workgroup_storage_size,maxComputeInvocationsPerWorkgroup=>max_compute_invocations_per_workgroup,maxComputeWorkgroupSizeX=>max_compute_workgroup_size_x,maxComputeWorkgroupSizeY=>max_compute_workgroup_size_y,maxComputeWorkgroupSizeZ=>max_compute_workgroup_size_z,maxComputeWorkgroupsPerDimension=>max_compute_workgroups_per_dimension,maxBindGroupsPlusVertexBuffers=>max_bind_groups_plus_vertex_buffers,maxImmediateSize=>max_immediate_size,maxStorageBuffersInVertexStage=>max_storage_buffers_in_vertex_stage,maxStorageBuffersInFragmentStage=>max_storage_buffers_in_fragment_stage,maxStorageTexturesInVertexStage=>max_storage_textures_in_vertex_stage,maxStorageTexturesInFragmentStage=>max_storage_textures_in_fragment_stage}};}
+// The per-stage storage limits of a new device, as wgpu-core sets them on its own copy.
+fn normalize_stage_limits(l: &mut wgpu::Limits) {
+    l.max_storage_buffers_per_shader_stage = l
+        .max_storage_buffers_per_shader_stage
+        .max(l.max_storage_buffers_in_vertex_stage)
+        .max(l.max_storage_buffers_in_fragment_stage);
+    l.max_storage_textures_per_shader_stage = l
+        .max_storage_textures_per_shader_stage
+        .max(l.max_storage_textures_in_vertex_stage)
+        .max(l.max_storage_textures_in_fragment_stage);
+    l.max_storage_buffers_in_vertex_stage = l.max_storage_buffers_per_shader_stage;
+    l.max_storage_buffers_in_fragment_stage = l.max_storage_buffers_per_shader_stage;
+    l.max_storage_textures_in_vertex_stage = l.max_storage_textures_per_shader_stage;
+    l.max_storage_textures_in_fragment_stage = l.max_storage_textures_per_shader_stage;
 }
 unsafe fn limits_object(g: *mut c_void, l: &wgpu::Limits) -> u64 {
     let o = Val::new(g, plain(g, Kind::Limits));
     macro_rules! write {($($js:ident=>$rust:ident),*)=>{$(define(g,o.v,stringify!($js),enc_f64(l.$rust as f64),1|2);)*};}
     limits_fields!(write);
-    for (name, value) in stage_limit_aliases(l) {
-        define(g, o.v, name, enc_f64(value as f64), 1 | 2);
-    }
     o.v
 }
 #[redjs::host_fn]
@@ -1113,16 +1110,10 @@ unsafe fn request_device(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         macro_rules! read {($($js:ident=>$rust:ident),*)=>{$(let v=field(g,l.v,stringify!($js))?;if v.v!=UNDEF {limits.$rust=num(g,v.v,0)?.try_into().map_err(|_|{throw_type_error(g,"WebGPU limit out of range");})?;})*};}
         limits_fields!(read);
-        for (name, available) in stage_limit_aliases(&adapter_limits) {
-            let v = field(g, l.v, name)?;
-            if v.v != UNDEF && num(g, v.v, 0)? > available as u64 {
-                return Ok(redjs::webapi::domexception::rejected(
-                    g,
-                    "OperationError",
-                    &format!("Unsupported requiredLimits: {name}"),
-                ));
-            }
+        if available.contains(Features::CORE_FEATURES_AND_LIMITS) {
+            features |= Features::CORE_FEATURES_AND_LIMITS;
         }
+        normalize_stage_limits(&mut limits);
         let queue = field(g, d.v, "defaultQueue")?;
         let queue_label = text(g, field(g, queue.v, "label")?.v, "")?;
         let client_limits = limits.clone();

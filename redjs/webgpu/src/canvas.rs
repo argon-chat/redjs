@@ -552,6 +552,7 @@ unsafe fn current_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
                         | wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &c.views,
+                    texture_binding_view_dimension: None,
                 })
         }));
         c.client.track_texture(&raw);

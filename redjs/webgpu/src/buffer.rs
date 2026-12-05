@@ -70,7 +70,9 @@ unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
         let d = Val::new(g, cf_arg(cf, 0));
         let size = num(g, field(g, d.v, "size")?.v, 0)?;
         let bits = uint(g, field(g, d.v, "usage")?.v, 0)?;
-        let Some(usage) = wgpu::BufferUsages::from_bits(bits) else {
+        let Some(usage) =
+            wgpu::wgt::BufferUsagesWebGPU::from_bits(bits).map(wgpu::BufferUsages::from)
+        else {
             invalid(g, "Invalid GPUBufferUsage flags")?;
             unreachable!()
         };
@@ -132,7 +134,11 @@ unsafe fn size(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 #[redjs::host_fn]
 unsafe fn usage(g: *mut c_void, cf: *mut c_void) -> u64 {
-    run(g, || Ok(enc_f64(get_buffer(g, cf)?.1.usage.bits() as f64)))
+    run(g, || {
+        Ok(enc_f64(
+            get_buffer(g, cf)?.1.usage.buffer_usages_webgpu.bits() as f64,
+        ))
+    })
 }
 #[redjs::host_fn]
 unsafe fn map_state(g: *mut c_void, cf: *mut c_void) -> u64 {
@@ -278,7 +284,7 @@ unsafe fn get_range(g: *mut c_void, cf: *mut c_void) -> u64 {
         let offset = num(g, cf_arg(cf, 0), 0)?;
         let size = num(g, cf_arg(cf, 1), b.size.saturating_sub(offset))?;
         let end = offset.checked_add(size);
-        let epoch = {
+        let (epoch, write) = {
             let m = b.mapping.lock().unwrap();
             if m.status != 2
                 || c.check().is_err()
@@ -298,20 +304,14 @@ unsafe fn get_range(g: *mut c_void, cf: *mut c_void) -> u64 {
                     "Invalid or overlapping getMappedRange",
                 ));
             }
-            m.epoch
+            (m.epoch, m.mode == 2)
         };
         let bytes = if size == 0 {
             Vec::new()
         } else {
-            match b.raw.get_mapped_range(offset..end.unwrap()) {
-                Ok(view) => view.to_vec(),
-                Err(e) => {
-                    return Ok(redjs::webapi::domexception::throw(
-                        g,
-                        "OperationError",
-                        &e.to_string(),
-                    ))
-                }
+            match mapped_bytes(&b.raw, offset, size, write) {
+                Ok(bytes) => bytes,
+                Err(e) => return Ok(redjs::webapi::domexception::throw(g, "OperationError", &e)),
             }
         };
         let view = Val::new(g, make_u8(g, &bytes));
@@ -341,6 +341,33 @@ unsafe fn get_range(g: *mut c_void, cf: *mut c_void) -> u64 {
         });
         Ok(ab.v)
     })
+}
+/// WebGPU fills a write mapping with the buffer's contents, and `unmap` writes the whole range
+/// back, but wgpu only hands out write mappings as write-only views.
+fn mapped_bytes(
+    raw: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+    write: bool,
+) -> Result<Vec<u8>, String> {
+    if !write {
+        return raw
+            .get_mapped_range(offset..offset + size)
+            .map(|view| view.to_vec())
+            .map_err(|e| e.to_string());
+    }
+    // SAFETY: only reads the mapped range; the wgpu-side mapping state is left untouched.
+    let core = unsafe { raw.as_core() }.ok_or("Buffer is not backed by wgpu-core")?;
+    let mapping = core
+        .get_mapped_range(offset, Some(size))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = vec![0; size as usize];
+    // SAFETY: `mapping` covers `size` bytes and keeps them mapped until it drops. Plain byte
+    // copies, no atomics, so write-combined memory is fine.
+    unsafe {
+        std::ptr::copy_nonoverlapping(mapping.ptr().as_ptr(), bytes.as_mut_ptr(), bytes.len());
+    }
+    Ok(bytes)
 }
 /// Detach the JSC-owned shadow ranges before releasing the native mapping.
 /// No pointer into mapped GPU memory survives an allocation or GC callback.

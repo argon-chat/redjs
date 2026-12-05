@@ -11,7 +11,7 @@ exclude = ["/examples", "src/tests.rs", "src/*_tests.rs"]
 [dependencies]
 redjs = { path = "..", version = "0.11.0", default-features = false, features = ["canvas"] }
 # The wgpu gpui builds on; a host can inject its existing Device/Queue without a second GPU backend.
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan"] }
 pollster = "0.4"
 # Exact IEEE f16 encoding for external-image texture uploads.
 half = { version = "2", default-features = false }

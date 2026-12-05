@@ -351,6 +351,66 @@ fn webgpu_map_ranges_refuse_overlap_and_detach_on_unmap_and_destroy() {
 }
 
 #[test]
+fn webgpu_write_mapping_shows_and_keeps_buffer_contents() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        run_gpu(
+            &c,
+            r#"
+        const b = d.createBuffer({size:8,usage:GPUBufferUsage.MAP_WRITE|GPUBufferUsage.COPY_SRC,mappedAtCreation:true});
+        new Uint8Array(b.getMappedRange()).set([1,2,3,4,5,6,7,8]); b.unmap();
+        await b.mapAsync(GPUMapMode.WRITE);
+        const range = new Uint8Array(b.getMappedRange());
+        const seen = Array.from(range).join(',');
+        range.fill(9, 4); b.unmap();
+        const after = Array.from(await readBuffer(b, 8)).join(',');
+        b.destroy(); d.destroy(); return seen + '|' + after;
+    "#
+        ),
+        "1,2,3,4,5,6,7,8|1,2,3,4,9,9,9,9"
+    );
+}
+
+#[test]
+fn webgpu_texture_view_swizzle_reorders_sampled_channels() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        run_gpu(
+            &c,
+            r#"
+        const t0 = d.createTexture({size:[1,1],format:'rgba8unorm',usage:GPUTextureUsage.TEXTURE_BINDING});
+        d.pushErrorScope('validation'); t0.createView({swizzle:'bgra'});
+        const gated = (await d.popErrorScope()) instanceof GPUValidationError;
+        let typeError = false; try { t0.createView({swizzle:'rgbx'}); } catch (e) { typeError = e instanceof TypeError; }
+        const sd = await adapter.requestDevice({requiredFeatures:['texture-component-swizzle']});
+        const t = sd.createTexture({size:[1,1],format:'rgba8unorm',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+        sd.queue.writeTexture({texture:t}, new Uint8Array([10,20,30,40]), {bytesPerRow:4}, [1,1]);
+        const out = sd.createBuffer({size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+        const shader = sd.createShaderModule({code:`
+          @group(0) @binding(0) var t: texture_2d<f32>;
+          @group(0) @binding(1) var<storage, read_write> o: array<u32, 4>;
+          @compute @workgroup_size(1) fn main() {
+            let c = textureLoad(t, vec2i(0), 0);
+            for (var i = 0; i < 4; i++) { o[i] = u32(round(c[i] * 255.0)); }
+          }`});
+        const p = sd.createComputePipeline({layout:'auto',compute:{module:shader,entryPoint:'main'}});
+        const g = sd.createBindGroup({layout:p.getBindGroupLayout(0),entries:[
+          {binding:0,resource:t.createView({swizzle:'bgr1'})},{binding:1,resource:{buffer:out}}]});
+        const e = sd.createCommandEncoder(); const pass = e.beginComputePass();
+        pass.setPipeline(p); pass.setBindGroup(0,g); pass.dispatchWorkgroups(1); pass.end();
+        sd.queue.submit([e.finish()]);
+        const values = Array.from(new Uint32Array((await readBuffer(out,16,sd)).buffer)).join(',');
+        sd.destroy(); d.destroy();
+        return [gated, typeError, values].join('|');
+    "#
+        ),
+        "true|true|30,20,10,255"
+    );
+}
+
+#[test]
 fn webgpu_read_mapping_cannot_write_back_to_gpu_memory() {
     let _host = HostGuard::new();
     let c = ctx();

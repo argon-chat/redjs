@@ -79,7 +79,7 @@ pub(super) fn copy(
         size.height,
         u32::from(flip),
         u32::from(premultiply),
-        u32::from(format.is_srgb()),
+        u32::from(format.has_srgb_suffix()),
     ]
     .into_iter()
     .flat_map(u32::to_ne_bytes)

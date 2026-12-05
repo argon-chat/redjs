@@ -323,6 +323,12 @@ unsafe fn create_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
             .into_iter()
             .map(|v| parse_format(g, v.v))
             .collect::<Result<Vec<_>, _>>()?;
+        let bv = field(g, d.v, "textureBindingViewDimension")?;
+        let texture_binding_view_dimension = if bv.v == UNDEF {
+            None
+        } else {
+            Some(parse_view_dimension(g, bv.v)?)
+        };
         let dimensional_limit = match dimension {
             wgpu::TextureDimension::D1 => size.width <= c.limits.max_texture_dimension_1d,
             wgpu::TextureDimension::D2 => {
@@ -365,6 +371,7 @@ unsafe fn create_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
                 format,
                 usage,
                 view_formats: &views,
+                texture_binding_view_dimension,
             })
         }));
         c.track_texture(&raw);
@@ -422,6 +429,7 @@ unsafe fn create_view(g: *mut c_void, cf: *mut c_void) -> u64 {
         let mip_level_count = optional_u32(g, field(g, d.v, "mipLevelCount")?.v)?;
         let base_array_layer = uint(g, field(g, d.v, "baseArrayLayer")?.v, 0)?;
         let array_layer_count = optional_u32(g, field(g, d.v, "arrayLayerCount")?.v)?;
+        let swizzle = parse_swizzle(g, field(g, d.v, "swizzle")?.v)?;
         let raw = checked(g, &c, || {
             t.raw.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(&label),
@@ -433,7 +441,7 @@ unsafe fn create_view(g: *mut c_void, cf: *mut c_void) -> u64 {
                 mip_level_count,
                 base_array_layer,
                 array_layer_count,
-                ..Default::default()
+                swizzle,
             })
         });
         Ok(wrap_labeled(
@@ -494,8 +502,55 @@ texture_getter!(texture_format, |g, t: &Texture| js_string(
 texture_getter!(texture_usage, |_g, t: &Texture| enc_f64(
     t.usage.bits() as f64
 ));
-// Undefined on devices with core-features-and-limits, which every device is.
-texture_getter!(texture_binding_view_dimension, |_g, _t: &Texture| UNDEF);
+texture_getter!(texture_binding_view_dimension, |g, t: &Texture| {
+    use wgpu::TextureViewDimension as D;
+    match t.raw.texture_binding_view_dimension() {
+        None => UNDEF,
+        Some(d) => js_string(
+            g,
+            match d {
+                D::D1 => "1d",
+                D::D2 => "2d",
+                D::D2Array => "2d-array",
+                D::Cube => "cube",
+                D::CubeArray => "cube-array",
+                D::D3 => "3d",
+            },
+        ),
+    }
+});
+
+unsafe fn parse_swizzle(g: *mut c_void, v: u64) -> Result<wgpu::TextureComponentSwizzle, ()> {
+    use wgpu::ComponentSwizzle as C;
+    let s = text(g, v, "rgba")?;
+    let mut parts = [C::R; 4];
+    if s.len() != 4 {
+        throw_type_error(
+            g,
+            "GPUTextureViewDescriptor.swizzle must match ^[rgba01]{4}$",
+        );
+        return Err(());
+    }
+    for (part, c) in parts.iter_mut().zip(s.bytes()) {
+        *part = match c {
+            b'r' => C::R,
+            b'g' => C::G,
+            b'b' => C::B,
+            b'a' => C::A,
+            b'0' => C::Zero,
+            b'1' => C::One,
+            _ => {
+                throw_type_error(
+                    g,
+                    "GPUTextureViewDescriptor.swizzle must match ^[rgba01]{4}$",
+                );
+                return Err(());
+            }
+        };
+    }
+    let [r, green, b, a] = parts;
+    Ok(wgpu::TextureComponentSwizzle { r, g: green, b, a })
+}
 
 #[redjs::host_fn]
 unsafe fn create_sampler(g: *mut c_void, cf: *mut c_void) -> u64 {
@@ -800,10 +855,10 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
                     })
                 };
                 if blend.as_ref().is_some_and(|b| {
-                    b.color.src_factor.ref_second_blend_source()
-                        || b.color.dst_factor.ref_second_blend_source()
-                        || b.alpha.src_factor.ref_second_blend_source()
-                        || b.alpha.dst_factor.ref_second_blend_source()
+                    b.color.src_factor.uses_second_blend_source()
+                        || b.color.dst_factor.uses_second_blend_source()
+                        || b.alpha.src_factor.uses_second_blend_source()
+                        || b.alpha.dst_factor.uses_second_blend_source()
                 }) && !c.features.contains(wgpu::Features::DUAL_SOURCE_BLENDING)
                 {
                     invalid(

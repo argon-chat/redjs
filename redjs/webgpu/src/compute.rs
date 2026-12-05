@@ -405,7 +405,9 @@ unsafe fn create_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
                     "GPUShaderStage only accepts VERTEX, FRAGMENT and COMPUTE",
                 )?;
             }
-            let Some(visibility) = wgpu::ShaderStages::from_bits(bits) else {
+            let Some(visibility) =
+                wgpu::wgt::ShaderStagesWebGPU::from_bits(bits).map(wgpu::ShaderStages::from)
+            else {
                 invalid(g, "Invalid GPUShaderStage flags")?;
                 unreachable!()
             };
