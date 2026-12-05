@@ -224,6 +224,7 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
         let filename = read_string(g, get(g, exc, "sourceURL")).unwrap_or_default();
         let line = number_prop(g, exc, "line");
         let column = number_prop(g, exc, "column");
+        #[cfg(feature = "workers")]
         let column = super::worker::column_as_written(g, &filename, line, column);
         (filename, line, column)
     } else {

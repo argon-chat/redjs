@@ -33,7 +33,7 @@ jobs:
             features: ''
           # GPU tests need hardware. All other stable APIs run.
           - name: web
-            features: audio,audio-codecs-extra,svg-images,canvas,indexeddb-sqlite,storages,clipboard,battery,net-h2
+            features: audio,audio-codecs-extra,svg-images,canvas,indexeddb-sqlite,storages,clipboard,battery,net-h2,workers
     defaults:
       run:
         shell: bash
