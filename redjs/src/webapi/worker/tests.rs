@@ -1110,7 +1110,8 @@ fn a_module_worker_from_a_url_runs_as_a_module_body() {
              globalThis.m = new Worker({:?}, {{ type: 'module' }}); \
              m.onmessage = e => got.push(e.data); m.onerror = e => errors.push(e); 0",
             data_url(
-                "var hidden = 1;\n\
+                "#!/usr/bin/env worker\n\
+                 var hidden = 1;\n\
                  const n = await Promise.resolve(41);\n\
                  postMessage([n + 1, this === undefined, 'hidden' in self, (function () { return this; })() === undefined]);\n\
                  await null;\n\
@@ -1126,7 +1127,7 @@ fn a_module_worker_from_a_url_runs_as_a_module_body() {
     ok(
         &c,
         "got[0].join() === '42,true,false,true' && errors[0] instanceof ErrorEvent \
-         && errors[0].message.includes('late') && errors[0].lineno === 5",
+         && errors[0].message.includes('late') && errors[0].lineno === 6",
     );
     s(&c, "m.terminate(); 0");
     settle(&c);

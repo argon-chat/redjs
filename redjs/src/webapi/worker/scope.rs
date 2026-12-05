@@ -119,14 +119,29 @@ pub(super) unsafe fn evaluate_module_text(
     let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
     let mut text = Vec::with_capacity(MODULE_HEAD.len() + source.len() + MODULE_TAIL.len());
     text.extend_from_slice(MODULE_HEAD.as_bytes());
+    let body = text.len();
     text.extend_from_slice(source);
+    // A hashbang is only allowed at the very start of a source: here it is a comment.
+    if source.starts_with(b"#!") {
+        text[body..body + 2].copy_from_slice(b"//");
+    }
     text.extend_from_slice(MODULE_TAIL.as_bytes());
     evaluate(g, &text, url)
 }
 
 /// The column in the script of `g` as written, for a position in what ran: [`MODULE_HEAD`] shares
 /// the first line with a module worker's text.
-pub(crate) fn column_as_written(g: *mut c_void, filename: &str, line: u32, column: u32) -> u32 {
+pub(crate) fn column_as_written(
+    g: *mut c_void,
+    kind: crate::errors::ErrKind,
+    filename: &str,
+    line: u32,
+    column: u32,
+) -> u32 {
+    // Relayed from a worker of `g`'s own: it has the column its script was written with.
+    if kind == crate::errors::ErrKind::Worker {
+        return column;
+    }
     match scope(g) {
         Some(s) if line == 1 && s.runs_as_written() && filename == s.url.as_str() => {
             column.saturating_sub(MODULE_HEAD.len() as u32)
@@ -183,7 +198,7 @@ pub(crate) unsafe fn to_parent(g: *mut c_void, exc: u64, kind: crate::errors::Er
     let (filename, lineno, colno) = if is_cell(exc) {
         let filename = read_string(g, get(g, exc, "sourceURL")).unwrap_or_default();
         let line = number(g, exc, "line");
-        let column = column_as_written(g, &filename, line, number(g, exc, "column"));
+        let column = column_as_written(g, kind, &filename, line, number(g, exc, "column"));
         (filename, line, column)
     } else {
         (String::new(), 0, 0)

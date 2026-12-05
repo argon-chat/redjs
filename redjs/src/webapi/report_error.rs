@@ -225,7 +225,7 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
         let line = number_prop(g, exc, "line");
         let column = number_prop(g, exc, "column");
         #[cfg(feature = "workers")]
-        let column = super::worker::column_as_written(g, &filename, line, column);
+        let column = super::worker::column_as_written(g, kind, &filename, line, column);
         (filename, line, column)
     } else {
         (String::new(), 0, 0)
