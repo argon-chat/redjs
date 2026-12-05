@@ -243,11 +243,12 @@ net-h2 = [
 ]
 
 # WPT IndexedDB runner (tests/wpt/README.md): its own `main`, one child
-# process per test file.
+# process per test file. The WPT helpers use MessageChannel (detached buffers,
+# structured-clone.any.js), so the target needs `workers`.
 [[test]]
 name = "wpt_idb"
 harness = false
-required-features = ["indexeddb"]
+required-features = ["indexeddb", "workers"]
 
 # Dexie / idb / idb-keyval / localForage, vendored unmodified in tests/libs/.
 [[test]]
