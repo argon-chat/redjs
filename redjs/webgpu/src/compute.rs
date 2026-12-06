@@ -4,10 +4,57 @@ use std::num::NonZeroU64;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// Which module a pipeline of an entry point runs: the entry point, and the pipeline facts a module
+/// built for it depends on, as an opaque string (empty for none).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ModuleKey {
+    pub entry: String,
+    pub facts: String,
+}
+
+/// A GPUShaderModule. A shader set may make a module per entry point and pipeline on first use;
+/// `raw` is the WGSL module every other pipeline runs.
 #[derive(Clone)]
 pub(super) struct Shader {
     pub raw: wgpu::ShaderModule,
     pub source: Arc<str>,
+    pub entries: Arc<Mutex<HashMap<ModuleKey, wgpu::ShaderModule>>>,
+}
+
+impl Shader {
+    pub fn new(raw: wgpu::ShaderModule, source: Arc<str>) -> Self {
+        Self {
+            raw,
+            source,
+            entries: Arc::default(),
+        }
+    }
+
+    pub fn module_for(&self, entry: Option<&str>) -> wgpu::ShaderModule {
+        let Some(entry) = entry else {
+            return self.raw.clone();
+        };
+        let key = ModuleKey {
+            entry: entry.to_string(),
+            facts: String::new(),
+        };
+        let entries = self.entries.lock().unwrap();
+        entries.get(&key).unwrap_or(&self.raw).clone()
+    }
+
+    #[allow(dead_code, reason = "no shader set makes modules per pipeline yet")]
+    pub fn get_or_create(
+        &self,
+        key: ModuleKey,
+        create: impl FnOnce() -> wgpu::ShaderModule,
+    ) -> wgpu::ShaderModule {
+        self.entries
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(create)
+            .clone()
+    }
 }
 
 /// Retains resource ownership while native wgpu handles are stored in commands.
@@ -199,7 +246,7 @@ unsafe fn create_shader(g: *mut c_void, cf: *mut c_void) -> u64 {
             g,
             Kind::Shader,
             Some(c),
-            Resource::Shader(Shader { raw, source }),
+            Resource::Shader(Shader::new(raw, source)),
             &label,
         ))
     })
@@ -484,14 +531,14 @@ unsafe fn create_pipeline_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
     })
 }
 
-enum Binding {
+pub(super) enum Binding {
     External(Arc<video::Imported>),
     Buffer(Arc<buffer::Buffer>, u64, Option<NonZeroU64>),
     Texture(texture::TextureView),
     Sampler(wgpu::Sampler),
 }
 impl Binding {
-    fn retained(&self) -> Resource {
+    pub(super) fn retained(&self) -> Resource {
         match self {
             Self::External(t) => Resource::ExternalTexture(t.clone()),
             Self::Buffer(buffer, _, _) => Resource::Buffer(buffer.clone()),
@@ -499,7 +546,7 @@ impl Binding {
             Self::Sampler(sampler) => Resource::Sampler(sampler.clone()),
         }
     }
-    fn resource(&self) -> wgpu::BindingResource<'_> {
+    pub(super) fn resource(&self) -> wgpu::BindingResource<'_> {
         match self {
             Self::External(t) => wgpu::BindingResource::ExternalTexture(&t.raw),
             Self::Buffer(b, offset, size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -513,7 +560,7 @@ impl Binding {
     }
 }
 
-unsafe fn binding(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<Binding, ()> {
+pub(super) unsafe fn binding(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<Binding, ()> {
     // Check host brands without invoking user-visible getters or relying on
     // instanceof (whose prototype is writable by application code).
     let hosts: Vec<_> = {
@@ -665,7 +712,7 @@ unsafe fn compute_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, 
         ComputeSpec {
             label,
             layout,
-            module: shader.raw,
+            module: shader.module_for(entry.as_deref()),
             entry,
             constants,
         },
