@@ -24,6 +24,7 @@ fn entry(stage: Stage, inputs: Vec<Io>, outputs: Vec<Io>) -> EntryInterface {
         outputs,
         workgroup_size: None,
         workgroup_storage: None,
+        bindings: Some(vec![]),
     }
 }
 
@@ -458,6 +459,7 @@ fn vertex_blobs() -> SetBlobs {
         layout: Arc::new(shape(storage(Some(4), wgpu::ShaderStages::VERTEX), 0)),
         fit: OnceLock::new(),
         refused: Mutex::default(),
+        refused_files: Mutex::default(),
     }
 }
 
@@ -667,6 +669,240 @@ fn only_the_sets_own_layout_without_constants_runs_blobs() {
     ));
 }
 
+/// Metallib facts as redslangc reports them for MSL 2.4 and macOS 12.
+fn metallib_facts() -> Vec<(String, Fact)> {
+    let text = |k: &str, v: &str| (k.to_string(), Fact::Text(v.into()));
+    let flag = |k: &str, v: bool| (k.to_string(), Fact::Flag(v));
+    let arguments = [
+        "-sdk",
+        "macosx",
+        "metal",
+        "-std=macos-metal2.4",
+        "-mmacosx-version-min=12.0",
+        "-fpreserve-invariance",
+    ];
+    vec![
+        text("msl", "2.4"),
+        text("macos", "12.0"),
+        (
+            "arguments".into(),
+            Fact::List(arguments.iter().map(|a| a.to_string()).collect()),
+        ),
+        text("index-bounds-checks", "restrict"),
+        text("buffer-bounds-checks", "restrict"),
+        text("image-load-bounds-checks", "restrict"),
+        text("binding-array-bounds-checks", "unchecked"),
+        flag("zero-initialize-workgroup-memory", true),
+        flag("force-loop-bounding", true),
+        flag("int-div-checks", true),
+        flag("vertex-pulling", true),
+    ]
+}
+
+#[test]
+fn metallib_blobs_need_the_macos_they_were_built_for() {
+    let facts = metallib_facts();
+    assert!(metallib_fits(&facts, Some((12, 0))).is_ok());
+    assert!(metallib_fits(&facts, Some((26, 4))).is_ok());
+    assert!(metallib_fits(&facts, Some((11, 7))).is_err());
+    assert!(metallib_fits(&facts, None).is_err());
+    let at = |msl: &str, macos: &str| {
+        let mut facts = metallib_facts();
+        facts[0].1 = Fact::Text(msl.into());
+        facts[1].1 = Fact::Text(macos.into());
+        facts[2].1 = Fact::List(
+            [
+                "-sdk".to_string(),
+                "macosx".into(),
+                "metal".into(),
+                format!("-std=macos-metal{msl}"),
+                format!("-mmacosx-version-min={macos}"),
+                "-fpreserve-invariance".into(),
+            ]
+            .into(),
+        );
+        facts
+    };
+    assert!(metallib_fits(&at("3.0", "13.0"), Some((12, 7))).is_err());
+    assert!(metallib_fits(&at("3.0", "13.0"), Some((13, 0))).is_ok());
+    assert!(metallib_fits(&at("two", "12.0"), Some((26, 0))).is_err());
+}
+
+#[test]
+fn metallib_blobs_need_the_compile_options_and_runtime_checks_of_the_wgsl_path() {
+    let with = |k: &str, f: Option<Fact>| {
+        let mut facts = metallib_facts();
+        match f {
+            Some(f) => facts.iter_mut().find(|(n, _)| n == k).unwrap().1 = f,
+            None => facts.retain(|(n, _)| n != k),
+        }
+        metallib_fits(&facts, Some((26, 4)))
+    };
+    for check in [
+        "zero-initialize-workgroup-memory",
+        "force-loop-bounding",
+        "int-div-checks",
+        "vertex-pulling",
+    ] {
+        assert!(with(check, Some(Fact::Flag(false))).is_err(), "{check}");
+        assert!(with(check, None).is_err(), "{check}");
+    }
+    for check in [
+        "index-bounds-checks",
+        "buffer-bounds-checks",
+        "image-load-bounds-checks",
+    ] {
+        let other = Some(Fact::Text("read-zero-skip-write".into()));
+        assert!(with(check, other).is_err(), "{check}");
+        assert!(with(check, None).is_err(), "{check}");
+    }
+    let restricted = Some(Fact::Text("restrict".into()));
+    assert!(with("binding-array-bounds-checks", restricted).is_err());
+    let Some((_, Fact::List(arguments))) =
+        metallib_facts().into_iter().find(|(n, _)| n == "arguments")
+    else {
+        unreachable!()
+    };
+    let variant = |f: &dyn Fn(&mut Vec<String>)| {
+        let mut a = arguments.clone();
+        f(&mut a);
+        with("arguments", Some(Fact::List(a)))
+    };
+    assert!(variant(&|a| a.retain(|x| x != "-fpreserve-invariance")).is_err());
+    assert!(variant(&|a| a.push("-gline-tables-only".into())).is_err());
+    assert!(variant(&|a| a[3] = "-std=macos-metal3.0".into()).is_err());
+}
+
+/// A set of one vertex and one compute entry point over a uniform buffer at binding 0 and a
+/// storage buffer at binding 1, each entry point using `bindings`.
+fn metal_set(bindings: Option<Vec<(u32, u32)>>, only_vertex: bool) -> SetBlobs {
+    let uniform = wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::all(),
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(16),
+        },
+        count: None,
+    };
+    let buffer = wgpu::BindGroupLayoutEntry {
+        binding: 1,
+        ..storage(Some(4), wgpu::ShaderStages::COMPUTE)
+    };
+    let mut vs = vs();
+    vs.bindings = bindings.clone();
+    let mut cs = entry(Stage::Compute, vec![], vec![]);
+    cs.name = "cs".into();
+    cs.workgroup_size = Some([1, 1, 1]);
+    cs.workgroup_storage = Some(0);
+    cs.bindings = bindings;
+    let mut entry_points = vec![vs];
+    if !only_vertex {
+        entry_points.push(cs);
+    }
+    SetBlobs {
+        label: "set".into(),
+        blobs: Blobs {
+            header: BlobHeader::default(),
+            entry_points,
+            blobs: vec![],
+            read: Arc::new(|_| None),
+        },
+        layout: Arc::new(LayoutShape {
+            groups: vec![Arc::from(vec![uniform, buffer])],
+            immediate_size: 0,
+        }),
+        fit: OnceLock::new(),
+        refused: Mutex::default(),
+        refused_files: Mutex::default(),
+    }
+}
+
+#[test]
+fn a_metal_blob_never_runs_a_stage_wgpu_gives_no_sizes_or_workgroup_memory() {
+    fn facts<'a>(buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>]) -> Facts<'a> {
+        Facts {
+            fragment_inputs: None,
+            multisampled: false,
+            buffers,
+            points: false,
+        }
+    }
+    let b = buffers();
+    let (pulled, none) = (facts(&b), facts(&[]));
+    let blocked = |set: &SetBlobs, entry: usize, facts: &Facts| {
+        metal_blocker(set, &set.blobs.entry_points[entry], facts).is_some()
+    };
+
+    let uniform_only = metal_set(Some(vec![(0, 0)]), false);
+    assert!(!blocked(&uniform_only, 0, &pulled));
+    assert!(!blocked(&uniform_only, 1, &none));
+    let storage = metal_set(Some(vec![(0, 0), (0, 1)]), false);
+    assert!(blocked(&storage, 0, &pulled));
+    assert!(blocked(&storage, 1, &none));
+    let unknown = metal_set(None, false);
+    assert!(blocked(&unknown, 0, &pulled));
+    assert!(blocked(&unknown, 1, &none));
+
+    let mut workgroup = metal_set(Some(vec![]), false);
+    workgroup.blobs.entry_points[1].workgroup_storage = Some(16);
+    assert!(blocked(&workgroup, 1, &none));
+    workgroup.blobs.entry_points[1].workgroup_storage = None;
+    assert!(blocked(&workgroup, 1, &none));
+
+    // The only entry point keeps every runtime-sized array of the module, used or not, and
+    // pulling puts the vertex buffer sizes after theirs.
+    let alone = metal_set(Some(vec![(0, 0)]), true);
+    assert!(blocked(&alone, 0, &pulled));
+    assert!(!blocked(&alone, 0, &none));
+}
+
+#[test]
+fn a_metal_plan_refuses_a_stage_that_uses_a_storage_buffer() {
+    let layout = || shape(storage(Some(4), wgpu::ShaderStages::COMPUTE), 0);
+    let planned = |bindings: Vec<(u32, u32)>| {
+        let mut blobs = compute_blobs(Backend::Metallib, vec![]);
+        blobs.entry_points[0].bindings = Some(bindings);
+        let set = SetBlobs::new("set", blobs, Arc::new(layout())).unwrap();
+        let shader = compute::Shader::deferred(
+            "set",
+            Arc::from(WGSL),
+            wgpu::Features::empty(),
+            Some(Arc::new(set)),
+        );
+        let facts = Facts {
+            fragment_inputs: None,
+            multisampled: false,
+            buffers: &[],
+            points: false,
+        };
+        let stage = StageRef {
+            shader: &shader,
+            entry: Some("main"),
+            constants: false,
+        };
+        plan(
+            Some(&layout()),
+            |_| Ok(Backend::Metallib),
+            &[(stage, Stage::Compute)],
+            &facts,
+            |e| check_compute(e[0], &wgpu::Limits::default()),
+        )
+        .is_ok()
+    };
+    assert!(!planned(vec![(0, 0)]));
+    assert!(planned(vec![]));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn this_macos_runs_metallib_blobs() {
+    let os = macos_version().expect("kern.osproductversion");
+    assert!(os >= (12, 0), "{os:?}");
+    assert!(metallib_fits(&metallib_facts(), Some(os)).is_ok());
+}
+
 #[test]
 fn a_layout_with_an_unsized_buffer_runs_its_wgsl() {
     let blobs = compute_blobs(Backend::Spirv, vec![]);
@@ -794,15 +1030,10 @@ fn attempt(device: &wgpu::Device, backend: Backend, code: Vec<u8>) -> Attempt {
     }
 }
 
+/// Whether the one-stage plan `key`, or its one file, is never tried again.
 fn refused(shader: &compute::Shader, key: &str) -> bool {
-    shader
-        .set
-        .as_ref()
-        .unwrap()
-        .refused
-        .lock()
-        .unwrap()
-        .contains(key)
+    let set = shader.set.as_ref().unwrap();
+    set.refused.lock().unwrap().contains(key) || set.refused_files.lock().unwrap().contains(key)
 }
 
 #[test]
@@ -839,11 +1070,161 @@ fn a_blob_the_device_refuses_leaves_a_valid_wgsl_pipeline_and_no_error() {
     settle(Some(fallback));
     assert!(shader_set::stats().fallbacks > fallbacks);
     assert!(refused(&a.shader, &a.key));
+    // Metal refuses the library when the module is made: an invalid module is never kept.
+    if backend == Backend::Metallib {
+        assert!(a.shader.entries.lock().unwrap().is_empty());
+    }
     assert!(
         a.invalid.is_none(),
         "the WGSL pipeline is not valid: {:?}",
         a.invalid
     );
+}
+
+const RENDER_WGSL: &str =
+    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> \
+    { return vec4<f32>(f32(i), 0.0, 0.0, 1.0); }\n\
+    @fragment fn red() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }\n\
+    @fragment fn green() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }";
+
+#[test]
+fn a_vertex_blob_that_failed_sends_every_pipeline_with_it_to_wgsl_once_warned() {
+    let host = crate::tests::HostGuard::new();
+    let device = host.gpu.device.clone();
+    let named = |name: &str, e: EntryInterface| EntryInterface {
+        name: name.into(),
+        ..e
+    };
+    let color = || vec![loc(0, "vec4<f32>")];
+    let entry_points = vec![
+        named(
+            "vs",
+            entry(
+                Stage::Vertex,
+                vec![builtin("vertex_index", "u32")],
+                vec![builtin("position", "vec4<f32>")],
+            ),
+        ),
+        named("red", entry(Stage::Fragment, vec![], color())),
+        named("green", entry(Stage::Fragment, vec![], color())),
+    ];
+    let blob = |name: &str| shader_set::Blob {
+        entry_point: name.into(),
+        backend: Backend::Spirv,
+        key: BlobKey::Any,
+        function: name.into(),
+        file: format!("set.{name}.spv"),
+    };
+    let layout = Arc::new(LayoutShape {
+        groups: vec![],
+        immediate_size: 0,
+    });
+    let set = SetBlobs::new(
+        "set",
+        Blobs {
+            header: compute_blobs(Backend::Spirv, vec![]).header,
+            entry_points,
+            blobs: vec![blob("vs"), blob("red"), blob("green")],
+            // The vertex blob is unreadable: the device never gets to see the fragment ones.
+            read: Arc::new(|b: &shader_set::Blob| (b.entry_point != "vs").then(Vec::new)),
+        },
+        layout.clone(),
+    )
+    .unwrap();
+    let shader = compute::Shader::deferred(
+        "set",
+        Arc::from(RENDER_WGSL),
+        wgpu::Features::empty(),
+        Some(Arc::new(set)),
+    );
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let targets = [target(wgpu::TextureFormat::Rgba8Unorm)];
+    let build = |vs: &wgpu::ShaderModule, v: &str, fs: &wgpu::ShaderModule, f: &str| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: vs,
+                entry_point: Some(v),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: fs,
+                entry_point: Some(f),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let facts = Facts {
+        fragment_inputs: Some(vec![]),
+        multisampled: false,
+        buffers: &[],
+        points: false,
+    };
+    let pipeline = |fragment: &'static str| {
+        let stages = [
+            (
+                StageRef {
+                    shader: &shader,
+                    entry: Some("vs"),
+                    constants: false,
+                },
+                Stage::Vertex,
+            ),
+            (
+                StageRef {
+                    shader: &shader,
+                    entry: Some(fragment),
+                    constants: false,
+                },
+                Stage::Fragment,
+            ),
+        ];
+        let plan = plan(
+            Some(&*layout),
+            |_| Ok(Backend::Spirv),
+            &stages,
+            &facts,
+            |_| Ok(()),
+        );
+        let planned = plan.is_ok();
+        let ((_pipeline, fallback), error) = backend::scoped(&device, || {
+            make(
+                &device,
+                plan.ok(),
+                true,
+                |m| build(&m[0].module, &m[0].function, &m[1].module, &m[1].function),
+                || {
+                    let wgsl = shader.wgsl(&device);
+                    build(&wgsl, "vs", &wgsl, fragment)
+                },
+            )
+        });
+        assert!(error.is_none(), "the WGSL pipeline is not valid: {error:?}");
+        (planned, fallback)
+    };
+
+    let fallbacks = shader_set::stats().fallbacks;
+    let (planned, fallback) = pipeline("red");
+    assert!(planned);
+    let fallback = fallback.expect("an unreadable blob was made into a module");
+    assert!(!fallback.quiet, "{}", fallback.line);
+    settle(Some(fallback));
+    let (planned, fallback) = pipeline("green");
+    assert!(!planned);
+    assert!(fallback.is_none());
+    assert_eq!(shader_set::stats().fallbacks, fallbacks + 1);
 }
 
 #[test]

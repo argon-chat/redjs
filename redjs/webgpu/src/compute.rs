@@ -70,19 +70,6 @@ impl Shader {
             })
             .clone()
     }
-
-    pub fn get_or_create(
-        &self,
-        key: ModuleKey,
-        create: impl FnOnce() -> wgpu::ShaderModule,
-    ) -> wgpu::ShaderModule {
-        self.entries
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_insert_with(create)
-            .clone()
-    }
 }
 
 /// A GPUBindGroupLayout, with its entries when it was described from JS or a shader set.

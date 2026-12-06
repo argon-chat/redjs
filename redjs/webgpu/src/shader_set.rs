@@ -96,9 +96,11 @@ pub struct EntryInterface {
     pub workgroup_size: Option<[u32; 3]>,
     /// Bytes of workgroup memory, as wgpu counts them; `None` when the set does not know.
     pub workgroup_storage: Option<u64>,
+    /// The `(group, binding)`s the entry point uses; `None` when the set does not say.
+    pub bindings: Option<Vec<(u32, u32)>>,
 }
 
-/// A vertex buffer as a Metal vertex blob was built for it.
+/// A vertex buffer as a Metal vertex blob was built for it, its attributes in shader location order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexBufferKey {
     pub array_stride: u64,

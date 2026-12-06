@@ -45,6 +45,8 @@ pub(super) struct SetBlobs {
     fit: OnceLock<Result<Backend, String>>,
     /// The blob combinations the device refused: their pipelines go straight to WGSL.
     refused: Mutex<HashSet<String>>,
+    /// The blob files the device made no module of: every pipeline with one goes to WGSL.
+    refused_files: Mutex<HashSet<String>>,
 }
 
 impl SetBlobs {
@@ -91,6 +93,7 @@ impl SetBlobs {
             layout,
             fit: OnceLock::new(),
             refused: Mutex::default(),
+            refused_files: Mutex::default(),
         })
     }
 
@@ -157,11 +160,156 @@ fn fit(
             &header.capabilities,
             dx12_shader_model(&context.device),
         )?,
-        Backend::Metallib => {
-            return Err(format!("{} blobs are not run on this host", backend.name()));
-        }
+        Backend::Metallib => metallib_fits(facts, macos_version())?,
     }
     Ok(backend)
+}
+
+/// A metallib for a macOS no newer than this one, built with the compile options and the runtime
+/// checks wgpu-hal gives the WGSL path.
+fn metallib_fits(facts: &[(String, Fact)], os: Option<(u32, u32)>) -> Result<(), String> {
+    let os = os.ok_or("the macOS version is not known")?;
+    let text = |name| match fact(facts, name) {
+        Some(Fact::Text(v)) => Some(v.as_str()),
+        _ => None,
+    };
+    let (Some(msl_text), Some(macos_text)) = (text("msl"), text("macos")) else {
+        return Err("the MSL version or the macOS of the blobs is not known".into());
+    };
+    let (Some(_), Some(macos)) = (version(msl_text), version(macos_text)) else {
+        return Err("the MSL version or the macOS of the blobs is not known".into());
+    };
+    if os < macos {
+        return Err(format!(
+            "macOS {}.{} is older than the {macos_text} the blobs need",
+            os.0, os.1
+        ));
+    }
+    // wgpu-hal compiles with `preserveInvariance` from macOS 11 on.
+    let arguments = [
+        "-sdk".to_string(),
+        "macosx".into(),
+        "metal".into(),
+        format!("-std=macos-metal{msl_text}"),
+        format!("-mmacosx-version-min={macos_text}"),
+        "-fpreserve-invariance".into(),
+    ];
+    if !matches!(fact(facts, "arguments"), Some(Fact::List(a)) if *a == arguments) {
+        return Err("the blobs were compiled with other metal arguments".into());
+    }
+    for (check, policy) in [
+        ("index-bounds-checks", "restrict"),
+        ("buffer-bounds-checks", "restrict"),
+        ("image-load-bounds-checks", "restrict"),
+        ("binding-array-bounds-checks", "unchecked"),
+    ] {
+        if text(check) != Some(policy) {
+            return Err(format!("the blobs were not built with {check} {policy}"));
+        }
+    }
+    for check in [
+        "zero-initialize-workgroup-memory",
+        "force-loop-bounding",
+        "int-div-checks",
+        "vertex-pulling",
+    ] {
+        if fact(facts, check) != Some(&Fact::Flag(true)) {
+            return Err(format!("the blobs were built without {check}"));
+        }
+    }
+    Ok(())
+}
+
+/// `major.minor` of a version such as `2.4`, `12` or `26.4.1`.
+fn version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Some(0), |m| m.parse().ok())?;
+    Some((major, minor))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_version() -> Option<(u32, u32)> {
+    static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                old_len: *mut usize,
+                new: *mut std::ffi::c_void,
+                new_len: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut buf = [0u8; 32];
+        let mut len = buf.len();
+        // SAFETY: the name ends in NUL, and `len` is the size of `buf`, which the call fills.
+        let status = unsafe {
+            sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        let text = std::str::from_utf8(buf.get(..len)?).ok()?;
+        version(text.trim_end_matches('\0'))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_version() -> Option<(u32, u32)> {
+    None
+}
+
+fn is_storage(entry: &wgpu::BindGroupLayoutEntry) -> bool {
+    matches!(
+        entry.ty,
+        wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { .. },
+            ..
+        }
+    )
+}
+
+/// Why a Metal blob of `entry` cannot run in a pipeline with `facts`. wgpu-hal gives a passthrough
+/// Metal module no workgroup memory and no storage buffer sizes, which naga's bounds checks on a
+/// runtime-sized array read; any storage buffer of a set may hold one. A stage pulling vertex
+/// buffers reads their sizes after those of the module's runtime-sized globals, and naga skips
+/// compaction for a module with one entry point and no overrides, so unused ones still come first.
+fn metal_blocker(set: &SetBlobs, entry: &EntryInterface, facts: &Facts) -> Option<&'static str> {
+    if entry.stage == Stage::Compute && entry.workgroup_storage != Some(0) {
+        return Some("it may use workgroup memory");
+    }
+    let Some(bindings) = &entry.bindings else {
+        return Some("the bindings it uses are not known");
+    };
+    let groups = &set.layout.groups;
+    let uses_storage = bindings.iter().any(|&(group, binding)| {
+        groups
+            .get(group as usize)
+            .is_some_and(|g| g.iter().any(|e| e.binding == binding && is_storage(e)))
+    });
+    if uses_storage {
+        return Some("it uses a storage buffer, which may hold a runtime-sized array");
+    }
+    let pulls = entry.stage == Stage::Vertex
+        && facts
+            .buffers
+            .iter()
+            .flatten()
+            .any(|b| !b.attributes.is_empty());
+    if pulls
+        && set.blobs.entry_points.len() <= 1
+        && groups.iter().flat_map(|g| g.iter()).any(is_storage)
+    {
+        return Some("its vertex buffer sizes would follow those of the storage buffers");
+    }
+    None
 }
 
 /// wgpu-hal's DXC arguments, without debug information.
@@ -352,7 +500,8 @@ fn key_matches(key: &BlobKey, facts: &Facts) -> bool {
 }
 
 /// As wgpu-hal hands them to Metal: an attribute-less buffer is an empty slot, trailing empty
-/// slots are dropped, attributes in shader location order.
+/// slots are dropped. Attributes compare in shader location order: naga's vertex pulling unpacks
+/// each into its own input, so their order changes nothing.
 fn metal_buffers_match(
     key: &[Option<shader_set::VertexBufferKey>],
     buffers: &[Option<wgpu::VertexBufferLayout>],
@@ -669,10 +818,16 @@ impl Plan {
                     entry: blob.entry_point.clone(),
                     facts: blob.file.clone(),
                 };
+                let refuse = |why: String, quiet: bool| Unusable {
+                    why,
+                    quiet,
+                    file: Some((set.clone(), blob.file.clone())),
+                };
                 if blob.function.contains('\0') {
-                    return Err(
-                        format!("the blob {} names its function with a NUL", blob.file).into(),
-                    );
+                    return Err(refuse(
+                        format!("the blob {} names its function with a NUL", blob.file),
+                        false,
+                    ));
                 }
                 if let Some(module) = s.shader.entries.lock().unwrap().get(&key) {
                     return Ok(Module {
@@ -681,9 +836,12 @@ impl Plan {
                     });
                 }
                 let code = (set.blobs.read)(blob).ok_or_else(|| {
-                    format!(
-                        "the blob {} cannot be read, or is not the one the set lists",
-                        blob.file
+                    refuse(
+                        format!(
+                            "the blob {} cannot be read, or is not the one the set lists",
+                            blob.file
+                        ),
+                        false,
                     )
                 })?;
                 let workgroup = set
@@ -704,7 +862,10 @@ impl Plan {
                 match blob.backend {
                     Backend::Spirv => {
                         if code.len() % 4 != 0 {
-                            return Err(format!("the blob {} is not SPIR-V", blob.file).into());
+                            return Err(refuse(
+                                format!("the blob {} is not SPIR-V", blob.file),
+                                false,
+                            ));
                         }
                         let words = code
                             .chunks_exact(4)
@@ -713,10 +874,10 @@ impl Plan {
                         descriptor.spirv = Some(Cow::Owned(words));
                     }
                     Backend::Dxil if !signed_dxil(&code) => {
-                        return Err(Unusable {
-                            why: format!("the blob {} is not signed DXIL", blob.file),
-                            quiet: true,
-                        });
+                        return Err(refuse(
+                            format!("the blob {} is not signed DXIL", blob.file),
+                            true,
+                        ));
                     }
                     Backend::Dxil => descriptor.dxil = Some(Cow::Borrowed(&code)),
                     Backend::Metallib => descriptor.metallib = Some(Cow::Borrowed(&code)),
@@ -724,9 +885,31 @@ impl Plan {
                 // SAFETY: a set's blobs come only from the app's own files, each translated by
                 // the build from the set's WGSL after naga validated it, with bounds checks in
                 // and the binding maps of the pipeline layout every plan requires.
-                let module = s.shader.get_or_create(key, || unsafe {
+                let (module, error) = backend::scoped(device, || unsafe {
                     device.create_shader_module_passthrough(descriptor)
                 });
+                // A module the device raised an error for is invalid: it is never kept. Running
+                // out of memory may pass; anything else the device says of these bytes it says
+                // again (Metal refuses a library as an internal error).
+                if let Some(error) = error {
+                    let why = format!("the device did not take the blob {}: {error}", blob.file);
+                    return Err(match error {
+                        wgpu::Error::OutOfMemory { .. } => Unusable {
+                            why,
+                            quiet: false,
+                            file: None,
+                        },
+                        _ => refuse(why, false),
+                    });
+                }
+                let module = s
+                    .shader
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert(module)
+                    .clone();
                 Ok(Module {
                     module,
                     function: blob.function.clone(),
@@ -742,12 +925,8 @@ pub(super) struct Unusable {
     /// The blob is one the device never takes, which is the build's doing rather than the
     /// device's: no warning, and no fallback counted.
     quiet: bool,
-}
-
-impl From<String> for Unusable {
-    fn from(why: String) -> Self {
-        Self { why, quiet: false }
-    }
+    /// The blob file never to try again; `None` when the failure may pass.
+    file: Option<(Arc<SetBlobs>, String)>,
 }
 
 /// DXIL the D3D12 runtime runs: a DXBC container whose hash DXC's validator filled in. An
@@ -800,6 +979,15 @@ fn plan(
         let blob = set
             .blob(backend, &entry.name, facts)
             .ok_or_else(|| Some(format!("{} has no blob for this pipeline", entry.name)))?;
+        let file = &set.blobs.blobs[blob].file;
+        if set.refused_files.lock().unwrap().contains(file) {
+            return Err(Some(format!("the device refused the blob {file} before")));
+        }
+        if backend == Backend::Metallib {
+            if let Some(why) = metal_blocker(set, entry, facts) {
+                return Err(Some(format!("{} runs no metallib: {why}", entry.name)));
+            }
+        }
         interfaces.push(entry);
         planned.push(Planned {
             shader: stage.shader.clone(),
@@ -908,9 +1096,16 @@ pub(super) fn any_set(shaders: &[&compute::Shader]) -> bool {
 /// turned out valid, which says the blobs were the problem.
 pub(super) struct Fallback {
     line: String,
-    /// The set and blob combination to stop trying: the device failed it, or a blob was unreadable.
-    refuse: Option<(Arc<SetBlobs>, String)>,
+    refuse: Option<Refuse>,
     quiet: bool,
+}
+
+/// What to stop trying after a fallback.
+enum Refuse {
+    /// A blob file the device made no module of, or that was unreadable.
+    File(Arc<SetBlobs>, String),
+    /// A blob combination the device made no pipeline of.
+    Plan(Arc<SetBlobs>, String),
 }
 
 /// Makes a pipeline from `plan`'s blobs, or from WGSL without a plan or when the blob attempt
@@ -935,14 +1130,15 @@ pub(super) fn make<T>(
             return (pipeline, None);
         }
         (Ok(_), Some(error)) => {
-            let internal = matches!(error, wgpu::Error::Internal { .. });
+            let refuse = matches!(error, wgpu::Error::Internal { .. })
+                .then(|| Refuse::Plan(plan.set().clone(), plan.key()));
             (
                 format!("the device did not take them: {error}"),
-                internal,
+                refuse,
                 false,
             )
         }
-        (Err(u), _) => (u.why, true, u.quiet),
+        (Err(u), _) => (u.why, u.file.map(|(s, f)| Refuse::File(s, f)), u.quiet),
     };
     WGSL_PIPELINES.fetch_add(1, Ordering::Relaxed);
     let pipeline = wgsl();
@@ -952,7 +1148,7 @@ pub(super) fn make<T>(
         line: format!(
             "window.gpu shader {label}: the pipeline of {entries} runs from its WGSL, not its blobs: {why}"
         ),
-        refuse: refuse.then(|| (plan.set().clone(), plan.key())),
+        refuse,
         quiet,
     };
     (pipeline, Some(fallback))
@@ -960,9 +1156,11 @@ pub(super) fn make<T>(
 
 pub(super) fn settle(fallback: Option<Fallback>) {
     let Some(fallback) = fallback else { return };
-    if let Some((set, key)) = fallback.refuse {
-        set.refused.lock().unwrap().insert(key);
-    }
+    match fallback.refuse {
+        Some(Refuse::File(set, file)) => set.refused_files.lock().unwrap().insert(file),
+        Some(Refuse::Plan(set, key)) => set.refused.lock().unwrap().insert(key),
+        None => false,
+    };
     if fallback.quiet {
         log("debug", &fallback.line);
         return;
