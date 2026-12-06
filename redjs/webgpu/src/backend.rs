@@ -41,6 +41,7 @@ pub struct Context {
     loss: Arc<Mutex<Option<DeviceLoss>>>,
     // An independently negotiated device still belongs to its host generation.
     parent: Option<Arc<Context>>,
+    pipeline_cache: crate::pipeline_cache::Slot,
     // Declared last so a host generation outlives the wgpu wrappers above.
     _owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
@@ -52,6 +53,7 @@ impl Context {
         queue: Arc<wgpu::Queue>,
     ) -> Self {
         Self {
+            pipeline_cache: crate::pipeline_cache::Slot::new(&adapter, &device),
             adapter,
             device,
             queue,
@@ -69,10 +71,10 @@ impl Context {
         queue: Arc<wgpu::Queue>,
         owner: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Self {
-        Self {
-            _owner: Some(owner),
-            ..Self::from_shared(adapter, device, queue)
-        }
+        let mut context = Self::from_shared(adapter, device, queue);
+        context.pipeline_cache.keep = Some(owner.clone());
+        context._owner = Some(owner);
+        context
     }
 
     pub fn notify_lost(&self, reason: &'static str, message: impl Into<String>) {
@@ -91,6 +93,16 @@ impl Context {
             .unwrap()
             .clone()
             .or_else(|| self.parent.as_ref()?.loss())
+    }
+
+    /// The device's pipeline cache: on Vulkan, when the host named a folder for them.
+    pub(crate) fn pipeline_cache(&self) -> Option<&Arc<crate::pipeline_cache::DeviceCache>> {
+        self.pipeline_cache.get()
+    }
+
+    /// Reads the device's pipeline cache from disk, once; off the JS thread.
+    fn prepare_pipeline_cache(&self) {
+        self.pipeline_cache.prepare(&self.adapter, &self.device);
     }
 }
 
@@ -266,6 +278,7 @@ impl Adapter {
                 && comparable == physical
                 && limits.max_immediate_size <= physical.max_immediate_size
             {
+                context.prepare_pipeline_cache();
                 return Ok(context.clone());
             }
         }
@@ -280,10 +293,13 @@ impl Adapter {
             })
             .await
             .map_err(|e| e.to_string())?;
-        let context = Arc::new(Context {
-            parent: self.shared.clone(),
-            ..Context::from_shared(self.raw.clone(), Arc::new(device), Arc::new(queue))
-        });
+        let mut context = Context::from_shared(self.raw.clone(), Arc::new(device), Arc::new(queue));
+        if let Some(parent) = &self.shared {
+            context.pipeline_cache.keep = Some(parent.clone());
+        }
+        context.parent = self.shared.clone();
+        context.prepare_pipeline_cache();
+        let context = Arc::new(context);
         // This is our standalone device: there is no embedder callback to
         // replace. Shared-device hosts forward their own callback instead.
         let loss = context.loss.clone();

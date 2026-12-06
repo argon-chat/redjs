@@ -12,6 +12,7 @@ mod bundle;
 pub mod canvas;
 mod compute;
 mod passthrough;
+pub mod pipeline_cache;
 mod query;
 mod readback;
 pub mod shader_set;

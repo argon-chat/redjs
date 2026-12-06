@@ -736,9 +736,10 @@ struct ComputeSpec {
 impl ComputeSpec {
     fn build(
         &self,
-        device: &wgpu::Device,
+        context: &backend::Context,
         blob: Option<&passthrough::Module>,
     ) -> wgpu::ComputePipeline {
+        let device = &context.device;
         let constants: Vec<_> = self
             .constants
             .iter()
@@ -761,22 +762,29 @@ impl ComputeSpec {
                 constants: &constants,
                 zero_initialize_workgroup_memory: true,
             },
-            cache: None,
+            cache: context.pipeline_cache().map(|c| &c.cache),
         })
     }
 
     fn make(
         mut self,
-        device: &wgpu::Device,
+        context: &backend::Context,
     ) -> (wgpu::ComputePipeline, Option<passthrough::Fallback>) {
         let plan = self.plan.take();
         passthrough::make(
-            device,
+            &context.device,
             plan,
             passthrough::any_set(&[&self.shader]),
-            |m| self.build(device, m.first()),
-            || self.build(device, None),
+            |m| self.build(context, m.first()),
+            || self.build(context, None),
         )
+    }
+}
+
+/// After a pipeline was made, valid, with the device's pipeline cache.
+fn cached(context: &backend::Context) {
+    if let Some(cache) = context.pipeline_cache() {
+        cache.made();
     }
 }
 
@@ -790,6 +798,7 @@ pub(super) unsafe fn made<T>(
     let errors = c.take_errors();
     if errors.is_empty() {
         passthrough::settle(fallback);
+        cached(&c.context);
     }
     route_errors(g, c.id, errors);
     pipeline
@@ -841,7 +850,7 @@ unsafe fn create_compute_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, spec) = compute_spec(g, cf)?;
         let label = spec.label.clone();
-        let raw = made(g, &c, || spec.make(&c.context.device));
+        let raw = made(g, &c, || spec.make(&c.context));
         Ok(wrap_labeled(
             g,
             Kind::ComputePipeline,
@@ -864,7 +873,7 @@ unsafe fn create_compute_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 
             cf,
             c,
             label,
-            move |device| spec.make(device),
+            move |context| spec.make(context),
             |raw| (Kind::ComputePipeline, Resource::ComputePipeline(raw)),
         ))
     })
@@ -877,14 +886,14 @@ pub(super) unsafe fn pipeline_async<T: Send + 'static>(
     cf: *mut c_void,
     c: Arc<Client>,
     label: String,
-    build: impl FnOnce(&wgpu::Device) -> (T, Option<passthrough::Fallback>) + Send + 'static,
+    build: impl FnOnce(&backend::Context) -> (T, Option<passthrough::Fallback>) + Send + 'static,
     resource: fn(T) -> (Kind, Resource),
 ) -> u64 {
-    let device = c.context.device.clone();
+    let context = c.context.clone();
     async_settle(
         g,
         vec![cf_this(cf)],
-        async move { Ok(backend::scoped(&device, || build(&device))) },
+        async move { Ok(backend::scoped(&context.device, || build(&context))) },
         move |g, ((value, fallback), error)| match error {
             Some(error) => {
                 let reason = match error {
@@ -895,6 +904,7 @@ pub(super) unsafe fn pipeline_async<T: Send + 'static>(
             }
             None => {
                 passthrough::settle(fallback);
+                cached(&c.context);
                 let (kind, resource) = resource(value);
                 Ok(wrap_labeled(g, kind, Some(c), resource, &label))
             }

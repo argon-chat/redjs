@@ -701,9 +701,10 @@ impl RenderSpec {
 
     fn build(
         &self,
-        device: &wgpu::Device,
+        context: &backend::Context,
         blobs: Option<&[passthrough::Module]>,
     ) -> wgpu::RenderPipeline {
+        let device = &context.device;
         fn refs(c: &[(String, f64)]) -> Vec<(&str, f64)> {
             c.iter().map(|(n, v)| (n.as_str(), *v)).collect()
         }
@@ -757,7 +758,7 @@ impl RenderSpec {
             multisample: self.multisample,
             fragment,
             multiview_mask: None,
-            cache: None,
+            cache: context.pipeline_cache().map(|c| &c.cache),
         })
     }
 
@@ -794,17 +795,17 @@ impl RenderSpec {
 
     fn make(
         mut self,
-        device: &wgpu::Device,
+        context: &backend::Context,
     ) -> (wgpu::RenderPipeline, Option<passthrough::Fallback>) {
         let plan = self.plan.take();
         let mut shaders = vec![&self.vertex_shader];
         shaders.extend(self.fragment.as_ref().map(|f| &f.shader));
         passthrough::make(
-            device,
+            &context.device,
             plan,
             passthrough::any_set(&shaders),
-            |m| self.build(device, Some(m)),
-            || self.build(device, None),
+            |m| self.build(context, Some(m)),
+            || self.build(context, None),
         )
     }
 }
@@ -813,7 +814,7 @@ unsafe fn create_render_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, spec) = render_spec(g, cf)?;
         let label = spec.label.clone();
-        let pipeline = compute::made(g, &c, || spec.make(&c.context.device));
+        let pipeline = compute::made(g, &c, || spec.make(&c.context));
         Ok(wrap_labeled(
             g,
             Kind::RenderPipeline,
@@ -835,7 +836,7 @@ unsafe fn create_render_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 {
             cf,
             c,
             label,
-            move |device| spec.make(device),
+            move |context| spec.make(context),
             |raw| (Kind::RenderPipeline, Resource::RenderPipeline(raw)),
         ))
     })

@@ -93,6 +93,15 @@ jobs:
         working-directory: redjs/redjs
         # Compilation needs no GPU; the real-device tests stay opt-in.
         run: cargo check --locked --target "${{ matrix.platform.target }}" -p redjs-webgpu
+      # wgpu offers PIPELINE_CACHE on every Vulkan adapter, lavapipe's included.
+      - name: Vulkan pipeline cache on lavapipe
+        if: matrix.suite.name == 'web' && runner.os == 'Linux'
+        working-directory: redjs/redjs
+        env:
+          REDJS_REQUIRE_VULKAN: '1'
+        run: |
+          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libvulkan1
+          cargo test --locked --target "${{ matrix.platform.target }}" -p redjs-webgpu pipeline_cache
       - name: Stage native library for C#
         if: matrix.suite.name == 'web'
         env:

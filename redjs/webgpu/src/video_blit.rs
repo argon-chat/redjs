@@ -67,7 +67,7 @@ pub(super) fn copy(
                 depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: client.context.pipeline_cache().map(|c| &c.cache),
             })
         })
         .clone();
