@@ -229,6 +229,7 @@ impl Disk {
     /// it writes nothing, and removes the file when the device started from it (`seeded`).
     pub(crate) fn save(&self, data: &[u8], seeded: bool) -> Saved {
         let _writing = self.writing.lock().unwrap();
+        let _others = self.lock_out_processes();
         let on_disk = peek(&self.path);
         if data.len() > MAX_BYTES {
             if seeded && on_disk.is_some_and(|h| h.identity == self.identity) {
@@ -271,6 +272,21 @@ impl Disk {
         };
         SAVED.store(mine.len, Ordering::Relaxed);
         Saved::Written
+    }
+
+    /// Held from reading what is on disk to replacing it, so another process cannot put a fuller
+    /// cache there in between. The lock goes with the file handle, also when the process dies.
+    fn lock_out_processes(&self) -> Option<std::fs::File> {
+        let dir = self.path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{}.lock", self.name())))
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
     }
 
     fn replace(&self, bytes: &[u8]) -> std::io::Result<()> {

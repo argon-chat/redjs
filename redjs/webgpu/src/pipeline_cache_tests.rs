@@ -20,10 +20,12 @@ impl Folder {
         Self(path)
     }
 
+    /// The folder's files without the locks, which stay.
     fn files(&self) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(&self.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".lock"))
             .collect();
         names.sort();
         names
