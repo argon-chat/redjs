@@ -949,7 +949,7 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
             }
         }
         let fragment = fs_module.map(|s| FragmentSpec {
-            module: s.raw,
+            module: s.module_for(fs_entry.as_deref()),
             entry: fs_entry,
             constants: fs_constants,
             targets,
@@ -959,7 +959,7 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
             RenderSpec {
                 label,
                 layout,
-                vertex_module: vs.raw,
+                vertex_module: vs.module_for(vs_entry.as_deref()),
                 vertex_entry: vs_entry,
                 vertex_constants: vs_constants,
                 buffers: vertex_owned,

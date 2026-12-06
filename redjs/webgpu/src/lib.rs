@@ -12,6 +12,7 @@ pub mod canvas;
 mod compute;
 mod query;
 mod readback;
+pub mod shader_set;
 #[cfg(test)]
 mod tests;
 mod texture;
@@ -97,6 +98,7 @@ enum Kind {
     BundleEncoder,
     Bundle,
     LanguageFeatures,
+    ShaderSet,
 }
 #[derive(Clone)]
 enum Resource {
@@ -125,6 +127,7 @@ enum Resource {
     QuerySet(Arc<query::QuerySet>),
     BundleEncoder(Arc<Mutex<bundle::Encoder>>),
     Bundle(Arc<bundle::Bundle>),
+    ShaderSet(Arc<shader_set::LoadedSet>),
 }
 #[derive(Clone)]
 struct Handle {
@@ -1714,6 +1717,7 @@ pub(crate) unsafe fn install(g: *mut c_void) {
         .pipeline_error_proto = pipeline_error_class.proto;
     buffer::install(g);
     compute::install(g);
+    shader_set::install(g);
     texture::install(g);
     query::install(g);
     bundle::install(g);
