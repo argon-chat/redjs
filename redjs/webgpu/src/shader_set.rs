@@ -1,13 +1,233 @@
-//! A precompiled shader set: one validated module with the bind group and pipeline layouts its
-//! reflection gives, and bind groups made by the names of the shader's fields.
+//! A precompiled shader set: a module with the bind group and pipeline layouts its reflection
+//! gives, bind groups made by the names of the shader's fields, and the backend blobs a pipeline
+//! of the set's layout runs instead of its WGSL where they fit.
 use super::*;
-use std::num::NonZeroU64;
+use std::sync::atomic::AtomicU64;
+
+/// The naga release whose translation of WGSL a blob must have been built with: wgpu's own.
+pub const NAGA_VERSION: &str = "31.0.1";
+/// The version of wgpu-hal's binding maps this wgpu has; a set built with another runs from WGSL.
+pub const BINDING_SCHEME: u32 = 1;
 
 /// A shader set as the embedder read it: WGSL and its bind groups, in the order of their indices.
 pub struct SetSource {
     pub label: String,
     pub wgsl: String,
     pub groups: Vec<SetGroup>,
+    /// The set's blobs; `None` runs every pipeline from the WGSL.
+    pub blobs: Option<Blobs>,
+}
+
+/// A blob format and the backend that runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Backend {
+    Spirv,
+    Dxil,
+    Metallib,
+}
+
+impl Backend {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "spirv" => Some(Self::Spirv),
+            "dxil" => Some(Self::Dxil),
+            "metallib" => Some(Self::Metallib),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Spirv => "SPIR-V",
+            Self::Dxil => "DXIL",
+            Self::Metallib => "metallib",
+        }
+    }
+}
+
+/// A fixed property of a backend's translation target, as redslangc reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fact {
+    Flag(bool),
+    Text(String),
+    List(Vec<String>),
+}
+
+/// What every blob of a set was built with.
+#[derive(Clone, Debug, Default)]
+pub struct BlobHeader {
+    pub naga: String,
+    pub binding_scheme: u32,
+    /// The naga validator capabilities the WGSL was validated with, by name.
+    pub capabilities: Vec<String>,
+    pub facts: Vec<(Backend, Vec<(String, Fact)>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+/// A value an entry point takes or returns, as its WGSL declares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Io {
+    Location {
+        location: u32,
+        /// `vec4<f32>`, `u32`, …
+        ty: String,
+        interpolate: Option<String>,
+        blend_src: Option<u32>,
+    },
+    Builtin {
+        name: String,
+        ty: String,
+    },
+}
+
+/// What the WGSL of an entry point takes and returns: what wgpu would check a pipeline against.
+#[derive(Clone, Debug)]
+pub struct EntryInterface {
+    pub name: String,
+    pub stage: Stage,
+    pub inputs: Vec<Io>,
+    pub outputs: Vec<Io>,
+    pub workgroup_size: Option<[u32; 3]>,
+    /// Bytes of workgroup memory, as wgpu counts them; `None` when the set does not know.
+    pub workgroup_storage: Option<u64>,
+}
+
+/// A vertex buffer as a Metal vertex blob was built for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertexBufferKey {
+    pub array_stride: u64,
+    pub step_mode: wgpu::VertexStepMode,
+    pub attributes: Vec<wgpu::VertexAttribute>,
+}
+
+/// The pipelines a blob was built for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlobKey {
+    /// Any pipeline with the set's layout.
+    Any,
+    /// A DX12 vertex stage, for a fragment stage reading these locations (`None`: no fragment stage).
+    FragmentInputs(Option<Vec<u32>>),
+    /// A DX12 fragment stage whose code depends on multisampling.
+    Multisampled(bool),
+    /// A Metal vertex stage for these vertex buffers (attribute-less ones empty) and topology.
+    MetalVertex {
+        buffers: Vec<Option<VertexBufferKey>>,
+        points: bool,
+    },
+}
+
+/// One blob of a set: an entry point compiled for one backend and the pipelines its key names.
+#[derive(Clone, Debug)]
+pub struct Blob {
+    pub entry_point: String,
+    pub backend: Backend,
+    pub key: BlobKey,
+    /// The entry point's name inside the blob.
+    pub function: String,
+    pub file: String,
+}
+
+/// Reads a blob's bytes; `None` when it cannot be read or is not the blob the set lists.
+pub type BlobReader = Arc<dyn Fn(&Blob) -> Option<Vec<u8>> + Send + Sync>;
+
+/// The blobs of a set and what a pipeline must be like to run them.
+pub struct Blobs {
+    pub header: BlobHeader,
+    pub entry_points: Vec<EntryInterface>,
+    pub blobs: Vec<Blob>,
+    pub read: BlobReader,
+}
+
+/// The `GPUVertexFormat` of this name.
+pub fn vertex_format(name: &str) -> Option<wgpu::VertexFormat> {
+    use wgpu::VertexFormat as F;
+    Some(match name {
+        "uint8" => F::Uint8,
+        "uint8x2" => F::Uint8x2,
+        "uint8x4" => F::Uint8x4,
+        "sint8" => F::Sint8,
+        "sint8x2" => F::Sint8x2,
+        "sint8x4" => F::Sint8x4,
+        "unorm8" => F::Unorm8,
+        "unorm8x2" => F::Unorm8x2,
+        "unorm8x4" => F::Unorm8x4,
+        "snorm8" => F::Snorm8,
+        "snorm8x2" => F::Snorm8x2,
+        "snorm8x4" => F::Snorm8x4,
+        "uint16" => F::Uint16,
+        "uint16x2" => F::Uint16x2,
+        "uint16x4" => F::Uint16x4,
+        "sint16" => F::Sint16,
+        "sint16x2" => F::Sint16x2,
+        "sint16x4" => F::Sint16x4,
+        "unorm16" => F::Unorm16,
+        "unorm16x2" => F::Unorm16x2,
+        "unorm16x4" => F::Unorm16x4,
+        "snorm16" => F::Snorm16,
+        "snorm16x2" => F::Snorm16x2,
+        "snorm16x4" => F::Snorm16x4,
+        "float16" => F::Float16,
+        "float16x2" => F::Float16x2,
+        "float16x4" => F::Float16x4,
+        "float32" => F::Float32,
+        "float32x2" => F::Float32x2,
+        "float32x3" => F::Float32x3,
+        "float32x4" => F::Float32x4,
+        "uint32" => F::Uint32,
+        "uint32x2" => F::Uint32x2,
+        "uint32x3" => F::Uint32x3,
+        "uint32x4" => F::Uint32x4,
+        "sint32" => F::Sint32,
+        "sint32x2" => F::Sint32x2,
+        "sint32x3" => F::Sint32x3,
+        "sint32x4" => F::Sint32x4,
+        "unorm10-10-10-2" => F::Unorm10_10_10_2,
+        "unorm8x4-bgra" => F::Unorm8x4Bgra,
+        _ => return None,
+    })
+}
+
+static LOG: OnceLock<fn(&'static str, &str)> = OnceLock::new();
+
+/// Where lines about a set's blobs go, with their level: `"warn"` when a pipeline falls back from its
+/// blobs to its WGSL, `"debug"` for why a pipeline did not try them. Called on the JS thread.
+pub fn set_log(log: fn(&'static str, &str)) {
+    let _ = LOG.set(log);
+}
+
+pub(super) fn log(level: &'static str, line: &str) {
+    if let Some(log) = LOG.get() {
+        log(level, line);
+    }
+}
+
+pub(super) static BLOB_PIPELINES: AtomicU64 = AtomicU64::new(0);
+pub(super) static WGSL_PIPELINES: AtomicU64 = AtomicU64::new(0);
+pub(super) static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines of shader sets made in this process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Made from blobs.
+    pub blob_pipelines: u64,
+    /// Made from the WGSL, fallbacks included.
+    pub wgsl_pipelines: u64,
+    /// Made from the WGSL after the device refused their blobs.
+    pub fallbacks: u64,
+}
+
+pub fn stats() -> Stats {
+    Stats {
+        blob_pipelines: BLOB_PIPELINES.load(Ordering::Relaxed),
+        wgsl_pipelines: WGSL_PIPELINES.load(Ordering::Relaxed),
+        fallbacks: FALLBACKS.load(Ordering::Relaxed),
+    }
 }
 
 pub struct SetGroup {
@@ -43,24 +263,6 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
         let h = handle(g, device, Kind::Device)?;
         let c = client(g, &h)?;
         let source: Arc<str> = Arc::from(set.wgsl);
-        let raw = checked(g, &c, || {
-            c.context
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&set.label),
-                    source: wgpu::ShaderSource::Wgsl(wgsl::for_device(&source, c.features)),
-                })
-        });
-        let module = Val::new(
-            g,
-            wrap_labeled(
-                g,
-                Kind::Shader,
-                Some(c.clone()),
-                Resource::Shader(compute::Shader::new(raw, source)),
-                &set.label,
-            ),
-        );
         if let Some(s) = set
             .groups
             .iter()
@@ -92,16 +294,17 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
                 })
                 .unwrap_or_default();
             let label = group.map_or_else(String::new, |s| format!("{} {}", set.label, s.name));
-            layouts.push(checked(g, &c, || {
+            let raw = checked(g, &c, || {
                 c.context
                     .device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                         label: Some(&label),
                         entries: &entries,
                     })
-            }));
+            });
+            layouts.push(Some(compute::GroupLayout::described(raw, &entries)));
         }
-        let refs: Vec<_> = layouts.iter().map(Some).collect();
+        let refs: Vec<_> = layouts.iter().flatten().map(|l| Some(&l.raw)).collect();
         let pipeline = checked(g, &c, || {
             c.context
                 .device
@@ -111,10 +314,30 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
                     immediate_size: 0,
                 })
         });
+        let shape = passthrough::LayoutShape::of(&layouts, 0);
+        let blobs = set.blobs.and_then(|blobs| {
+            let shape = shape.clone()?;
+            passthrough::SetBlobs::new(&set.label, blobs, shape)
+        });
+        let module = Val::new(
+            g,
+            wrap_labeled(
+                g,
+                Kind::Shader,
+                Some(c.clone()),
+                Resource::Shader(compute::Shader::deferred(
+                    &set.label,
+                    source,
+                    c.features,
+                    blobs.map(Arc::new),
+                )),
+                &set.label,
+            ),
+        );
         let by_name = Val::new(g, new_object(g, UNDEF));
         let mut loaded = Vec::with_capacity(set.groups.len());
         for group in set.groups {
-            let layout = layouts[group.index as usize].clone();
+            let layout = layouts[group.index as usize].clone().unwrap();
             let object = Val::new(
                 g,
                 wrap(
@@ -127,7 +350,7 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
             define(g, by_name.v, &group.name, object.v, 1 | 4);
             loaded.push(LoadedGroup {
                 name: group.name,
-                layout,
+                layout: layout.raw,
                 entries: group.entries,
             });
         }
@@ -137,7 +360,10 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
                 g,
                 Kind::PipelineLayout,
                 Some(c.clone()),
-                Resource::PipelineLayout(pipeline),
+                Resource::PipelineLayout(compute::PipelineLayout {
+                    raw: pipeline,
+                    shape,
+                }),
                 &set.label,
             ),
         );

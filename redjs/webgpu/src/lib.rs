@@ -2,7 +2,8 @@
 //!
 //! Opt-in while canvas presentation is being integrated. JSC objects own logical
 //! clients, not the physical device: embedders may supply an existing context.
-//! WGSL always goes through wgpu validation; no shader passthrough is exposed.
+//! WGSL always goes through wgpu validation. Shader passthrough is used only for the blobs of a
+//! shader set an embedder loads from its app's own files, never for code from JS.
 //!
 //! [`register`] once, before the contexts that should have WebGPU are installed.
 pub mod backend;
@@ -10,6 +11,7 @@ mod buffer;
 mod bundle;
 pub mod canvas;
 mod compute;
+mod passthrough;
 mod query;
 mod readback;
 pub mod shader_set;
@@ -112,8 +114,8 @@ enum Resource {
     Features(Arc<[&'static str]>),
     Buffer(Arc<buffer::Buffer>),
     Shader(compute::Shader),
-    BindGroupLayout(wgpu::BindGroupLayout),
-    PipelineLayout(wgpu::PipelineLayout),
+    BindGroupLayout(compute::GroupLayout),
+    PipelineLayout(compute::PipelineLayout),
     BindGroup(compute::BindGroup),
     ComputePipeline(wgpu::ComputePipeline),
     Encoder(Arc<Mutex<compute::Encoder>>),

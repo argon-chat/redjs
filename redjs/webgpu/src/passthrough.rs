@@ -1,0 +1,837 @@
+//! Pipelines of shader sets made from their blobs: which pipelines may be, the stage checks that
+//! wgpu-core skips for a passthrough module, and the retry from WGSL when the device refuses a blob.
+//!
+//! A pipeline either runs every stage from blobs or every stage from WGSL. Anything the checks
+//! here cannot vouch for goes the WGSL way, where wgpu validates it and raises the same errors a
+//! WGSL module would.
+use super::shader_set::{
+    log, Backend, BlobHeader, BlobKey, Blobs, EntryInterface, Fact, Io, Stage, BINDING_SCHEME,
+    BLOB_PIPELINES, FALLBACKS, NAGA_VERSION, WGSL_PIPELINES,
+};
+use super::*;
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+/// A pipeline layout as a blob depends on it: each group's entries by binding, a null group
+/// empty, and the immediate size.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LayoutShape {
+    groups: Vec<Arc<[wgpu::BindGroupLayoutEntry]>>,
+    immediate_size: u32,
+}
+
+impl LayoutShape {
+    /// `None` when a group came from a pipeline's derived layout, whose entries are not known.
+    pub fn of(groups: &[Option<compute::GroupLayout>], immediate_size: u32) -> Option<Arc<Self>> {
+        let groups = groups
+            .iter()
+            .map(|g| match g {
+                None => Some(Arc::from(Vec::new())),
+                Some(g) => g.entries.clone(),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Arc::new(Self {
+            groups,
+            immediate_size,
+        }))
+    }
+}
+
+/// A set's blobs on one device.
+pub(super) struct SetBlobs {
+    label: String,
+    blobs: Blobs,
+    layout: Arc<LayoutShape>,
+    fit: OnceLock<Result<Backend, String>>,
+    /// The blob combinations the device refused: their pipelines go straight to WGSL.
+    refused: Mutex<HashSet<String>>,
+}
+
+impl SetBlobs {
+    /// `None` when there are no blobs, or they follow another naga or other binding maps than
+    /// this wgpu's; the set then runs from its WGSL.
+    pub fn new(label: &str, blobs: Blobs, layout: Arc<LayoutShape>) -> Option<Self> {
+        if blobs.blobs.is_empty() {
+            return None;
+        }
+        let header = &blobs.header;
+        if header.naga != NAGA_VERSION || header.binding_scheme != BINDING_SCHEME {
+            log(
+                "warn",
+                &format!(
+                    "window.gpu shader {label} runs from its WGSL: its blobs were translated by naga {} with \
+                     binding scheme {}, and this host runs naga {NAGA_VERSION} with binding scheme \
+                     {BINDING_SCHEME}; rebuild the app with the sk of this host's release to use them",
+                    header.naga, header.binding_scheme
+                ),
+            );
+            return None;
+        }
+        // A blob reads past a buffer bound smaller than its struct: wgpu checks bound sizes against
+        // the shader only for WGSL, so a blob needs the layout to give every minimum.
+        let sizeless = layout.groups.iter().flat_map(|g| g.iter()).any(|e| {
+            matches!(
+                e.ty,
+                wgpu::BindingType::Buffer {
+                    min_binding_size: None,
+                    ..
+                }
+            )
+        });
+        if sizeless {
+            log(
+                "debug",
+                &format!("window.gpu shader {label} runs from its WGSL: a buffer of its layout has no minimum size"),
+            );
+            return None;
+        }
+        Some(Self {
+            label: label.to_string(),
+            blobs,
+            layout,
+            fit: OnceLock::new(),
+            refused: Mutex::default(),
+        })
+    }
+
+    fn backend(&self, c: &Client) -> Result<Backend, String> {
+        self.fit
+            .get_or_init(|| fit(&self.blobs.header, &c.context, c.features))
+            .clone()
+    }
+
+    /// The entry point a stage names, or the set's only one of that stage when it names none.
+    fn entry(&self, name: Option<&str>, stage: Stage) -> Option<&EntryInterface> {
+        let mut of_stage = self.blobs.entry_points.iter().filter(|e| e.stage == stage);
+        match name {
+            Some(name) => of_stage.find(|e| e.name == name),
+            None => {
+                let first = of_stage.next()?;
+                of_stage.next().is_none().then_some(first)
+            }
+        }
+    }
+
+    fn blob(&self, backend: Backend, entry: &str, facts: &Facts) -> Option<usize> {
+        self.blobs.blobs.iter().position(|b| {
+            b.backend == backend && b.entry_point == entry && key_matches(&b.key, facts)
+        })
+    }
+}
+
+/// Whether a client can run the set's blobs, and on which backend: the physical device must take
+/// passthrough modules, and the client must have asked for what the blobs may use.
+fn fit(
+    header: &BlobHeader,
+    context: &backend::Context,
+    features: wgpu::Features,
+) -> Result<Backend, String> {
+    if !context
+        .device
+        .features()
+        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        return Err("the device was created without PASSTHROUGH_SHADERS".into());
+    }
+    let backend = match context.adapter.get_info().backend {
+        wgpu::Backend::Vulkan => Backend::Spirv,
+        wgpu::Backend::Dx12 => Backend::Dxil,
+        wgpu::Backend::Metal => Backend::Metallib,
+        other => return Err(format!("the {other:?} backend runs no blobs")),
+    };
+    let Some((_, facts)) = header.facts.iter().find(|(b, _)| *b == backend) else {
+        return Err(format!("the set has no {} blobs", backend.name()));
+    };
+    let downlevel = context.adapter.get_downlevel_capabilities().flags;
+    for name in &header.capabilities {
+        if !capability_fits(name, features, downlevel) {
+            return Err(format!("the device lacks the naga capability {name}"));
+        }
+    }
+    match backend {
+        Backend::Spirv => spirv_fits(facts, features, downlevel)?,
+        Backend::Dxil | Backend::Metallib => {
+            return Err(format!("{} blobs are not run on this host", backend.name()));
+        }
+    }
+    Ok(backend)
+}
+
+fn capability_fits(name: &str, features: wgpu::Features, downlevel: wgpu::DownlevelFlags) -> bool {
+    match name {
+        "MULTISAMPLED_SHADING" => downlevel.contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
+        "CUBE_ARRAY_TEXTURES" => downlevel.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES),
+        "SUBGROUP" => features.contains(wgpu::Features::SUBGROUP),
+        "SUBGROUP_BARRIER" => features.contains(wgpu::Features::SUBGROUP_BARRIER),
+        "SHADER_FLOAT16" => features.contains(wgpu::Features::SHADER_F16),
+        "FLOAT64" => features.contains(wgpu::Features::SHADER_F64),
+        _ => false,
+    }
+}
+
+fn fact<'a>(facts: &'a [(String, Fact)], name: &str) -> Option<&'a Fact> {
+    facts.iter().find(|(n, _)| n == name).map(|(_, f)| f)
+}
+
+/// SPIR-V 1.0 runs on every Vulkan device; 1.3, which subgroup operations need, on Vulkan 1.1,
+/// which wgpu requires before it offers subgroups.
+fn spirv_fits(
+    facts: &[(String, Fact)],
+    features: wgpu::Features,
+    downlevel: wgpu::DownlevelFlags,
+) -> Result<(), String> {
+    match fact(facts, "version") {
+        Some(Fact::Text(v)) if v == "1.0" => {}
+        Some(Fact::Text(v)) if v == "1.3" && features.contains(wgpu::Features::SUBGROUP) => {}
+        other => return Err(format!("SPIR-V version {other:?} does not fit the device")),
+    }
+    for check in [
+        "index-bounds-checks",
+        "buffer-bounds-checks",
+        "image-load-bounds-checks",
+    ] {
+        if !matches!(fact(facts, check), Some(Fact::Text(p)) if p == "restrict" || p == "read-zero-skip-write")
+        {
+            return Err(format!("the blobs were built without {check}"));
+        }
+    }
+    // wgpu-hal's Vulkan runtime checks: zeroed workgroup memory (natively only where the device
+    // has it, which a blob cannot know), bounded loops and checked integer division.
+    if !matches!(fact(facts, "zero-initialize-workgroup-memory"), Some(Fact::Text(m)) if m == "polyfill")
+        || fact(facts, "force-loop-bounding") != Some(&Fact::Flag(true))
+        || fact(facts, "int-div-checks") != Some(&Fact::Flag(true))
+    {
+        return Err("the blobs were built without the runtime checks of the WGSL path".into());
+    }
+    let Some(Fact::List(capabilities)) = fact(facts, "capabilities") else {
+        return Err("the SPIR-V capabilities are not known".into());
+    };
+    for name in capabilities {
+        let fits = match name.as_str() {
+            "Shader"
+            | "Matrix"
+            | "Sampled1D"
+            | "Image1D"
+            | "ImageQuery"
+            | "DerivativeControl"
+            | "StorageImageExtendedFormats" => true,
+            "SampledCubeArray" => downlevel.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES),
+            "SampleRateShading" => downlevel.contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
+            n if n.starts_with("GroupNonUniform") => features.contains(wgpu::Features::SUBGROUP),
+            _ => false,
+        };
+        if !fits {
+            return Err(format!("the device lacks the SPIR-V capability {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// The facts of a pipeline that a blob's key depends on.
+pub(super) struct Facts<'a> {
+    /// The locations the fragment stage reads; `None` without a fragment stage.
+    pub fragment_inputs: Option<Vec<u32>>,
+    pub multisampled: bool,
+    pub buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub points: bool,
+}
+
+fn key_matches(key: &BlobKey, facts: &Facts) -> bool {
+    match key {
+        BlobKey::Any => true,
+        BlobKey::FragmentInputs(inputs) => *inputs == facts.fragment_inputs,
+        BlobKey::Multisampled(m) => *m == facts.multisampled,
+        BlobKey::MetalVertex { buffers, points } => {
+            *points == facts.points && metal_buffers_match(buffers, facts.buffers)
+        }
+    }
+}
+
+/// As wgpu-hal hands them to Metal: an attribute-less buffer is an empty slot, trailing empty
+/// slots are dropped, attributes in shader location order.
+fn metal_buffers_match(
+    key: &[Option<shader_set::VertexBufferKey>],
+    buffers: &[Option<wgpu::VertexBufferLayout>],
+) -> bool {
+    let mut have: Vec<Option<shader_set::VertexBufferKey>> = buffers
+        .iter()
+        .map(|b| {
+            b.as_ref().filter(|b| !b.attributes.is_empty()).map(|b| {
+                let mut attributes = b.attributes.to_vec();
+                attributes.sort_by_key(|a| a.shader_location);
+                shader_set::VertexBufferKey {
+                    array_stride: b.array_stride,
+                    step_mode: b.step_mode,
+                    attributes,
+                }
+            })
+        })
+        .collect();
+    while have.last().is_some_and(Option::is_none) {
+        have.pop();
+    }
+    have == key
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Float,
+    Sint,
+    Uint,
+}
+
+/// The scalar kind and width of a WGSL scalar or vector type.
+fn numeric(ty: &str) -> Option<(Kind, u8)> {
+    let (width, scalar) = match ty.strip_prefix("vec") {
+        Some(rest) => {
+            let mut chars = rest.chars();
+            let n = chars.next()?.to_digit(10).filter(|n| (2..=4).contains(n))?;
+            let scalar = chars.as_str().strip_prefix('<')?.strip_suffix('>')?;
+            (n as u8, scalar)
+        }
+        None => (1, ty),
+    };
+    let kind = match scalar {
+        "f32" | "f16" => Kind::Float,
+        "i32" => Kind::Sint,
+        "u32" => Kind::Uint,
+        _ => return None,
+    };
+    Some((kind, width))
+}
+
+fn vertex_kind(format: wgpu::VertexFormat) -> Kind {
+    use wgpu::VertexFormat as F;
+    match format {
+        F::Uint8
+        | F::Uint8x2
+        | F::Uint8x4
+        | F::Uint16
+        | F::Uint16x2
+        | F::Uint16x4
+        | F::Uint32
+        | F::Uint32x2
+        | F::Uint32x3
+        | F::Uint32x4 => Kind::Uint,
+        F::Sint8
+        | F::Sint8x2
+        | F::Sint8x4
+        | F::Sint16
+        | F::Sint16x2
+        | F::Sint16x4
+        | F::Sint32
+        | F::Sint32x2
+        | F::Sint32x3
+        | F::Sint32x4 => Kind::Sint,
+        _ => Kind::Float,
+    }
+}
+
+fn target_kind(format: wgpu::TextureFormat) -> Option<Kind> {
+    match format.sample_type(None, None)? {
+        wgpu::TextureSampleType::Float { .. } => Some(Kind::Float),
+        wgpu::TextureSampleType::Sint => Some(Kind::Sint),
+        wgpu::TextureSampleType::Uint => Some(Kind::Uint),
+        wgpu::TextureSampleType::Depth => None,
+    }
+}
+
+fn locations(io: &[Io]) -> impl Iterator<Item = (u32, &Io)> {
+    io.iter().filter_map(|v| match v {
+        Io::Location { location, .. } => Some((*location, v)),
+        Io::Builtin { .. } => None,
+    })
+}
+
+fn builtins(io: &[Io]) -> impl Iterator<Item = &str> {
+    io.iter().filter_map(|v| match v {
+        Io::Builtin { name, .. } => Some(name.as_str()),
+        Io::Location { .. } => None,
+    })
+}
+
+/// What wgpu would check of a render pipeline's stages against their modules.
+pub(super) struct RenderCheck<'a> {
+    pub buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub targets: &'a [Option<wgpu::ColorTargetState>],
+    pub topology: wgpu::PrimitiveTopology,
+    pub depth_stencil: Option<wgpu::TextureFormat>,
+    pub alpha_to_coverage: bool,
+}
+
+/// The stage checks wgpu-core makes of WGSL stages and skips for passthrough ones. `Err` says
+/// which one the pipeline does not clearly pass; it then goes the WGSL way.
+pub(super) fn check_render(
+    vs: &EntryInterface,
+    fs: Option<&EntryInterface>,
+    p: &RenderCheck,
+    limits: &wgpu::Limits,
+) -> Result<(), String> {
+    if vs.stage != Stage::Vertex || fs.is_some_and(|f| f.stage != Stage::Fragment) {
+        return Err("an entry point of the wrong stage".into());
+    }
+    let mut attributes = std::collections::HashMap::new();
+    for a in p.buffers.iter().flatten().flat_map(|b| b.attributes) {
+        if attributes.insert(a.shader_location, a.format).is_some() {
+            return Err(format!("location {} is given twice", a.shader_location));
+        }
+    }
+    let inputs: Vec<_> = locations(&vs.inputs).collect();
+    if inputs.len() != attributes.len() {
+        return Err("the vertex buffers do not give exactly the vertex inputs".into());
+    }
+    for (location, io) in &inputs {
+        let Io::Location { ty, .. } = io else {
+            unreachable!()
+        };
+        let format = attributes
+            .get(location)
+            .ok_or_else(|| format!("no vertex attribute for location {location}"))?;
+        if numeric(ty).map(|n| n.0) != Some(vertex_kind(*format)) {
+            return Err(format!(
+                "{format:?} does not feed {ty} at location {location}"
+            ));
+        }
+    }
+    if builtins(&vs.outputs).any(|b| b != "position") {
+        return Err("a vertex output builtin other than position".into());
+    }
+    let points = u32::from(p.topology == wgpu::PrimitiveTopology::PointList);
+    let budget = limits
+        .max_inter_stage_shader_variables
+        .saturating_sub(points);
+    let outputs: Vec<_> = locations(&vs.outputs).collect();
+    if outputs.len() as u32 > budget || outputs.iter().any(|(l, _)| *l >= budget) {
+        return Err("more vertex outputs than the device allows".into());
+    }
+    let Some(fs) = fs else {
+        return Ok(());
+    };
+    if builtins(&fs.inputs).any(|b| {
+        !matches!(
+            b,
+            "position" | "front_facing" | "sample_index" | "sample_mask"
+        )
+    }) {
+        return Err("a fragment input builtin the checks do not cover".into());
+    }
+    let read: Vec<_> = locations(&fs.inputs).collect();
+    let extra = builtins(&fs.inputs).filter(|b| *b != "position").count() as u32;
+    if read.len() as u32 + extra > limits.max_inter_stage_shader_variables
+        || read
+            .iter()
+            .any(|(l, _)| *l >= limits.max_inter_stage_shader_variables)
+    {
+        return Err("more fragment inputs than the device allows".into());
+    }
+    for (location, io) in &read {
+        if outputs.iter().find(|(l, _)| l == location).map(|(_, v)| *v) != Some(*io) {
+            return Err(format!(
+                "the vertex stage does not output what the fragment stage reads at location {location}"
+            ));
+        }
+    }
+    if p.alpha_to_coverage {
+        return Err("alpha to coverage".into());
+    }
+    let depth = p.depth_stencil.is_some_and(|f| f.has_depth_aspect());
+    for b in builtins(&fs.outputs) {
+        match b {
+            "frag_depth" if depth => {}
+            "sample_mask" => {}
+            other => return Err(format!("the fragment output builtin {other}")),
+        }
+    }
+    let written: Vec<_> = locations(&fs.outputs).collect();
+    for (location, io) in &written {
+        let Io::Location { blend_src, .. } = io else {
+            unreachable!()
+        };
+        if *location >= limits.max_color_attachments || blend_src.is_some() {
+            return Err(format!("the fragment output at location {location}"));
+        }
+    }
+    for (i, target) in p.targets.iter().enumerate() {
+        let Some(target) = target else { continue };
+        if let Some(blend) = target.blend {
+            let factors = [
+                blend.color.src_factor,
+                blend.color.dst_factor,
+                blend.alpha.src_factor,
+                blend.alpha.dst_factor,
+            ];
+            if factors.iter().any(|f| f.uses_second_blend_source()) {
+                return Err("dual-source blending".into());
+            }
+        }
+        let output = written.iter().find(|(l, _)| *l == i as u32);
+        let Some((_, Io::Location { ty, .. })) = output else {
+            if target.write_mask.is_empty() {
+                continue;
+            }
+            return Err(format!("no fragment output for color target {i}"));
+        };
+        let (kind, width) = numeric(ty).ok_or_else(|| format!("output type {ty}"))?;
+        let format_width = target.format.components();
+        let fits = target_kind(target.format) == Some(kind)
+            && (format_width == 1 || (width > 1 && format_width <= width));
+        let alpha = target.blend.is_some_and(|b| {
+            b.color.src_factor.uses_source_alpha() || b.color.dst_factor.uses_source_alpha()
+        });
+        if !fits || (alpha && width != 4) {
+            return Err(format!("color target {i} does not take {ty}"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_compute(cs: &EntryInterface, limits: &wgpu::Limits) -> Result<(), String> {
+    if cs.stage != Stage::Compute {
+        return Err("an entry point of the wrong stage".into());
+    }
+    let [x, y, z] = cs.workgroup_size.ok_or("no workgroup size")?;
+    let total = u64::from(x) * u64::from(y) * u64::from(z);
+    if total == 0
+        || x > limits.max_compute_workgroup_size_x
+        || y > limits.max_compute_workgroup_size_y
+        || z > limits.max_compute_workgroup_size_z
+        || total > u64::from(limits.max_compute_invocations_per_workgroup)
+    {
+        return Err("a workgroup size the device does not allow".into());
+    }
+    match cs.workgroup_storage {
+        Some(n) if n <= u64::from(limits.max_compute_workgroup_storage_size) => Ok(()),
+        _ => Err("workgroup memory the device does not allow, or of unknown size".into()),
+    }
+}
+
+/// A stage of a pipeline that runs from a blob.
+pub(super) struct Planned {
+    shader: compute::Shader,
+    blob: usize,
+}
+
+/// The blobs a pipeline runs, one per stage.
+pub(super) struct Plan {
+    stages: Vec<Planned>,
+}
+
+/// A stage module ready for a pipeline: the blob's module and the entry point's name in it.
+pub(super) struct Module {
+    pub module: wgpu::ShaderModule,
+    pub function: String,
+}
+
+impl Plan {
+    fn key(&self) -> String {
+        let files: Vec<_> = self
+            .stages
+            .iter()
+            .map(|s| {
+                s.shader.set.as_ref().unwrap().blobs.blobs[s.blob]
+                    .file
+                    .as_str()
+            })
+            .collect();
+        files.join("\n")
+    }
+
+    /// The set of the first stage, which keeps the plans its device refused.
+    fn set(&self) -> &Arc<SetBlobs> {
+        self.stages[0].shader.set.as_ref().unwrap()
+    }
+
+    fn describe(&self) -> (String, String) {
+        let set = self.set();
+        let names: Vec<_> = self
+            .stages
+            .iter()
+            .map(|s| {
+                s.shader.set.as_ref().unwrap().blobs.blobs[s.blob]
+                    .entry_point
+                    .as_str()
+            })
+            .collect();
+        (set.label.clone(), names.join(" + "))
+    }
+
+    fn modules(&self, device: &wgpu::Device) -> Result<Vec<Module>, String> {
+        self.stages
+            .iter()
+            .map(|s| {
+                let set = s.shader.set.as_ref().unwrap();
+                let blob = &set.blobs.blobs[s.blob];
+                let key = compute::ModuleKey {
+                    entry: blob.entry_point.clone(),
+                    facts: blob.file.clone(),
+                };
+                if blob.function.contains('\0') {
+                    return Err(format!(
+                        "the blob {} names its function with a NUL",
+                        blob.file
+                    ));
+                }
+                if let Some(module) = s.shader.entries.lock().unwrap().get(&key) {
+                    return Ok(Module {
+                        module: module.clone(),
+                        function: blob.function.clone(),
+                    });
+                }
+                let code = (set.blobs.read)(blob).ok_or_else(|| {
+                    format!(
+                        "the blob {} cannot be read, or is not the one the set lists",
+                        blob.file
+                    )
+                })?;
+                let workgroup = set
+                    .blobs
+                    .entry_points
+                    .iter()
+                    .find(|e| e.name == blob.entry_point)
+                    .and_then(|e| e.workgroup_size)
+                    .map_or((0, 0, 0), |[x, y, z]| (x, y, z));
+                let mut descriptor = wgpu::ShaderModuleDescriptorPassthrough {
+                    label: Some(&set.label),
+                    entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                        name: Cow::Borrowed(&blob.function),
+                        workgroup_size: workgroup,
+                    }]),
+                    ..Default::default()
+                };
+                match blob.backend {
+                    Backend::Spirv => {
+                        if code.len() % 4 != 0 {
+                            return Err(format!("the blob {} is not SPIR-V", blob.file));
+                        }
+                        let words = code
+                            .chunks_exact(4)
+                            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                            .collect();
+                        descriptor.spirv = Some(Cow::Owned(words));
+                    }
+                    Backend::Dxil => descriptor.dxil = Some(Cow::Borrowed(&code)),
+                    Backend::Metallib => descriptor.metallib = Some(Cow::Borrowed(&code)),
+                }
+                // SAFETY: a set's blobs come only from the app's own files, each translated by
+                // the build from the set's WGSL after naga validated it, with bounds checks in
+                // and the binding maps of the pipeline layout every plan requires.
+                let module = s.shader.get_or_create(key, || unsafe {
+                    device.create_shader_module_passthrough(descriptor)
+                });
+                Ok(Module {
+                    module,
+                    function: blob.function.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// A stage of a pipeline as the descriptor gives it.
+pub(super) struct StageRef<'a> {
+    pub shader: &'a compute::Shader,
+    pub entry: Option<&'a str>,
+    pub constants: bool,
+}
+
+/// What the pipeline's stages run, if every one of them can run from a blob. `Err(None)` when
+/// no stage has blobs; `Err(Some(why))` when they have and the pipeline cannot run them.
+fn plan(
+    shape: Option<&LayoutShape>,
+    backend: impl Fn(&SetBlobs) -> Result<Backend, String>,
+    stages: &[(StageRef, Stage)],
+    facts: &Facts,
+    check: impl FnOnce(&[&EntryInterface]) -> Result<(), String>,
+) -> Result<Plan, Option<String>> {
+    if stages.iter().all(|(s, _)| s.shader.set.is_none()) {
+        return Err(None);
+    }
+    let no = |why: &str| Some(why.to_string());
+    let shape = shape.ok_or_else(|| {
+        no("its layout is \"auto\", or has a group that was not described from JS or a set")
+    })?;
+    let mut planned = Vec::with_capacity(stages.len());
+    let mut interfaces = Vec::with_capacity(stages.len());
+    for (stage, kind) in stages {
+        let set = stage
+            .shader
+            .set
+            .as_ref()
+            .ok_or_else(|| no("one of its stages has no blobs"))?;
+        if stage.constants {
+            return Err(no("it overrides constants"));
+        }
+        if *shape != *set.layout {
+            return Err(no("its layout is not the set's own"));
+        }
+        let backend = backend(set).map_err(Some)?;
+        let entry = set
+            .entry(stage.entry, *kind)
+            .ok_or_else(|| no("it names an entry point the set has no blobs of"))?;
+        let blob = set
+            .blob(backend, &entry.name, facts)
+            .ok_or_else(|| Some(format!("{} has no blob for this pipeline", entry.name)))?;
+        interfaces.push(entry);
+        planned.push(Planned {
+            shader: stage.shader.clone(),
+            blob,
+        });
+    }
+    check(&interfaces).map_err(Some)?;
+    let plan = Plan { stages: planned };
+    if plan.set().refused.lock().unwrap().contains(&plan.key()) {
+        return Err(Some("the device refused these blobs before".into()));
+    }
+    Ok(plan)
+}
+
+/// `plan`'s result, a debug line saying why a pipeline of a set with blobs does not run them.
+fn chosen(label: Option<&str>, plan: Result<Plan, Option<String>>) -> Option<Plan> {
+    match plan {
+        Ok(plan) => Some(plan),
+        Err(why) => {
+            if let (Some(label), Some(why)) = (label, why) {
+                log(
+                    "debug",
+                    &format!("window.gpu shader {label}: a pipeline runs from its WGSL, as {why}"),
+                );
+            }
+            None
+        }
+    }
+}
+
+fn label<'a>(stages: &[&'a StageRef]) -> Option<&'a str> {
+    stages
+        .iter()
+        .find_map(|s| s.shader.set.as_ref().map(|s| s.label.as_str()))
+}
+
+pub(super) fn render_plan(
+    c: &Client,
+    layout: Option<&compute::PipelineLayout>,
+    vertex: StageRef,
+    fragment: Option<StageRef>,
+    check: &RenderCheck,
+    multisampled: bool,
+) -> Option<Plan> {
+    let fragment_inputs = fragment.as_ref().map(|f| {
+        let entry = f
+            .shader
+            .set
+            .as_ref()
+            .and_then(|set| set.entry(f.entry, Stage::Fragment));
+        let mut read: Vec<u32> = entry
+            .map(|e| locations(&e.inputs).map(|(l, _)| l).collect())
+            .unwrap_or_default();
+        read.sort_unstable();
+        read
+    });
+    let facts = Facts {
+        fragment_inputs,
+        multisampled,
+        buffers: check.buffers,
+        points: check.topology == wgpu::PrimitiveTopology::PointList,
+    };
+    let mut refs = vec![&vertex];
+    refs.extend(fragment.as_ref());
+    let label = label(&refs).map(str::to_string);
+    let mut stages = vec![(vertex, Stage::Vertex)];
+    stages.extend(fragment.map(|f| (f, Stage::Fragment)));
+    let plan = plan(
+        layout.and_then(|l| l.shape.as_deref()),
+        |set| set.backend(c),
+        &stages,
+        &facts,
+        |e| check_render(e[0], e.get(1).copied(), check, &c.limits),
+    );
+    chosen(label.as_deref(), plan)
+}
+
+pub(super) fn compute_plan(
+    c: &Client,
+    layout: Option<&compute::PipelineLayout>,
+    stage: StageRef,
+) -> Option<Plan> {
+    let facts = Facts {
+        fragment_inputs: None,
+        multisampled: false,
+        buffers: &[],
+        points: false,
+    };
+    let label = label(&[&stage]).map(str::to_string);
+    let plan = plan(
+        layout.and_then(|l| l.shape.as_deref()),
+        |set| set.backend(c),
+        &[(stage, Stage::Compute)],
+        &facts,
+        |e| check_compute(e[0], &c.limits),
+    );
+    chosen(label.as_deref(), plan)
+}
+
+/// Whether a pipeline's stages come from a shader set, so its WGSL path is counted.
+pub(super) fn any_set(shaders: &[&compute::Shader]) -> bool {
+    shaders.iter().any(|s| s.from_set)
+}
+
+/// A pipeline made from WGSL after its blobs failed. [`settle`] acts on it once the WGSL pipeline
+/// turned out valid, which says the blobs were the problem.
+pub(super) struct Fallback {
+    line: String,
+    /// The set and blob combination to stop trying: the device failed it, or a blob was unreadable.
+    refuse: Option<(Arc<SetBlobs>, String)>,
+}
+
+/// Makes a pipeline from `plan`'s blobs, or from WGSL without a plan or when the blob attempt
+/// fails.
+pub(super) fn make<T>(
+    device: &wgpu::Device,
+    plan: Option<Plan>,
+    set: bool,
+    blobs: impl FnOnce(&[Module]) -> T,
+    wgsl: impl FnOnce() -> T,
+) -> (T, Option<Fallback>) {
+    let Some(plan) = plan else {
+        if set {
+            WGSL_PIPELINES.fetch_add(1, Ordering::Relaxed);
+        }
+        return (wgsl(), None);
+    };
+    let (made, error) = backend::scoped(device, || plan.modules(device).map(|m| blobs(&m)));
+    let (why, refuse) = match (made, error) {
+        (Ok(pipeline), None) => {
+            BLOB_PIPELINES.fetch_add(1, Ordering::Relaxed);
+            return (pipeline, None);
+        }
+        (Ok(_), Some(error)) => {
+            let internal = matches!(error, wgpu::Error::Internal { .. });
+            (format!("the device did not take them: {error}"), internal)
+        }
+        (Err(why), _) => (why, true),
+    };
+    WGSL_PIPELINES.fetch_add(1, Ordering::Relaxed);
+    let pipeline = wgsl();
+    let (label, entries) = plan.describe();
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let fallback = Fallback {
+        line: format!(
+            "window.gpu shader {label}: the pipeline of {entries} runs from its WGSL, not its blobs: {why}"
+        ),
+        refuse: refuse.then(|| (plan.set().clone(), plan.key())),
+    };
+    (pipeline, Some(fallback))
+}
+
+pub(super) fn settle(fallback: Option<Fallback>) {
+    let Some(fallback) = fallback else { return };
+    FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    if let Some((set, key)) = fallback.refuse {
+        set.refused.lock().unwrap().insert(key);
+    }
+    log("warn", &fallback.line);
+}
+
+#[cfg(test)]
+#[path = "passthrough_tests.rs"]
+mod tests;

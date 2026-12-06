@@ -92,12 +92,12 @@ fn physical() -> Arc<backend::Context> {
     .clone()
 }
 
-struct HostGuard {
+pub(crate) struct HostGuard {
     _serial: MutexGuard<'static, ()>,
-    gpu: Arc<backend::Context>,
+    pub(crate) gpu: Arc<backend::Context>,
 }
 impl HostGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static SERIAL: Mutex<()> = Mutex::new(());
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let gpu = physical();

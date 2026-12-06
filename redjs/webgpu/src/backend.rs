@@ -115,6 +115,16 @@ pub fn set_host(host: Option<Arc<dyn GpuHost>>) {
     *host_slot().write().unwrap() = host;
 }
 
+fn standalone_slot() -> &'static RwLock<Option<wgpu::Backends>> {
+    static BACKENDS: RwLock<Option<wgpu::Backends>> = RwLock::new(None);
+    &BACKENDS
+}
+
+/// The backends a device of redjs's own (no host) is looked for on; `None` restores the default.
+pub fn set_standalone_backends(backends: Option<wgpu::Backends>) {
+    *standalone_slot().write().unwrap() = backends;
+}
+
 pub async fn request_adapter(options: AdapterOptions) -> Result<Option<Adapter>, String> {
     let host = host_slot().read().unwrap().clone();
     if let Some(host) = host {
@@ -126,11 +136,15 @@ pub async fn request_adapter(options: AdapterOptions) -> Result<Option<Adapter>,
     // selects D3D12, the backend that can eventually share GPUI's device;
     // D3D11 is not a wgpu backend.
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = if cfg!(target_os = "windows") {
-        wgpu::Backends::DX12
-    } else {
-        wgpu::Backends::PRIMARY
-    };
+    descriptor.backends =
+        standalone_slot()
+            .read()
+            .unwrap()
+            .unwrap_or(if cfg!(target_os = "windows") {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::PRIMARY
+            });
     descriptor.flags |= wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION;
     let instance = wgpu::Instance::new(descriptor);
     match instance
@@ -165,11 +179,15 @@ pub const VIRTUALIZED_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
     .union(wgpu::Features::IMMEDIATES)
     .union(wgpu::Features::EXTERNAL_TEXTURE);
 
+/// Native features redjs uses for an embedder's shader sets, never named to JS.
+pub const HOST_FEATURES: wgpu::Features =
+    wgpu::Features::PASSTHROUGH_SHADERS.union(wgpu::Features::PIPELINE_CACHE);
+
 /// Capabilities the renderer can share with default JS clients. Hosts creating a shared device
 /// should request these, on an instance with
 /// `InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION`.
 pub fn shareable_capabilities(adapter: &wgpu::Adapter) -> (wgpu::Features, wgpu::Limits) {
-    let features = adapter.features() & VIRTUALIZED_FEATURES;
+    let features = adapter.features() & (VIRTUALIZED_FEATURES | HOST_FEATURES);
     let mut limits = wgpu::Limits::default();
     if features.contains(wgpu::Features::IMMEDIATES) {
         limits.max_immediate_size = adapter.limits().max_immediate_size;
@@ -223,7 +241,7 @@ impl Adapter {
             ));
         }
         let mut native_features =
-            features | (available_features & wgpu::Features::EXTERNAL_TEXTURE);
+            features | (available_features & (wgpu::Features::EXTERNAL_TEXTURE | HOST_FEATURES));
         if limits.max_immediate_size > 0 {
             native_features |= wgpu::Features::IMMEDIATES;
         }
@@ -242,8 +260,9 @@ impl Adapter {
             // A different feature set or limit gets its own wgpu validation
             // domain. This also gates WGSL extensions on the requesting device.
             let enabled = context.device.features();
-            if enabled.contains(native_features)
-                && VIRTUALIZED_FEATURES.contains(enabled - native_features)
+            let optional = VIRTUALIZED_FEATURES | HOST_FEATURES;
+            if enabled.contains(native_features - HOST_FEATURES)
+                && optional.contains(enabled - native_features)
                 && comparable == physical
                 && limits.max_immediate_size <= physical.max_immediate_size
             {

@@ -96,7 +96,9 @@ Matching clients reuse the host device. Other feature and limit requests receive
 a dedicated wgpu device on that adapter, with its own shader and resource validation.
 Both follow the renderer generation's loss. Create the shared device with
 `backend::shareable_capabilities(&adapter)` and `InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION`.
-This is a shared-device foundation; the SDK supplies its renderer integration.
+Those include `PASSTHROUGH_SHADERS` and `PIPELINE_CACHE` where the adapter has them: shader
+sets run their precompiled blobs only on a device with `PASSTHROUGH_SHADERS`, and neither
+feature is offered to JS. This is a shared-device foundation; the SDK supplies its renderer integration.
 It does not by itself establish an untrusted activity security boundary.
 
 ## Canvas presentation

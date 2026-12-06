@@ -12,37 +12,65 @@ pub(super) struct ModuleKey {
     pub facts: String,
 }
 
-/// A GPUShaderModule. A shader set may make a module per entry point and pipeline on first use;
-/// `raw` is the WGSL module every other pipeline runs.
+/// A GPUShaderModule. A shader set makes a passthrough module per blob on first use, and its WGSL
+/// module only when a pipeline runs from the WGSL.
 #[derive(Clone)]
 pub(super) struct Shader {
-    pub raw: wgpu::ShaderModule,
+    wgsl: Arc<OnceLock<wgpu::ShaderModule>>,
+    label: Arc<str>,
+    features: wgpu::Features,
     pub source: Arc<str>,
     pub entries: Arc<Mutex<HashMap<ModuleKey, wgpu::ShaderModule>>>,
+    pub from_set: bool,
+    pub set: Option<Arc<passthrough::SetBlobs>>,
 }
 
 impl Shader {
     pub fn new(raw: wgpu::ShaderModule, source: Arc<str>) -> Self {
         Self {
-            raw,
+            wgsl: Arc::new(OnceLock::from(raw)),
+            label: Arc::from(""),
+            features: wgpu::Features::empty(),
             source,
             entries: Arc::default(),
+            from_set: false,
+            set: None,
         }
     }
 
-    pub fn module_for(&self, entry: Option<&str>) -> wgpu::ShaderModule {
-        let Some(entry) = entry else {
-            return self.raw.clone();
-        };
-        let key = ModuleKey {
-            entry: entry.to_string(),
-            facts: String::new(),
-        };
-        let entries = self.entries.lock().unwrap();
-        entries.get(&key).unwrap_or(&self.raw).clone()
+    /// A shader set's module, whose WGSL `wgpu` sees only once a pipeline needs it.
+    pub fn deferred(
+        label: &str,
+        source: Arc<str>,
+        features: wgpu::Features,
+        set: Option<Arc<passthrough::SetBlobs>>,
+    ) -> Self {
+        Self {
+            wgsl: Arc::default(),
+            label: Arc::from(label),
+            features,
+            source,
+            entries: Arc::default(),
+            from_set: true,
+            set,
+        }
     }
 
-    #[allow(dead_code, reason = "no shader set makes modules per pipeline yet")]
+    pub fn created(&self) -> Option<wgpu::ShaderModule> {
+        self.wgsl.get().cloned()
+    }
+
+    pub fn wgsl(&self, device: &wgpu::Device) -> wgpu::ShaderModule {
+        self.wgsl
+            .get_or_init(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&self.label),
+                    source: wgpu::ShaderSource::Wgsl(wgsl::for_device(&self.source, self.features)),
+                })
+            })
+            .clone()
+    }
+
     pub fn get_or_create(
         &self,
         key: ModuleKey,
@@ -55,6 +83,35 @@ impl Shader {
             .or_insert_with(create)
             .clone()
     }
+}
+
+/// A GPUBindGroupLayout, with its entries when it was described from JS or a shader set.
+#[derive(Clone)]
+pub(super) struct GroupLayout {
+    pub raw: wgpu::BindGroupLayout,
+    pub entries: Option<Arc<[wgpu::BindGroupLayoutEntry]>>,
+}
+
+impl GroupLayout {
+    pub fn described(raw: wgpu::BindGroupLayout, entries: &[wgpu::BindGroupLayoutEntry]) -> Self {
+        let mut entries = entries.to_vec();
+        entries.sort_by_key(|e| e.binding);
+        Self {
+            raw,
+            entries: Some(entries.into()),
+        }
+    }
+
+    pub fn derived(raw: wgpu::BindGroupLayout) -> Self {
+        Self { raw, entries: None }
+    }
+}
+
+/// A GPUPipelineLayout, and what it is made of when every group of it is known.
+#[derive(Clone)]
+pub(super) struct PipelineLayout {
+    pub raw: wgpu::PipelineLayout,
+    pub shape: Option<Arc<passthrough::LayoutShape>>,
 }
 
 /// Retains resource ownership while native wgpu handles are stored in commands.
@@ -141,7 +198,7 @@ pub(super) unsafe fn parse_pipeline_layout(
     g: *mut c_void,
     descriptor: u64,
     c: &Arc<Client>,
-) -> Result<Option<wgpu::PipelineLayout>, ()> {
+) -> Result<Option<PipelineLayout>, ()> {
     let layout = field(g, descriptor, "layout")?;
     if glue::rjs_kind(g, layout.v) == 5 {
         if text(g, layout.v, "")? == "auto" {
@@ -150,10 +207,10 @@ pub(super) unsafe fn parse_pipeline_layout(
         invalid(g, "GPUPipelineLayout must be a layout or 'auto'")?;
     }
     let h = owned(g, layout.v, Kind::PipelineLayout, c)?;
-    let Resource::PipelineLayout(raw) = h.resource else {
+    let Resource::PipelineLayout(layout) = h.resource else {
         unreachable!()
     };
-    Ok(Some(raw))
+    Ok(Some(layout))
 }
 
 /// The Uint32Array overload indexes elements, not its byte backing store.
@@ -313,14 +370,21 @@ unsafe fn compilation_info(g: *mut c_void, info: wgpu::CompilationInfo, source: 
 unsafe fn get_compilation_info(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let h = this(g, cf, Kind::Shader)?;
-        let Resource::Shader(shader) = h.resource else {
+        let Resource::Shader(shader) = &h.resource else {
             unreachable!()
         };
         let source = shader.source.clone();
+        let raw = match shader.created() {
+            Some(raw) => raw,
+            None => {
+                let c = client(g, &h)?;
+                checked(g, &c, || shader.wgsl(&c.context.device))
+            }
+        };
         Ok(async_op(
             g,
             vec![cf_this(cf)],
-            async move { Ok(shader.raw.get_compilation_info().await) },
+            async move { Ok(raw.get_compilation_info().await) },
             move |g, info| compilation_info(g, info, &source),
         ))
     })
@@ -477,7 +541,7 @@ unsafe fn create_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             g,
             Kind::BindGroupLayout,
             Some(c),
-            Resource::BindGroupLayout(raw),
+            Resource::BindGroupLayout(GroupLayout::described(raw, &entries)),
             &label,
         ))
     })
@@ -490,17 +554,17 @@ unsafe fn create_pipeline_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
         let c = client(g, &h)?;
         let descriptor = Val::new(g, cf_arg(cf, 0));
         let label = text(g, field(g, descriptor.v, "label")?.v, "")?;
-        let mut layouts = Vec::new();
+        let mut layouts: Vec<Option<GroupLayout>> = Vec::new();
         for value in seq(g, required(g, descriptor.v, "bindGroupLayouts")?.v)? {
             if value.v == NULL {
                 layouts.push(None);
                 continue;
             }
             let h = owned(g, value.v, Kind::BindGroupLayout, &c)?;
-            let Resource::BindGroupLayout(raw) = h.resource else {
+            let Resource::BindGroupLayout(layout) = h.resource else {
                 unreachable!()
             };
-            layouts.push(Some(raw));
+            layouts.push(Some(layout));
         }
         let mut immediate_size = uint(g, field(g, descriptor.v, "immediateSize")?.v, 0)?;
         if immediate_size % 4 != 0 || immediate_size > c.limits.max_immediate_size {
@@ -511,7 +575,7 @@ unsafe fn create_pipeline_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             );
             immediate_size = 0;
         }
-        let refs: Vec<_> = layouts.iter().map(Option::as_ref).collect();
+        let refs: Vec<_> = layouts.iter().map(|l| l.as_ref().map(|l| &l.raw)).collect();
         let raw = checked(g, &c, || {
             c.context
                 .device
@@ -521,11 +585,12 @@ unsafe fn create_pipeline_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
                     immediate_size,
                 })
         });
+        let shape = passthrough::LayoutShape::of(&layouts, immediate_size);
         Ok(wrap_labeled(
             g,
             Kind::PipelineLayout,
             Some(c),
-            Resource::PipelineLayout(raw),
+            Resource::PipelineLayout(PipelineLayout { raw, shape }),
             &label,
         ))
     })
@@ -616,7 +681,7 @@ unsafe fn create_bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
         let label = text(g, field(g, descriptor.v, "label")?.v, "")?;
         let layout = required(g, descriptor.v, "layout")?;
         let h = owned(g, layout.v, Kind::BindGroupLayout, &c)?;
-        let Resource::BindGroupLayout(layout) = h.resource else {
+        let Resource::BindGroupLayout(GroupLayout { raw: layout, .. }) = h.resource else {
             unreachable!()
         };
         let mut values = Vec::new();
@@ -662,23 +727,36 @@ unsafe fn create_bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 struct ComputeSpec {
     label: String,
-    layout: Option<wgpu::PipelineLayout>,
-    module: wgpu::ShaderModule,
+    layout: Option<PipelineLayout>,
+    shader: Shader,
     entry: Option<String>,
     constants: Vec<(String, f64)>,
+    plan: Option<passthrough::Plan>,
 }
 impl ComputeSpec {
-    fn build(&self, device: &wgpu::Device) -> wgpu::ComputePipeline {
+    fn build(
+        &self,
+        device: &wgpu::Device,
+        blob: Option<&passthrough::Module>,
+    ) -> wgpu::ComputePipeline {
         let constants: Vec<_> = self
             .constants
             .iter()
             .map(|(n, v)| (n.as_str(), *v))
             .collect();
+        let wgsl;
+        let (module, entry) = match blob {
+            Some(b) => (&b.module, Some(b.function.as_str())),
+            None => {
+                wgsl = self.shader.wgsl(device);
+                (&wgsl, self.entry.as_deref())
+            }
+        };
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(&self.label),
-            layout: self.layout.as_ref(),
-            module: &self.module,
-            entry_point: self.entry.as_deref(),
+            layout: self.layout.as_ref().map(|l| &l.raw),
+            module,
+            entry_point: entry,
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &constants,
                 zero_initialize_workgroup_memory: true,
@@ -686,6 +764,35 @@ impl ComputeSpec {
             cache: None,
         })
     }
+
+    fn make(
+        mut self,
+        device: &wgpu::Device,
+    ) -> (wgpu::ComputePipeline, Option<passthrough::Fallback>) {
+        let plan = self.plan.take();
+        passthrough::make(
+            device,
+            plan,
+            passthrough::any_set(&[&self.shader]),
+            |m| self.build(device, m.first()),
+            || self.build(device, None),
+        )
+    }
+}
+
+/// Makes a pipeline on the JS thread, routing its errors and logging a blob fallback.
+pub(super) unsafe fn made<T>(
+    g: *mut c_void,
+    c: &Arc<Client>,
+    make: impl FnOnce() -> (T, Option<passthrough::Fallback>),
+) -> T {
+    let (pipeline, fallback) = c.checked(make);
+    let errors = c.take_errors();
+    if errors.is_empty() {
+        passthrough::settle(fallback);
+    }
+    route_errors(g, c.id, errors);
+    pipeline
 }
 
 unsafe fn compute_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, ComputeSpec), ()> {
@@ -707,14 +814,24 @@ unsafe fn compute_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, 
         Some(text(g, entry_value.v, "")?)
     };
     let constants = stage_constants(g, stage.v)?;
+    let plan = passthrough::compute_plan(
+        &c,
+        layout.as_ref(),
+        passthrough::StageRef {
+            shader: &shader,
+            entry: entry.as_deref(),
+            constants: !constants.is_empty(),
+        },
+    );
     Ok((
         c,
         ComputeSpec {
             label,
             layout,
-            module: shader.module_for(entry.as_deref()),
+            shader,
             entry,
             constants,
+            plan,
         },
     ))
 }
@@ -723,13 +840,14 @@ unsafe fn compute_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, 
 unsafe fn create_compute_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, spec) = compute_spec(g, cf)?;
-        let raw = checked(g, &c, || spec.build(&c.context.device));
+        let label = spec.label.clone();
+        let raw = made(g, &c, || spec.make(&c.context.device));
         Ok(wrap_labeled(
             g,
             Kind::ComputePipeline,
             Some(c),
             Resource::ComputePipeline(raw),
-            &spec.label,
+            &label,
         ))
     })
 }
@@ -746,18 +864,20 @@ unsafe fn create_compute_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 
             cf,
             c,
             label,
-            move |device| spec.build(device),
+            move |device| spec.make(device),
             |raw| (Kind::ComputePipeline, Resource::ComputePipeline(raw)),
         ))
     })
 }
 
+/// `build` returns the pipeline and its blob fallback, settled once the pipeline
+/// settles without an error.
 pub(super) unsafe fn pipeline_async<T: Send + 'static>(
     g: *mut c_void,
     cf: *mut c_void,
     c: Arc<Client>,
     label: String,
-    build: impl FnOnce(&wgpu::Device) -> T + Send + 'static,
+    build: impl FnOnce(&wgpu::Device) -> (T, Option<passthrough::Fallback>) + Send + 'static,
     resource: fn(T) -> (Kind, Resource),
 ) -> u64 {
     let device = c.context.device.clone();
@@ -765,7 +885,7 @@ pub(super) unsafe fn pipeline_async<T: Send + 'static>(
         g,
         vec![cf_this(cf)],
         async move { Ok(backend::scoped(&device, || build(&device))) },
-        move |g, (value, error)| match error {
+        move |g, ((value, fallback), error)| match error {
             Some(error) => {
                 let reason = match error {
                     wgpu::Error::Validation { .. } => "validation",
@@ -774,6 +894,7 @@ pub(super) unsafe fn pipeline_async<T: Send + 'static>(
                 Err(pipeline_error(g, reason, &error.to_string()))
             }
             None => {
+                passthrough::settle(fallback);
                 let (kind, resource) = resource(value);
                 Ok(wrap_labeled(g, kind, Some(c), resource, &label))
             }
@@ -795,7 +916,7 @@ unsafe fn compute_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             g,
             Kind::BindGroupLayout,
             Some(c),
-            Resource::BindGroupLayout(layout),
+            Resource::BindGroupLayout(GroupLayout::derived(layout)),
         ))
     })
 }

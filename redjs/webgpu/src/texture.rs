@@ -667,15 +667,15 @@ struct VertexLayout {
     attributes: Vec<wgpu::VertexAttribute>,
 }
 struct FragmentSpec {
-    module: wgpu::ShaderModule,
+    shader: compute::Shader,
     entry: Option<String>,
     constants: Vec<(String, f64)>,
     targets: Vec<Option<wgpu::ColorTargetState>>,
 }
 struct RenderSpec {
     label: String,
-    layout: Option<wgpu::PipelineLayout>,
-    vertex_module: wgpu::ShaderModule,
+    layout: Option<compute::PipelineLayout>,
+    vertex_shader: compute::Shader,
     vertex_entry: Option<String>,
     vertex_constants: Vec<(String, f64)>,
     buffers: Vec<Option<VertexLayout>>,
@@ -683,19 +683,11 @@ struct RenderSpec {
     primitive: wgpu::PrimitiveState,
     depth_stencil: Option<wgpu::DepthStencilState>,
     multisample: wgpu::MultisampleState,
+    plan: Option<passthrough::Plan>,
 }
 impl RenderSpec {
-    fn build(&self, device: &wgpu::Device) -> wgpu::RenderPipeline {
-        fn refs(c: &[(String, f64)]) -> Vec<(&str, f64)> {
-            c.iter().map(|(n, v)| (n.as_str(), *v)).collect()
-        }
-        let vertex_constants = refs(&self.vertex_constants);
-        let fragment_constants = self
-            .fragment
-            .as_ref()
-            .map_or_else(Vec::new, |f| refs(&f.constants));
-        let buffers = self
-            .buffers
+    fn buffers(&self) -> Vec<Option<wgpu::VertexBufferLayout<'_>>> {
+        self.buffers
             .iter()
             .map(|v| {
                 v.as_ref().map(|v| wgpu::VertexBufferLayout {
@@ -704,13 +696,56 @@ impl RenderSpec {
                     attributes: &v.attributes,
                 })
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn build(
+        &self,
+        device: &wgpu::Device,
+        blobs: Option<&[passthrough::Module]>,
+    ) -> wgpu::RenderPipeline {
+        fn refs(c: &[(String, f64)]) -> Vec<(&str, f64)> {
+            c.iter().map(|(n, v)| (n.as_str(), *v)).collect()
+        }
+        let vertex_constants = refs(&self.vertex_constants);
+        let fragment_constants = self
+            .fragment
+            .as_ref()
+            .map_or_else(Vec::new, |f| refs(&f.constants));
+        let buffers = self.buffers();
+        let wgsl_vertex;
+        let (vertex_module, vertex_entry) = match blobs {
+            Some(m) => (&m[0].module, Some(m[0].function.as_str())),
+            None => {
+                wgsl_vertex = self.vertex_shader.wgsl(device);
+                (&wgsl_vertex, self.vertex_entry.as_deref())
+            }
+        };
+        let wgsl_fragment = match (blobs, &self.fragment) {
+            (None, Some(f)) => Some(f.shader.wgsl(device)),
+            _ => None,
+        };
+        let fragment = self.fragment.as_ref().map(|f| {
+            let (module, entry) = match (blobs, &wgsl_fragment) {
+                (Some(m), _) => (&m[1].module, Some(m[1].function.as_str())),
+                (None, wgsl) => (wgsl.as_ref().unwrap(), f.entry.as_deref()),
+            };
+            wgpu::FragmentState {
+                module,
+                entry_point: entry,
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &fragment_constants,
+                    ..Default::default()
+                },
+                targets: &f.targets,
+            }
+        });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&self.label),
-            layout: self.layout.as_ref(),
+            layout: self.layout.as_ref().map(|l| &l.raw),
             vertex: wgpu::VertexState {
-                module: &self.vertex_module,
-                entry_point: self.vertex_entry.as_deref(),
+                module: vertex_module,
+                entry_point: vertex_entry,
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &vertex_constants,
                     ..Default::default()
@@ -720,31 +755,71 @@ impl RenderSpec {
             primitive: self.primitive,
             depth_stencil: self.depth_stencil.clone(),
             multisample: self.multisample,
-            fragment: self.fragment.as_ref().map(|f| wgpu::FragmentState {
-                module: &f.module,
-                entry_point: f.entry.as_deref(),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &fragment_constants,
-                    ..Default::default()
-                },
-                targets: &f.targets,
-            }),
+            fragment,
             multiview_mask: None,
             cache: None,
         })
+    }
+
+    fn plan(&self, c: &Client) -> Option<passthrough::Plan> {
+        let buffers = self.buffers();
+        let no_targets = [];
+        let check = passthrough::RenderCheck {
+            buffers: &buffers,
+            targets: self
+                .fragment
+                .as_ref()
+                .map_or(&no_targets[..], |f| &f.targets),
+            topology: self.primitive.topology,
+            depth_stencil: self.depth_stencil.as_ref().map(|d| d.format),
+            alpha_to_coverage: self.multisample.alpha_to_coverage_enabled,
+        };
+        passthrough::render_plan(
+            c,
+            self.layout.as_ref(),
+            passthrough::StageRef {
+                shader: &self.vertex_shader,
+                entry: self.vertex_entry.as_deref(),
+                constants: !self.vertex_constants.is_empty(),
+            },
+            self.fragment.as_ref().map(|f| passthrough::StageRef {
+                shader: &f.shader,
+                entry: f.entry.as_deref(),
+                constants: !f.constants.is_empty(),
+            }),
+            &check,
+            self.multisample.count > 1,
+        )
+    }
+
+    fn make(
+        mut self,
+        device: &wgpu::Device,
+    ) -> (wgpu::RenderPipeline, Option<passthrough::Fallback>) {
+        let plan = self.plan.take();
+        let mut shaders = vec![&self.vertex_shader];
+        shaders.extend(self.fragment.as_ref().map(|f| &f.shader));
+        passthrough::make(
+            device,
+            plan,
+            passthrough::any_set(&shaders),
+            |m| self.build(device, Some(m)),
+            || self.build(device, None),
+        )
     }
 }
 #[redjs::host_fn]
 unsafe fn create_render_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, spec) = render_spec(g, cf)?;
-        let pipeline = checked(g, &c, || spec.build(&c.context.device));
+        let label = spec.label.clone();
+        let pipeline = compute::made(g, &c, || spec.make(&c.context.device));
         Ok(wrap_labeled(
             g,
             Kind::RenderPipeline,
             Some(c),
             Resource::RenderPipeline(pipeline),
-            &spec.label,
+            &label,
         ))
     })
 }
@@ -760,7 +835,7 @@ unsafe fn create_render_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 {
             cf,
             c,
             label,
-            move |device| spec.build(device),
+            move |device| spec.make(device),
             |raw| (Kind::RenderPipeline, Resource::RenderPipeline(raw)),
         ))
     })
@@ -948,27 +1023,27 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
                 )?;
             }
         }
-        let fragment = fs_module.map(|s| FragmentSpec {
-            module: s.module_for(fs_entry.as_deref()),
+        let fragment = fs_module.map(|shader| FragmentSpec {
+            shader,
             entry: fs_entry,
             constants: fs_constants,
             targets,
         });
-        Ok((
-            c,
-            RenderSpec {
-                label,
-                layout,
-                vertex_module: vs.module_for(vs_entry.as_deref()),
-                vertex_entry: vs_entry,
-                vertex_constants: vs_constants,
-                buffers: vertex_owned,
-                fragment,
-                primitive,
-                depth_stencil,
-                multisample,
-            },
-        ))
+        let mut spec = RenderSpec {
+            label,
+            layout,
+            vertex_shader: vs,
+            vertex_entry: vs_entry,
+            vertex_constants: vs_constants,
+            buffers: vertex_owned,
+            fragment,
+            primitive,
+            depth_stencil,
+            multisample,
+            plan: None,
+        };
+        spec.plan = spec.plan(&c);
+        Ok((c, spec))
     }
 }
 #[redjs::host_fn]
@@ -985,7 +1060,7 @@ unsafe fn render_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             g,
             Kind::BindGroupLayout,
             Some(c),
-            Resource::BindGroupLayout(layout),
+            Resource::BindGroupLayout(compute::GroupLayout::derived(layout)),
         ))
     })
 }
