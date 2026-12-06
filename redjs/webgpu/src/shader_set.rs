@@ -16,6 +16,21 @@ pub struct SetSource {
     pub groups: Vec<SetGroup>,
     /// The set's blobs; `None` runs every pipeline from the WGSL.
     pub blobs: Option<Blobs>,
+    /// The entry points the build wrote for the set's pass struct.
+    pub pass: Option<SetPass>,
+}
+
+/// A pass struct of a set, by the entry points written for it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetPass {
+    Fullscreen {
+        vertex: String,
+        fragment: String,
+    },
+    Kernel {
+        entry_point: String,
+        workgroup_size: [u32; 3],
+    },
 }
 
 /// A blob format and the backend that runs it.
@@ -247,6 +262,8 @@ pub struct SetEntry {
 
 pub(super) struct LoadedSet {
     groups: Vec<LoadedGroup>,
+    /// A kernel's workgroup size, for `dispatchSize`.
+    workgroup: Option<[u32; 3]>,
 }
 
 struct LoadedGroup {
@@ -256,7 +273,8 @@ struct LoadedGroup {
 }
 
 /// The JS object `loadShader` returns for `set` on `device`: `module`, `pipelineLayout`,
-/// `bindGroupLayouts` by group name, and `bindGroup(name, resources, label?)`.
+/// `bindGroupLayouts` by group name, and `bindGroup(name, resources, label?)`; for a pass,
+/// `vertex` and `fragment` or `compute` as `{ module, entryPoint }`.
 ///
 /// # Safety
 /// `g` is a live redjs context with WebGPU installed, on its JS thread.
@@ -369,20 +387,113 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
                 &set.label,
             ),
         );
+        let workgroup = match &set.pass {
+            Some(SetPass::Kernel { workgroup_size, .. }) => Some(*workgroup_size),
+            _ => None,
+        };
         let out = Val::new(
             g,
             wrap(
                 g,
                 Kind::ShaderSet,
                 Some(c),
-                Resource::ShaderSet(Arc::new(LoadedSet { groups: loaded })),
+                Resource::ShaderSet(Arc::new(LoadedSet {
+                    groups: loaded,
+                    workgroup,
+                })),
             ),
         );
         define(g, out.v, "module", module.v, 1 | 4);
         define(g, out.v, "pipelineLayout", pipeline.v, 1 | 4);
         define(g, out.v, "bindGroupLayouts", by_name.v, 1 | 4);
+        let stage = |name: &str, entry: &str| {
+            let object = Val::new(g, new_object(g, UNDEF));
+            define(g, object.v, "module", module.v, 1 | 4);
+            define(g, object.v, "entryPoint", js_string(g, entry), 1 | 4);
+            freeze(g, object.v);
+            define(g, out.v, name, object.v, 1 | 4);
+        };
+        match &set.pass {
+            Some(SetPass::Fullscreen { vertex, fragment }) => {
+                stage("vertex", vertex);
+                stage("fragment", fragment);
+            }
+            Some(SetPass::Kernel { entry_point, .. }) => stage("compute", entry_point),
+            None => {}
+        }
         Ok(out.v)
     })
+}
+
+#[redjs::host_fn]
+unsafe fn dispatch_size(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let h = this(g, cf, Kind::ShaderSet)?;
+        let Resource::ShaderSet(set) = h.resource else {
+            unreachable!()
+        };
+        let Some(size) = set.workgroup else {
+            invalid(
+                g,
+                "dispatchSize() is for a shader whose .slang file has an IComputeKernel struct",
+            )?;
+            unreachable!()
+        };
+        if cf_arg(cf, 0) == UNDEF {
+            throw_type_error(
+                g,
+                "dispatchSize(width, height?, depth?) takes the size of the grid",
+            );
+            return Err(());
+        }
+        let counts = Val::new(g, new_array(g));
+        for (axis, threads) in size.into_iter().enumerate() {
+            let arg = cf_arg(cf, axis as u32);
+            let cells = if arg == UNDEF {
+                1.0
+            } else {
+                to_number(g, arg)?
+            };
+            let Some(n) = workgroups(cells, threads) else {
+                throw_type_error(
+                    g,
+                    "dispatchSize(width, height?, depth?): each size is a finite number of 0 or more",
+                );
+                return Err(());
+            };
+            set_i(g, counts.v, axis as u32, enc_f64(f64::from(n)));
+        }
+        Ok(counts.v)
+    })
+}
+
+/// The workgroups of `threads` invocations that cover `cells` along one axis: a fractional size
+/// rounds up, as a grid that size needs. None for a negative, non-finite or too large size.
+fn workgroups(cells: f64, threads: u32) -> Option<u32> {
+    if !cells.is_finite() || cells < 0.0 {
+        return None;
+    }
+    let n = (cells.ceil() / f64::from(threads)).ceil();
+    (n <= f64::from(u32::MAX)).then_some(n as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workgroups;
+
+    #[test]
+    fn workgroups_cover_the_grid_and_refuse_sizes_that_are_none() {
+        assert_eq!(workgroups(6.0, 4), Some(2));
+        assert_eq!(workgroups(8.0, 4), Some(2));
+        assert_eq!(workgroups(8.5, 4), Some(3));
+        assert_eq!(workgroups(0.25, 64), Some(1));
+        assert_eq!(workgroups(0.0, 8), Some(0));
+        assert_eq!(workgroups(-0.0, 8), Some(0));
+        assert_eq!(workgroups(-1.0, 8), None);
+        assert_eq!(workgroups(f64::NAN, 8), None);
+        assert_eq!(workgroups(f64::INFINITY, 8), None);
+        assert_eq!(workgroups(1e12, 1), None);
+    }
 }
 
 #[redjs::host_fn]
@@ -429,6 +540,21 @@ unsafe fn bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
                     ),
                 )?;
             }
+            let value = match writer_buffer(g, value.v, &c)? {
+                Some(buffer) => {
+                    if !matches!(entry.ty, wgpu::BindingType::Buffer { .. }) {
+                        invalid(
+                            g,
+                            &format!(
+                                "bindGroup(\"{name}\"): `{}` is a texture or sampler, and a struct writer binds as a buffer",
+                                entry.name
+                            ),
+                        )?;
+                    }
+                    buffer
+                }
+                None => value,
+            };
             let resource = match try_handle(g, value.v, Kind::Buffer) {
                 Some(b) => {
                     if b.client.as_ref().map(|x| x.id) != Some(c.id) {
@@ -482,12 +608,59 @@ unsafe fn bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     })
 }
 
+/// The key a struct writer of `skathi:gpu` registers, under `Symbol.for`, for the function that gives its
+/// buffer on a device with the writer's bytes sent.
+const WRITER_BUFFER: &str = "skathi.gpu.writerBuffer";
+
+/// The buffer a struct writer gives for itself on the device of `c`; `None` when `value` is no writer.
+unsafe fn writer_buffer(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<Option<Val>, ()> {
+    if !is_cell(value)
+        || glue::rjs_kind(g, value) < 8
+        || try_handle(g, value, Kind::Buffer).is_some()
+    {
+        return Ok(None);
+    }
+    let symbol = field(g, glue::rjs_global(g), "Symbol")?;
+    let lookup = field(g, symbol.v, "for")?;
+    let name = Val::new(g, js_string(g, WRITER_BUFFER));
+    let key = match call(g, lookup.v, symbol.v, &[name.v]) {
+        Ok(key) => Val::new(g, key),
+        Err(e) => {
+            glue::rjs_throw(g, e);
+            return Err(());
+        }
+    };
+    let mut method = UNDEF;
+    if glue::rjs_get_v(g, value, key.v, &mut method) != 0 {
+        glue::rjs_throw(g, method);
+        return Err(());
+    }
+    if !is_cell(method) || glue::rjs_kind(g, method) != 9 {
+        return Ok(None);
+    }
+    let method = Val::new(g, method);
+    let Some(device) = device_target(g, c.id) else {
+        invalid(g, "The device of this shader is gone")?;
+        return Ok(None);
+    };
+    match call(g, method.v, value, &[device.v]) {
+        Ok(buffer) => Ok(Some(Val::new(g, buffer))),
+        Err(e) => {
+            glue::rjs_throw(g, e);
+            Err(())
+        }
+    }
+}
+
 pub(super) unsafe fn install(g: *mut c_void) {
     class(
         g,
         Kind::ShaderSet,
         "LoadedShader",
-        &[("bindGroup", 2, bind_group)],
+        &[
+            ("bindGroup", 2, bind_group),
+            ("dispatchSize", 1, dispatch_size),
+        ],
         &[],
     );
     let a = atom(g, "LoadedShader");
