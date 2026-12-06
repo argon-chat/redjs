@@ -112,6 +112,8 @@ impl SetBlobs {
         }
     }
 
+    /// The blob of `entry` built for exactly this pipeline's facts. A DX12 vertex stage's is keyed
+    /// by the locations the fragment stage reads, the set wgpu-hal trims its HLSL to.
     fn blob(&self, backend: Backend, entry: &str, facts: &Facts) -> Option<usize> {
         self.blobs.blobs.iter().position(|b| {
             b.backend == backend && b.entry_point == entry && key_matches(&b.key, facts)
@@ -150,11 +152,113 @@ fn fit(
     }
     match backend {
         Backend::Spirv => spirv_fits(facts, features, downlevel)?,
-        Backend::Dxil | Backend::Metallib => {
+        Backend::Dxil => dxil_fits(
+            facts,
+            &header.capabilities,
+            dx12_shader_model(&context.device),
+        )?,
+        Backend::Metallib => {
             return Err(format!("{} blobs are not run on this host", backend.name()));
         }
     }
     Ok(backend)
+}
+
+/// wgpu-hal's DXC arguments, without debug information.
+const DXC_ARGUMENTS: [&str; 4] = ["-HV", "2018", "-no-warnings", "-Ges"];
+
+/// DXIL of a shader model the device runs, compiled the way wgpu-hal compiles naga's HLSL and with
+/// the runtime checks it writes into it. naga's HLSL checks integer division on its own.
+fn dxil_fits(
+    facts: &[(String, Fact)],
+    capabilities: &[String],
+    device: Option<(u8, u8)>,
+) -> Result<(), String> {
+    let blob = match fact(facts, "shader-model") {
+        Some(Fact::Text(v)) => shader_model(v),
+        _ => None,
+    }
+    .ok_or("the shader model of the blobs is not known")?;
+    let device = device.ok_or("the shader model of the device is not known")?;
+    if device < blob {
+        return Err(format!(
+            "the device runs shader model {}.{}, below the blobs' {}.{}",
+            device.0, device.1, blob.0, blob.1
+        ));
+    }
+    // wgpu-hal compiles with 16-bit types on a device with SHADER_F16, which a shader with
+    // 16-bit values needs; then `half` is no longer a 32-bit float.
+    if fact(facts, "16-bit-types") != Some(&Fact::Flag(false))
+        || capabilities
+            .iter()
+            .any(|c| c == "SHADER_FLOAT16" || c == "SHADER_INT16")
+    {
+        return Err("the shader has 16-bit values".into());
+    }
+    if !matches!(fact(facts, "arguments"), Some(Fact::List(a)) if a.iter().map(String::as_str).eq(DXC_ARGUMENTS))
+    {
+        return Err("the blobs were compiled with other DXC arguments".into());
+    }
+    for check in [
+        "restrict-indexing",
+        "zero-initialize-workgroup-memory",
+        "force-loop-bounding",
+    ] {
+        if fact(facts, check) != Some(&Fact::Flag(true)) {
+            return Err(format!("the blobs were built without {check}"));
+        }
+    }
+    Ok(())
+}
+
+fn shader_model(text: &str) -> Option<(u8, u8)> {
+    let (major, minor) = text.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// The highest shader model the D3D12 device runs. wgpu-hal's own is capped by its compiler: 5.1
+/// with FXC, on a device that runs DXIL.
+#[cfg(windows)]
+fn dx12_shader_model(device: &wgpu::Device) -> Option<(u8, u8)> {
+    use windows::Win32::Graphics::Direct3D12 as d3d;
+    // SAFETY: the raw device is only queried, and the guard keeps it alive meanwhile.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
+    let raw = hal.raw_device();
+    // A runtime that does not know the model asked about refuses the query; then ask lower.
+    [
+        d3d::D3D_SHADER_MODEL_6_9,
+        d3d::D3D_SHADER_MODEL_6_8,
+        d3d::D3D_SHADER_MODEL_6_7,
+        d3d::D3D_SHADER_MODEL_6_6,
+        d3d::D3D_SHADER_MODEL_6_5,
+        d3d::D3D_SHADER_MODEL_6_4,
+        d3d::D3D_SHADER_MODEL_6_3,
+        d3d::D3D_SHADER_MODEL_6_2,
+        d3d::D3D_SHADER_MODEL_6_1,
+        d3d::D3D_SHADER_MODEL_6_0,
+    ]
+    .into_iter()
+    .find_map(|highest| {
+        let mut data = d3d::D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: highest,
+        };
+        // SAFETY: `data` is the struct D3D12_FEATURE_SHADER_MODEL takes, with its size.
+        unsafe {
+            raw.CheckFeatureSupport(
+                d3d::D3D12_FEATURE_SHADER_MODEL,
+                std::ptr::from_mut(&mut data).cast(),
+                std::mem::size_of_val(&data) as u32,
+            )
+        }
+        .ok()?;
+        let model = data.HighestShaderModel.0 as u32;
+        Some(((model >> 4) as u8, (model & 0xf) as u8))
+    })
+}
+
+#[cfg(not(windows))]
+fn dx12_shader_model(_device: &wgpu::Device) -> Option<(u8, u8)> {
+    None
 }
 
 fn capability_fits(name: &str, features: wgpu::Features, downlevel: wgpu::DownlevelFlags) -> bool {
@@ -555,7 +659,7 @@ impl Plan {
         (set.label.clone(), names.join(" + "))
     }
 
-    fn modules(&self, device: &wgpu::Device) -> Result<Vec<Module>, String> {
+    fn modules(&self, device: &wgpu::Device) -> Result<Vec<Module>, Unusable> {
         self.stages
             .iter()
             .map(|s| {
@@ -566,10 +670,9 @@ impl Plan {
                     facts: blob.file.clone(),
                 };
                 if blob.function.contains('\0') {
-                    return Err(format!(
-                        "the blob {} names its function with a NUL",
-                        blob.file
-                    ));
+                    return Err(
+                        format!("the blob {} names its function with a NUL", blob.file).into(),
+                    );
                 }
                 if let Some(module) = s.shader.entries.lock().unwrap().get(&key) {
                     return Ok(Module {
@@ -601,13 +704,19 @@ impl Plan {
                 match blob.backend {
                     Backend::Spirv => {
                         if code.len() % 4 != 0 {
-                            return Err(format!("the blob {} is not SPIR-V", blob.file));
+                            return Err(format!("the blob {} is not SPIR-V", blob.file).into());
                         }
                         let words = code
                             .chunks_exact(4)
                             .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                             .collect();
                         descriptor.spirv = Some(Cow::Owned(words));
+                    }
+                    Backend::Dxil if !signed_dxil(&code) => {
+                        return Err(Unusable {
+                            why: format!("the blob {} is not signed DXIL", blob.file),
+                            quiet: true,
+                        });
                     }
                     Backend::Dxil => descriptor.dxil = Some(Cow::Borrowed(&code)),
                     Backend::Metallib => descriptor.metallib = Some(Cow::Borrowed(&code)),
@@ -625,6 +734,26 @@ impl Plan {
             })
             .collect()
     }
+}
+
+/// Why a plan's blobs did not become modules.
+pub(super) struct Unusable {
+    why: String,
+    /// The blob is one the device never takes, which is the build's doing rather than the
+    /// device's: no warning, and no fallback counted.
+    quiet: bool,
+}
+
+impl From<String> for Unusable {
+    fn from(why: String) -> Self {
+        Self { why, quiet: false }
+    }
+}
+
+/// DXIL the D3D12 runtime runs: a DXBC container whose hash DXC's validator filled in. An
+/// unsigned container keeps it zero, and D3D12 refuses it.
+fn signed_dxil(code: &[u8]) -> bool {
+    code.len() >= 20 && code.starts_with(b"DXBC") && code[4..20].iter().any(|&b| b != 0)
 }
 
 /// A stage of a pipeline as the descriptor gives it.
@@ -781,6 +910,7 @@ pub(super) struct Fallback {
     line: String,
     /// The set and blob combination to stop trying: the device failed it, or a blob was unreadable.
     refuse: Option<(Arc<SetBlobs>, String)>,
+    quiet: bool,
 }
 
 /// Makes a pipeline from `plan`'s blobs, or from WGSL without a plan or when the blob attempt
@@ -799,16 +929,20 @@ pub(super) fn make<T>(
         return (wgsl(), None);
     };
     let (made, error) = backend::scoped(device, || plan.modules(device).map(|m| blobs(&m)));
-    let (why, refuse) = match (made, error) {
+    let (why, refuse, quiet) = match (made, error) {
         (Ok(pipeline), None) => {
             BLOB_PIPELINES.fetch_add(1, Ordering::Relaxed);
             return (pipeline, None);
         }
         (Ok(_), Some(error)) => {
             let internal = matches!(error, wgpu::Error::Internal { .. });
-            (format!("the device did not take them: {error}"), internal)
+            (
+                format!("the device did not take them: {error}"),
+                internal,
+                false,
+            )
         }
-        (Err(why), _) => (why, true),
+        (Err(u), _) => (u.why, true, u.quiet),
     };
     WGSL_PIPELINES.fetch_add(1, Ordering::Relaxed);
     let pipeline = wgsl();
@@ -819,16 +953,21 @@ pub(super) fn make<T>(
             "window.gpu shader {label}: the pipeline of {entries} runs from its WGSL, not its blobs: {why}"
         ),
         refuse: refuse.then(|| (plan.set().clone(), plan.key())),
+        quiet,
     };
     (pipeline, Some(fallback))
 }
 
 pub(super) fn settle(fallback: Option<Fallback>) {
     let Some(fallback) = fallback else { return };
-    FALLBACKS.fetch_add(1, Ordering::Relaxed);
     if let Some((set, key)) = fallback.refuse {
         set.refused.lock().unwrap().insert(key);
     }
+    if fallback.quiet {
+        log("debug", &fallback.line);
+        return;
+    }
+    FALLBACKS.fetch_add(1, Ordering::Relaxed);
     log("warn", &fallback.line);
 }
 

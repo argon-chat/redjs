@@ -15,3 +15,7 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"
 pollster = "0.4"
 # Exact IEEE f16 encoding for external-image texture uploads.
 half = { version = "2", default-features = false }
+
+# wgpu-hal's own D3D12 bindings, to ask the device for its shader model.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12"] }

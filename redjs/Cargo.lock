@@ -2646,6 +2646,7 @@ dependencies = [
  "pollster",
  "redjs",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

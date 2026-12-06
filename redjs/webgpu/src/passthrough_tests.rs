@@ -373,6 +373,117 @@ fn spirv_versions_and_capabilities_follow_the_device() {
     assert!(spirv_fits(&unchecked, none, all).is_err());
 }
 
+/// DXIL facts as redslangc reports them for wgpu-hal's options.
+fn dxil_facts() -> Vec<(String, Fact)> {
+    let flag = |k: &str, v: bool| (k.to_string(), Fact::Flag(v));
+    vec![
+        ("shader-model".into(), Fact::Text("6.0".into())),
+        flag("16-bit-types", false),
+        (
+            "arguments".into(),
+            Fact::List(DXC_ARGUMENTS.iter().map(|a| a.to_string()).collect()),
+        ),
+        flag("restrict-indexing", true),
+        flag("zero-initialize-workgroup-memory", true),
+        flag("force-loop-bounding", true),
+        ("dxc".into(), Fact::Text("1.9".into())),
+    ]
+}
+
+#[test]
+fn dxil_blobs_need_the_shader_model_and_the_runtime_checks_of_the_wgsl_path() {
+    let facts = dxil_facts();
+    assert!(dxil_fits(&facts, &[], Some((6, 0))).is_ok());
+    assert!(dxil_fits(&facts, &[], Some((6, 9))).is_ok());
+    assert!(dxil_fits(&facts, &[], Some((5, 1))).is_err());
+    assert!(dxil_fits(&facts, &[], None).is_err());
+    let mut newer = dxil_facts();
+    newer[0].1 = Fact::Text("6.6".into());
+    assert!(dxil_fits(&newer, &[], Some((6, 5))).is_err());
+    assert!(dxil_fits(&newer, &[], Some((6, 6))).is_ok());
+
+    let with = |k: &str, f: Option<Fact>| {
+        let mut facts = dxil_facts();
+        match f {
+            Some(f) => facts.iter_mut().find(|(n, _)| n == k).unwrap().1 = f,
+            None => facts.retain(|(n, _)| n != k),
+        }
+        dxil_fits(&facts, &[], Some((6, 9)))
+    };
+    for check in [
+        "restrict-indexing",
+        "zero-initialize-workgroup-memory",
+        "force-loop-bounding",
+    ] {
+        assert!(with(check, Some(Fact::Flag(false))).is_err(), "{check}");
+        assert!(with(check, None).is_err(), "{check}");
+    }
+    assert!(with("16-bit-types", Some(Fact::Flag(true))).is_err());
+    assert!(with("shader-model", Some(Fact::Text("six".into()))).is_err());
+    let mut debug: Vec<String> = DXC_ARGUMENTS.iter().map(|a| a.to_string()).collect();
+    debug.push("-Zi".into());
+    assert!(with("arguments", Some(Fact::List(debug))).is_err());
+    assert!(dxil_fits(&facts, &["SHADER_FLOAT16".into()], Some((6, 9))).is_err());
+}
+
+/// A set whose vertex stage writes locations 0, 1 and 2, with DXIL blobs for a fragment stage
+/// reading location 0, and one file for a fragment stage reading all of them and for none.
+fn vertex_blobs() -> SetBlobs {
+    let mut vs = vs();
+    vs.name = "vs".into();
+    vs.outputs.push(loc(1, "vec2<f32>"));
+    let blob = |key: BlobKey, file: &str| shader_set::Blob {
+        file: file.into(),
+        entry_point: "vs".into(),
+        backend: Backend::Dxil,
+        key,
+        function: "vs".into(),
+    };
+    let blobs = Blobs {
+        header: BlobHeader::default(),
+        entry_points: vec![vs],
+        blobs: vec![
+            blob(BlobKey::FragmentInputs(Some(vec![0])), "set.vs.dxil"),
+            blob(
+                BlobKey::FragmentInputs(Some(vec![0, 1, 2])),
+                "set.vs.1.dxil",
+            ),
+            blob(BlobKey::FragmentInputs(None), "set.vs.1.dxil"),
+        ],
+        read: Arc::new(|_| None),
+    };
+    SetBlobs {
+        label: "set".into(),
+        blobs,
+        layout: Arc::new(shape(storage(Some(4), wgpu::ShaderStages::VERTEX), 0)),
+        fit: OnceLock::new(),
+        refused: Mutex::default(),
+    }
+}
+
+#[test]
+fn a_dx12_vertex_blob_is_chosen_by_what_the_fragment_stage_reads() {
+    let set = vertex_blobs();
+    let chosen = |read: Option<&[u32]>| {
+        let facts = Facts {
+            fragment_inputs: read.map(<[u32]>::to_vec),
+            multisampled: false,
+            buffers: &[],
+            points: false,
+        };
+        set.blob(Backend::Dxil, "vs", &facts)
+            .map(|i| set.blobs.blobs[i].key.clone())
+    };
+    let inputs = |l: &[u32]| Some(BlobKey::FragmentInputs(Some(l.to_vec())));
+    assert_eq!(chosen(Some(&[0])), inputs(&[0]));
+    assert_eq!(chosen(Some(&[0, 1, 2])), inputs(&[0, 1, 2]));
+    assert_eq!(chosen(None), Some(BlobKey::FragmentInputs(None)));
+    // Only the set the blob was trimmed to: anything else runs from WGSL.
+    for read in [&[0, 1][..], &[], &[1], &[0, 2], &[0, 1, 2, 3]] {
+        assert_eq!(chosen(Some(read)), None, "{read:?}");
+    }
+}
+
 #[test]
 fn naga_capabilities_need_the_device_to_have_them() {
     let none = wgpu::DownlevelFlags::empty();
@@ -615,21 +726,17 @@ fn naga_version_is_the_one_wgpu_links() {
     assert_eq!(package.1, NAGA_VERSION);
 }
 
-#[test]
-fn a_blob_the_device_refuses_leaves_a_valid_wgsl_pipeline_and_no_error() {
-    let host = crate::tests::HostGuard::new();
-    let device = host.gpu.device.clone();
-    if !device
-        .features()
-        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
-    {
-        return;
-    }
-    let backend = match host.gpu.adapter.get_info().backend {
-        wgpu::Backend::Dx12 => Backend::Dxil,
-        wgpu::Backend::Metal => Backend::Metallib,
-        _ => return,
-    };
+/// What became of a compute pipeline planned from one `backend` blob holding `code`: the fallback,
+/// an error that left the attempt, whether the pipeline made is valid, and the plan's key.
+struct Attempt {
+    fallback: Option<Fallback>,
+    outer: Option<wgpu::Error>,
+    invalid: Option<wgpu::Error>,
+    shader: compute::Shader,
+    key: String,
+}
+
+fn attempt(device: &wgpu::Device, backend: Backend, code: Vec<u8>) -> Attempt {
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[storage(Some(4), wgpu::ShaderStages::COMPUTE)],
@@ -639,16 +746,14 @@ fn a_blob_the_device_refuses_leaves_a_valid_wgsl_pipeline_and_no_error() {
         bind_group_layouts: &[Some(&bgl)],
         immediate_size: 0,
     });
-    // A container header and nothing a driver can run: the runtime refuses it at pipeline creation.
-    let garbage = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0".to_vec();
     let set = SetBlobs::new(
-        "garbage",
-        compute_blobs(backend, garbage),
+        "blob",
+        compute_blobs(backend, code),
         Arc::new(shape(storage(Some(4), wgpu::ShaderStages::COMPUTE), 0)),
     )
     .unwrap();
     let shader = compute::Shader::deferred(
-        "garbage",
+        "blob",
         Arc::from(WGSL),
         wgpu::Features::empty(),
         Some(Arc::new(set)),
@@ -670,31 +775,109 @@ fn a_blob_the_device_refuses_leaves_a_valid_wgsl_pipeline_and_no_error() {
             cache: None,
         })
     };
-    let fallbacks = shader_set::stats().fallbacks;
-    let ((pipeline, fallback), outer) = backend::scoped(&device, || {
+    let ((pipeline, fallback), outer) = backend::scoped(device, || {
         make(
-            &device,
+            device,
             Some(plan),
             true,
             |m| build(&m[0].module, &m[0].function),
-            || build(&shader.wgsl(&device), "main"),
+            || build(&shader.wgsl(device), "main"),
         )
     });
-    assert!(outer.is_none(), "an error left the blob attempt: {outer:?}");
-    let fallback = fallback.expect("the device took a garbage blob");
-    assert!(fallback.refuse.is_some(), "{}", fallback.line);
-    settle(Some(fallback));
-    assert!(shader_set::stats().fallbacks > fallbacks);
-    assert!(shader
+    let (_, invalid) = backend::scoped(device, || pipeline.get_bind_group_layout(0));
+    Attempt {
+        fallback,
+        outer,
+        invalid,
+        shader,
+        key,
+    }
+}
+
+fn refused(shader: &compute::Shader, key: &str) -> bool {
+    shader
         .set
         .as_ref()
         .unwrap()
         .refused
         .lock()
         .unwrap()
-        .contains(&key));
-    let (_, error) = backend::scoped(&device, || pipeline.get_bind_group_layout(0));
-    assert!(error.is_none(), "the WGSL pipeline is not valid: {error:?}");
+        .contains(key)
+}
+
+#[test]
+fn a_blob_the_device_refuses_leaves_a_valid_wgsl_pipeline_and_no_error() {
+    let host = crate::tests::HostGuard::new();
+    let device = host.gpu.device.clone();
+    if !device
+        .features()
+        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        return;
+    }
+    let backend = match host.gpu.adapter.get_info().backend {
+        wgpu::Backend::Dx12 => Backend::Dxil,
+        wgpu::Backend::Metal => Backend::Metallib,
+        _ => return,
+    };
+    // A container header with a hash and nothing a driver can run: the runtime refuses it at
+    // pipeline creation.
+    let garbage = b"DXBC\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x01\0\0\0\x20\0\0\0\0\0\0\0";
+    let fallbacks = shader_set::stats().fallbacks;
+    let a = attempt(&device, backend, garbage.to_vec());
+    assert!(
+        a.outer.is_none(),
+        "an error left the blob attempt: {:?}",
+        a.outer
+    );
+    let fallback = a.fallback.expect("the device took a garbage blob");
+    assert!(
+        fallback.refuse.is_some() && !fallback.quiet,
+        "{}",
+        fallback.line
+    );
+    settle(Some(fallback));
+    assert!(shader_set::stats().fallbacks > fallbacks);
+    assert!(refused(&a.shader, &a.key));
+    assert!(
+        a.invalid.is_none(),
+        "the WGSL pipeline is not valid: {:?}",
+        a.invalid
+    );
+}
+
+#[test]
+fn an_unsigned_dxil_blob_runs_from_wgsl_and_is_not_tried_again() {
+    let host = crate::tests::HostGuard::new();
+    let device = host.gpu.device.clone();
+    // A DXBC container whose hash DXC left zero, as it does when it does not sign.
+    let mut unsigned = b"DXBC".to_vec();
+    unsigned.extend([0; 16]);
+    unsigned.extend([1, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0]);
+    let a = attempt(&device, Backend::Dxil, unsigned);
+    assert!(
+        a.outer.is_none(),
+        "an error left the blob attempt: {:?}",
+        a.outer
+    );
+    let fallback = a.fallback.expect("an unsigned blob was made into a module");
+    assert!(fallback.quiet, "{}", fallback.line);
+    settle(Some(fallback));
+    assert!(refused(&a.shader, &a.key));
+    assert!(
+        a.invalid.is_none(),
+        "the WGSL pipeline is not valid: {:?}",
+        a.invalid
+    );
+}
+
+#[test]
+fn a_dx12_device_tells_its_shader_model() {
+    let host = crate::tests::HostGuard::new();
+    if host.gpu.adapter.get_info().backend == wgpu::Backend::Dx12 {
+        let model = dx12_shader_model(&host.gpu.device);
+        assert!(model.is_some_and(|m| m >= (6, 0)), "{model:?}");
+    }
 }
 
 #[test]
