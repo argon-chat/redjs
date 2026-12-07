@@ -7,8 +7,9 @@ use std::sync::OnceLock;
 pub type Pixels = Option<Result<(Vec<u8>, u32, u32), String>>;
 
 pub trait GpuExtension: Send + Sync {
-    /// Called by `webshim_install` after `navigator` exists.
-    unsafe fn install(&self, g: *mut c_void);
+    /// Called by `webshim_install` after `navigator` exists. A worker's global has no canvas,
+    /// element or presentation part.
+    unsafe fn install(&self, g: *mut c_void, worker: bool);
     fn forget(&self, gone: crate::context::Gone);
     /// End of a timer/rAF pump: present the canvases drawn this frame.
     unsafe fn pump(&self, g: *mut c_void);

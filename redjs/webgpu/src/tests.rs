@@ -1026,3 +1026,6 @@ mod command_tests;
 
 #[path = "poll_tests.rs"]
 mod poll_tests;
+
+#[path = "worker_tests.rs"]
+mod worker_tests;

@@ -38,8 +38,8 @@ pub fn register() {
 
 struct Extension;
 impl redjs::webapi::gpu_ext::GpuExtension for Extension {
-    unsafe fn install(&self, g: *mut c_void) {
-        install(g);
+    unsafe fn install(&self, g: *mut c_void, worker: bool) {
+        install(g, worker);
     }
     fn forget(&self, gone: redjs::context::Gone) {
         forget(gone);
@@ -186,6 +186,8 @@ struct State {
     ready: VecDeque<Box<dyn FnOnce(*mut c_void) + Send>>,
     clients: HashMap<u64, ClientRef>,
     scopes: HashMap<u64, Vec<Scope>>,
+    /// A worker's: its devices are its own, and it has no canvas, video or element sources.
+    worker: bool,
 }
 fn states() -> &'static Mutex<HashMap<usize, State>> {
     static S: OnceLock<Mutex<HashMap<usize, State>>> = OnceLock::new();
@@ -463,33 +465,38 @@ unsafe fn route_errors(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>) 
             }
         };
         if let Some(e) = uncaptured {
-            states()
-                .lock()
-                .unwrap()
-                .get_mut(&(g as usize))
-                .unwrap()
-                .ready
-                .push_back(Box::new(move |g| unsafe {
-                    if let Some(target) = device_target(g, id) {
-                        let error = Val::new(g, error_object(g, e));
-                        let event = Val::new(
-                            g,
-                            redjs::webapi::events::new_trusted_event(g, "uncapturederror"),
-                        );
-                        define(g, event.v, "error", error.v, 1 | 2);
-                        let proto = states().lock().unwrap()[&(g as usize)]
-                            .classes
-                            .as_ref()
-                            .unwrap()
-                            .error_protos["GPUUncapturedErrorEvent"];
-                        capi::JSObjectSetPrototype(
-                            g,
-                            event.v as usize as capi::JSObjectRef,
-                            proto as usize as capi::JSValueRef,
-                        );
-                        redjs::webapi::events::dispatch(g, target.v, event.v);
-                    }
-                }));
+            let mut ss = states().lock().unwrap();
+            let ready = &mut ss.get_mut(&(g as usize)).unwrap().ready;
+            let first = ready.is_empty();
+            ready.push_back(Box::new(move |g| unsafe {
+                if let Some(target) = device_target(g, id) {
+                    let error = Val::new(g, error_object(g, e));
+                    let event = Val::new(
+                        g,
+                        redjs::webapi::events::new_trusted_event(g, "uncapturederror"),
+                    );
+                    define(g, event.v, "error", error.v, 1 | 2);
+                    let proto = states().lock().unwrap()[&(g as usize)]
+                        .classes
+                        .as_ref()
+                        .unwrap()
+                        .error_protos["GPUUncapturedErrorEvent"];
+                    capi::JSObjectSetPrototype(
+                        g,
+                        event.v as usize as capi::JSObjectRef,
+                        proto as usize as capi::JSValueRef,
+                    );
+                    redjs::webapi::events::dispatch(g, target.v, event.v);
+                }
+            }));
+            drop(ss);
+            // A worker's loop sleeps until woken: an error raised after this pump's drain would
+            // otherwise wait out its whole idle wait.
+            if first {
+                if let Some(context) = redjs::context::id_of(g) {
+                    redjs::web::wake(context);
+                }
+            }
         }
     }
 }
@@ -687,17 +694,7 @@ unsafe fn ready(g: *mut c_void) -> bool {
         })
 }
 unsafe fn drain(g: *mut c_void) -> usize {
-    let tasks = states()
-        .lock()
-        .unwrap()
-        .get_mut(&(g as usize))
-        .map(|s| std::mem::take(&mut s.ready))
-        .unwrap_or_default();
-    let mut n = tasks.len();
-    for task in tasks {
-        task(g);
-        redjs::web::checkpoint(g);
-    }
+    // Before the ready queue is taken: an uncaptured error routed here is delivered in this drain.
     let clients: Vec<_> = states()
         .lock()
         .unwrap()
@@ -711,6 +708,17 @@ unsafe fn drain(g: *mut c_void) -> usize {
         .unwrap_or_default();
     for c in clients {
         route_errors(g, c.id, c.take_errors());
+    }
+    let tasks = states()
+        .lock()
+        .unwrap()
+        .get_mut(&(g as usize))
+        .map(|s| std::mem::take(&mut s.ready))
+        .unwrap_or_default();
+    let mut n = tasks.len();
+    for task in tasks {
+        task(g);
+        redjs::web::checkpoint(g);
     }
     let ids: Vec<_> = states()
         .lock()
@@ -1123,10 +1131,17 @@ unsafe fn request_device(g: *mut c_void, cf: *mut c_void) -> u64 {
         let queue = field(g, d.v, "defaultQueue")?;
         let queue_label = text(g, field(g, queue.v, "label")?.v, "")?;
         let client_limits = limits.clone();
+        let worker = states().lock().unwrap()[&(g as usize)].worker;
         Ok(async_op(
             g,
             vec![],
-            async move { a.request_device(features, limits).await },
+            async move {
+                if worker {
+                    a.request_own_device(features, limits).await
+                } else {
+                    a.request_device(features, limits).await
+                }
+            },
             move |g, context| {
                 let device = Val::new(
                     g,
@@ -1144,6 +1159,9 @@ unsafe fn request_device(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 unsafe fn make_device(g: *mut c_void, c: Arc<Client>) -> u64 {
     prune_clients(g);
+    if let Some(id) = redjs::context::id_of(g) {
+        c.context.watch(id);
+    }
     let o = Val::new(g, wrap(g, Kind::Device, Some(c.clone()), Resource::Device));
     let queue = Val::new(g, wrap(g, Kind::Queue, Some(c.clone()), Resource::Queue));
     define(g, o.v, "queue", queue.v, 1 | 2);
@@ -1513,8 +1531,13 @@ unsafe fn make_gpu_host_class(name: &str) -> capi::JSClassRef {
     capi::JSClassCreate(&d)
 }
 
-pub(crate) unsafe fn install(g: *mut c_void) {
-    states().lock().unwrap().entry(g as usize).or_default();
+pub(crate) unsafe fn install(g: *mut c_void, worker: bool) {
+    states()
+        .lock()
+        .unwrap()
+        .entry(g as usize)
+        .or_default()
+        .worker = worker;
     let global = glue::rjs_global(g);
     let array = Val::new(g, get(g, global, "Array"));
     let from = Val::new(g, get(g, array.v, "from"));
@@ -1578,16 +1601,19 @@ pub(crate) unsafe fn install(g: *mut c_void) {
             ("info", adapter_info),
         ],
     );
+    let mut device_methods = vec![
+        ("destroy", 0, destroy as HostFn),
+        ("pushErrorScope", 1, push_scope),
+        ("popErrorScope", 0, pop_scope),
+    ];
+    if !worker {
+        device_methods.push(("importExternalTexture", 1, video::import));
+    }
     class(
         g,
         Kind::Device,
         "GPUDevice",
-        &[
-            ("destroy", 0, destroy),
-            ("pushErrorScope", 1, push_scope),
-            ("popErrorScope", 0, pop_scope),
-            ("importExternalTexture", 1, video::import),
-        ],
+        &device_methods,
         &[
             ("features", device_features),
             ("limits", device_limits),
@@ -1607,7 +1633,9 @@ pub(crate) unsafe fn install(g: *mut c_void) {
     );
     glue::rjs_atom_free(g, a);
     class(g, Kind::Queue, "GPUQueue", &[], &[]);
-    video::install(g);
+    if !worker {
+        video::install(g);
+    }
     for (kind, name) in [
         (Kind::Features, "GPUSupportedFeatures"),
         (Kind::LanguageFeatures, "WGSLLanguageFeatures"),
@@ -1724,7 +1752,9 @@ pub(crate) unsafe fn install(g: *mut c_void) {
     texture::install(g);
     query::install(g);
     bundle::install(g);
-    canvas::install(g);
+    if !worker {
+        canvas::install(g);
+    }
     let nav = Val::new(g, get(g, global, "navigator"));
     let gpu = wrap(g, Kind::Gpu, None, Resource::Gpu);
     define(g, nav.v, "gpu", gpu, 1 | 2);

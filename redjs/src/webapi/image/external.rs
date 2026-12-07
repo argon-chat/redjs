@@ -116,6 +116,13 @@ pub unsafe fn external_pixels(g: *mut c_void, value: u64, depth: u8) -> Result<E
     }
     #[cfg(feature = "canvas")]
     {
+        if crate::webapi::is_worker_scope(g) {
+            return fail(
+                g,
+                "TypeError",
+                "Expected ImageBitmap or ImageData; a worker has no element or canvas sources",
+            );
+        }
         return super::super::canvas2d::external_pixels(g, value, depth);
     }
     #[cfg(not(feature = "canvas"))]

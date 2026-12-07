@@ -559,8 +559,8 @@ unsafe fn install_profile(
     if !worker {
         battery::install(g, et_proto);
     }
-    if let Some(ext) = gpu_ext::get().filter(|_| !worker) {
-        ext.install(g);
+    if let Some(ext) = gpu_ext::get() {
+        ext.install(g, worker);
     }
     #[cfg(feature = "audio")]
     if !worker {

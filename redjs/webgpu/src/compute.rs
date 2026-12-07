@@ -618,9 +618,10 @@ pub(super) unsafe fn binding(g: *mut c_void, value: u64, c: &Arc<Client>) -> Res
     let hosts: Vec<_> = {
         let s = states().lock().unwrap();
         let c = s[&(g as usize)].classes.as_ref().unwrap();
+        // A worker has no GPUExternalTexture class.
         [Kind::TextureView, Kind::Sampler, Kind::ExternalTexture]
             .iter()
-            .map(|k| c.hosts[k] as capi::JSClassRef)
+            .filter_map(|k| c.hosts.get(k).map(|&h| h as capi::JSClassRef))
             .collect()
     };
     let resource = hosts

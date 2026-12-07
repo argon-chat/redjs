@@ -4,6 +4,7 @@
 //! device through `GpuHost`; a JavaScript client's `destroy()` never destroys
 //! that physical device or replaces the embedder's error/loss callbacks.
 
+use redjs::context::ContextId;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +40,8 @@ pub struct Context {
     pub queue: Arc<wgpu::Queue>,
     pub adapter: Arc<wgpu::Adapter>,
     loss: Arc<Mutex<Option<DeviceLoss>>>,
+    // The JS contexts holding a client of this device, its children's included.
+    watchers: Arc<Mutex<Vec<ContextId>>>,
     // An independently negotiated device still belongs to its host generation.
     parent: Option<Arc<Context>>,
     pipeline_cache: crate::pipeline_cache::Slot,
@@ -58,6 +61,7 @@ impl Context {
             device,
             queue,
             loss: Arc::new(Mutex::new(None)),
+            watchers: Arc::default(),
             parent: None,
             _owner: None,
         }
@@ -78,12 +82,22 @@ impl Context {
     }
 
     pub fn notify_lost(&self, reason: &'static str, message: impl Into<String>) {
-        let mut loss = self.loss.lock().unwrap();
-        if loss.is_none() {
-            *loss = Some(DeviceLoss {
-                reason,
-                message: message.into(),
-            });
+        if record_loss(&self.loss, reason, message.into()) {
+            wake_watchers(&self.watchers);
+        }
+    }
+
+    /// JS context `id` holds a client of this device: its loss, or its parent's, wakes it.
+    pub(crate) fn watch(&self, id: ContextId) {
+        {
+            let mut watchers = self.watchers.lock().unwrap();
+            if !watchers.contains(&id) {
+                watchers.retain(|&w| redjs::context::is_live(w));
+                watchers.push(id);
+            }
+        }
+        if let Some(parent) = &self.parent {
+            parent.watch(id);
         }
     }
 
@@ -103,6 +117,24 @@ impl Context {
     /// Reads the device's pipeline cache from disk, once; off the JS thread.
     fn prepare_pipeline_cache(&self) {
         self.pipeline_cache.prepare(&self.adapter, &self.device);
+    }
+}
+
+/// The first loss sticks; true when this one was it.
+fn record_loss(loss: &Mutex<Option<DeviceLoss>>, reason: &'static str, message: String) -> bool {
+    let mut loss = loss.lock().unwrap();
+    if loss.is_some() {
+        return false;
+    }
+    *loss = Some(DeviceLoss { reason, message });
+    true
+}
+
+// A context's loop may be asleep: without this, a worker would see the loss only at its next pump.
+fn wake_watchers(watchers: &Mutex<Vec<ContextId>>) {
+    let ids = watchers.lock().unwrap().clone();
+    for id in ids.into_iter().filter(|&id| redjs::context::is_live(id)) {
+        redjs::web::wake(id);
     }
 }
 
@@ -228,6 +260,25 @@ impl Adapter {
         features: wgpu::Features,
         limits: wgpu::Limits,
     ) -> Result<Arc<Context>, String> {
+        self.request(features, limits, true).await
+    }
+
+    /// Never the shared context: a device of its own on this adapter, with its own queue, errors
+    /// and loss, still following the shared context's loss.
+    pub async fn request_own_device(
+        &self,
+        features: wgpu::Features,
+        limits: wgpu::Limits,
+    ) -> Result<Arc<Context>, String> {
+        self.request(features, limits, false).await
+    }
+
+    async fn request(
+        &self,
+        features: wgpu::Features,
+        limits: wgpu::Limits,
+        share: bool,
+    ) -> Result<Arc<Context>, String> {
         let available_features = self.features();
         if !available_features.contains(features) {
             return Err(format!(
@@ -257,7 +308,7 @@ impl Adapter {
         if limits.max_immediate_size > 0 {
             native_features |= wgpu::Features::IMMEDIATES;
         }
-        if let Some(context) = &self.shared {
+        if let Some(context) = self.shared.as_ref().filter(|_| share) {
             let physical = context.device.limits();
             let comparable = wgpu::Limits {
                 max_immediate_size: physical.max_immediate_size,
@@ -302,20 +353,17 @@ impl Adapter {
         let context = Arc::new(context);
         // This is our standalone device: there is no embedder callback to
         // replace. Shared-device hosts forward their own callback instead.
-        let loss = context.loss.clone();
+        let (loss, watchers) = (context.loss.clone(), context.watchers.clone());
         context
             .device
             .set_device_lost_callback(move |reason, message| {
-                let mut state = loss.lock().unwrap();
-                if state.is_none() {
-                    *state = Some(DeviceLoss {
-                        reason: if reason == wgpu::DeviceLostReason::Destroyed {
-                            "destroyed"
-                        } else {
-                            "unknown"
-                        },
-                        message,
-                    });
+                let reason = if reason == wgpu::DeviceLostReason::Destroyed {
+                    "destroyed"
+                } else {
+                    "unknown"
+                };
+                if record_loss(&loss, reason, message) {
+                    wake_watchers(&watchers);
                 }
             });
         Ok(context)

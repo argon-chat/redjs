@@ -60,6 +60,12 @@ It does not open a window or access an application profile.
   can connect HTML canvas through the native element entry points.
 - Canvas snapshots for 2D drawImage, ImageBitmap and PNG/JPEG/WebP export, with
   opaque/premultiplied alpha and RGBA/BGRA conversion.
+- Shader sets an embedder loads from its app's own files with `shader_set::load`: WGSL with
+  its reflected bind group and pipeline layouts, and precompiled SPIR-V, DXIL or metallib blobs
+  that a pipeline runs instead of the WGSL on a device with `PASSTHROUGH_SHADERS`, falling back
+  to the WGSL when the device refuses them. `createShaderModule` from JS takes WGSL only.
+- A Vulkan pipeline cache per device, kept between launches in the folder named with
+  `pipeline_cache::set_dir`.
 
 Bind groups retain their buffer/texture owners. Views retain their texture.
 Recorded commands retain these owners through command buffer submission, after
@@ -71,6 +77,33 @@ range edges use direct own properties; application prototype setters cannot
 swallow them. Promise workers carry Rust values, return through the VM pump,
 and reject delivery to a recycled `ContextId`. Context teardown destroys its
 logical clients; native finalizers do not invoke JavaScript.
+
+## Contexts and workers
+
+Every redjs context, a window's or a worker's, has its own WebGPU state on its own
+thread; only Rust values cross threads. A finished promise, an uncaptured error and a
+device loss wake the context they belong to, so a worker loop asleep in its idle wait
+delivers them at once. A loss wakes every context holding a client of that device or
+of a device made under it.
+
+A dedicated worker has `navigator.gpu` on its `WorkerNavigator`, with everything that
+needs no window: adapters and devices, error scopes, `uncapturederror` and `lost`,
+buffers and mapping, shader modules, compute and render pipelines, render passes to
+textures, bundles, query sets and shader sets (`shader_set::load` on the worker's
+context, typically from the embedder's worker init hook). A worker has no
+`GPUCanvasContext`, `GPUExternalTexture`, `VideoFrame` or `importExternalTexture`;
+its `copyExternalImageToTexture` takes `ImageBitmap` and `ImageData` and throws a
+`TypeError` for any other source.
+
+A worker's `requestDevice` always gets a wgpu device of its own on the adapter, never
+the host's shared context: its own queue, validation, error scopes and loss, as in a
+browser. With a host the adapter is still the host's, the device follows the host
+generation's loss, and a Vulkan device keeps its own pipeline cache. When the worker
+ends, its pending promises are dropped, its clients destroyed and its device released
+with its last object.
+
+`shader_set::set_log`'s function is called on the thread that hits the line: a window's
+or a worker's JS thread, or the pipeline-cache writer.
 
 ## Embedder-owned device
 
@@ -92,8 +125,9 @@ its logical device lost. It never calls `wgpu::Device::destroy()`. Cross-client
 resource use is rejected even when their physical device is identical.
 
 The adapter reports the standard optional features supported by the backend.
-Matching clients reuse the host device. Other feature and limit requests receive
-a dedicated wgpu device on that adapter, with its own shader and resource validation.
+Matching clients reuse the host device. Other feature and limit requests, and every
+request from a worker, receive a dedicated wgpu device on that adapter, with its own
+shader and resource validation.
 Both follow the renderer generation's loss. Create the shared device with
 `backend::shareable_capabilities(&adapter)` and `InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION`.
 Those include `PASSTHROUGH_SHADERS` and `PIPELINE_CACHE` where the adapter has them: shader
@@ -187,7 +221,7 @@ The conversion contract follows [WebGPU external-image copies](https://gpuweb.gi
   a native shared-texture import path with GPU conversion and atlas copies.
 - SharedArrayBuffer uploads (rejected until an atomic native copy path exists).
 - WebGPU CTS qualification and optional features that lack wgpu backing, including texture format tiers.
-- Slang/DXIL artifact loading; standard `createShaderModule` accepts WGSL only.
+- Shared and service workers; WebGPU runs in windows and dedicated workers.
 - Full WebIDL/error semantics: e.g. some lifecycle/capability failures currently
   throw a TypeError or InvalidStateError rather than producing an invalid object.
 
@@ -197,5 +231,5 @@ WebCodecs or every optional WebGPU feature. The SDK qualifies its image-editor
 path independently from the remaining video and activity work.
 
 The standard contract is [WebGPU](https://gpuweb.github.io/gpuweb/); the Rust
-backend is wgpu 30.0.2, matching the GPUI fork used by the embedder. GPU integration tests require a real adapter; they do not silently
+backend is wgpu 31, matching the GPUI fork used by the embedder. GPU integration tests require a real adapter; they do not silently
 pass against a noop backend.
