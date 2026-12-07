@@ -79,6 +79,7 @@ struct Teardown<'a> {
     handle: crate::agent::TerminationHandle,
     inside: &'a Arc<PortCore>,
     url: &'a ::url::Url,
+    info: &'a super::WorkerInfo,
 }
 
 impl Drop for Teardown<'_> {
@@ -89,6 +90,10 @@ impl Drop for Teardown<'_> {
             messaging::unbind(self.g, self.inside);
             scope::leave();
             crate::web::set_thread_pump_budget_us(None);
+            let (info, id) = (self.info, self.id);
+            if std::panic::catch_unwind(|| super::run_exit_hook(info, id)).is_err() {
+                eprintln!("[redjs] worker {}: the exit hook panicked", self.url);
+            }
             if crate::agent::destroy(self.g, Some(&self.handle)).is_err() {
                 eprintln!(
                     "[redjs] worker {}: its context could not be destroyed",
@@ -96,6 +101,23 @@ impl Drop for Teardown<'_> {
                 );
             }
         }
+    }
+}
+
+/// The VM's lock, let go however the scope ends, a panic included.
+struct Locked(*mut c_void);
+
+impl Locked {
+    unsafe fn take(g: *mut c_void) -> Locked {
+        glue::rjs_lock(g);
+        Locked(g)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // SAFETY: taken by `take` on this thread, on a context that outlives the guard.
+        unsafe { glue::rjs_unlock(self.0) };
     }
 }
 
@@ -139,6 +161,7 @@ unsafe fn run_worker(start: Start) {
         handle: handle.clone(),
         inside: &inside,
         url: &url,
+        info: &shared.info,
     };
     shared.publish(id, handle);
     #[cfg(test)]
@@ -166,11 +189,12 @@ unsafe fn run_worker(start: Start) {
             super::super::indexeddb::set_opaque_origin(g, true);
         }
         messaging::bind(g, glue::rjs_global(g), &inside);
+        // The embedder's install runs script, so it gets the lock the script does.
+        let locked = Locked::take(g);
         super::run_init_hook(&shared.info, g);
-        glue::rjs_lock(g);
         let started = start_script(&context, &bytes, &url, entry);
         crate::web::checkpoint(g);
-        glue::rjs_unlock(g);
+        drop(locked);
         if started {
             messaging::enable(&inside);
             event_loop(g, &shared, &waker);

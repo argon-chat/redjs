@@ -176,6 +176,11 @@ pub fn id_of(g: *mut c_void) -> Option<ContextId> {
         .map(|e| ContextId(e.id))
 }
 
+/// Whether context `id` still exists. False once it is released or destroyed; any thread.
+pub fn is_live(id: ContextId) -> bool {
+    table().lock().unwrap().values().any(|e| e.id == id.0)
+}
+
 /// `g` is going away (`redjs_context_release`): forget everything keyed by it.
 pub fn forget(g: *mut c_void) {
     let e = table().lock().unwrap().remove(&(g as usize));

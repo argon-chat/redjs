@@ -198,6 +198,17 @@ impl Context {
         }
     }
 
+    /// The context `g` is, for a host function that runs in it; nothing new is made.
+    ///
+    /// # Safety
+    /// `g` is a live context of the calling thread and outlives the value.
+    pub unsafe fn from_raw(g: *mut c_void) -> Context {
+        Context {
+            g,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
     pub fn raw(&self) -> *mut c_void {
         self.g
     }

@@ -139,6 +139,27 @@ fn run_init_hook(info: &WorkerInfo, g: *mut c_void) {
     }
 }
 
+type ExitHook = dyn Fn(&WorkerInfo, ContextId) + Send + Sync;
+
+static EXIT: OnceLock<Box<ExitHook>> = OnceLock::new();
+
+/// Sets, once per process, a hook called on each worker's thread with its context's id just before
+/// the context is destroyed. It runs whether or not the init hook ran, and must not run script.
+/// False if already set.
+pub fn set_worker_exit(hook: impl Fn(&WorkerInfo, ContextId) + Send + Sync + 'static) -> bool {
+    EXIT.set(Box::new(hook)).is_ok()
+}
+
+fn run_exit_hook(info: &WorkerInfo, id: ContextId) {
+    #[cfg(test)]
+    if let Some(hook) = tests::exit_hook_for(&info.name) {
+        return hook(info, id);
+    }
+    if let Some(hook) = EXIT.get() {
+        hook(info, id);
+    }
+}
+
 /// The workers whose thread has not ended, those waiting for one included. Any thread.
 pub fn live_workers() -> Vec<WorkerInfo> {
     let mut list: Vec<WorkerInfo> = registry()

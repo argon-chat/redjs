@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::{ImageProvider, InitHook, Shared, WorkerInfo};
+use super::{ExitHook, ImageProvider, InitHook, Shared, WorkerInfo};
 use crate::api::Context;
 use crate::webapi::messaging::tests::{bound_len, pump_until};
 use crate::webapi::testing::{ctx, ok, private_bytes, s};
@@ -17,6 +17,12 @@ type Hooks<K, V> = Mutex<HashMap<K, Arc<V>>>;
 
 fn init_hooks() -> &'static Hooks<u64, InitHook> {
     static H: OnceLock<Hooks<u64, InitHook>> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+/// Keyed by the worker's name, so a test reaches the workers its own workers create.
+fn exit_hooks() -> &'static Hooks<String, ExitHook> {
+    static H: OnceLock<Hooks<String, ExitHook>> = OnceLock::new();
     H.get_or_init(Default::default)
 }
 
@@ -49,6 +55,10 @@ fn install_failures() -> &'static Mutex<HashMap<u64, usize>> {
 
 pub(super) fn init_hook_for(parent: u64) -> Option<Arc<InitHook>> {
     init_hooks().lock().unwrap().get(&parent).cloned()
+}
+
+pub(super) fn exit_hook_for(name: &str) -> Option<Arc<ExitHook>> {
+    exit_hooks().lock().unwrap().get(name).cloned()
 }
 
 pub(super) fn image_provider_for(url: &str) -> Option<Arc<ImageProvider>> {
@@ -1152,6 +1162,178 @@ fn a_module_worker_from_a_url_reports_the_column_its_text_has() {
     );
     s(&c, "m.terminate(); n.terminate(); 0");
     settle(&c);
+}
+
+/// What the exit hook saw: per worker name, the context id and whether it was still live then.
+type Exits = Arc<Mutex<HashMap<String, Vec<(crate::context::ContextId, bool)>>>>;
+
+/// Hooks the exit of the workers with these names; undone when dropped.
+struct ExitWatch {
+    names: Vec<String>,
+    seen: Exits,
+}
+
+impl ExitWatch {
+    fn new(names: &[&str]) -> ExitWatch {
+        let seen: Exits = Default::default();
+        for name in names {
+            let seen = Arc::clone(&seen);
+            exit_hooks().lock().unwrap().insert(
+                name.to_string(),
+                Arc::new(move |info: &WorkerInfo, id| {
+                    seen.lock()
+                        .unwrap()
+                        .entry(info.name.clone())
+                        .or_default()
+                        .push((id, crate::context::is_live(id)));
+                }),
+            );
+        }
+        ExitWatch {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            seen,
+        }
+    }
+
+    /// Waits for the hook to have run for `name`; its id, which must have been live then.
+    fn exited(&self, name: &str) -> crate::context::ContextId {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(calls) = self.seen.lock().unwrap().get(name) {
+                assert_eq!(calls.len(), 1, "the exit hook ran once for {name}");
+                let (id, live) = calls[0];
+                assert!(live, "the context still existed in the exit hook");
+                return id;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "the exit hook never ran for {name}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Drop for ExitWatch {
+    fn drop(&mut self) {
+        let mut hooks = exit_hooks().lock().unwrap();
+        for name in &self.names {
+            hooks.remove(name);
+        }
+    }
+}
+
+/// Waits until context `id` is gone.
+fn gone(id: crate::context::ContextId) {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while crate::context::is_live(id) {
+        assert!(
+            std::time::Instant::now() < end,
+            "context {id:?} outlived its worker"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn the_exit_hook_runs_when_a_worker_is_terminated() {
+    let c = ctx();
+    let exits = ExitWatch::new(&["exit-terminated"]);
+    worker_from(&c, "postMessage('up');", "exit-terminated");
+    assert!(pump_until(&c, "got.length === 1", 5000));
+    assert!(exits.seen.lock().unwrap().is_empty());
+    s(&c, "w.terminate(); 0");
+    let id = exits.exited("exit-terminated");
+    assert_ne!(
+        id.0,
+        context_id(&c),
+        "the hook gets the worker's own context"
+    );
+    settle(&c);
+    gone(id);
+}
+
+#[test]
+fn the_exit_hook_runs_when_a_worker_closes_itself() {
+    let c = ctx();
+    let exits = ExitWatch::new(&["exit-closed"]);
+    worker_from(&c, "postMessage('up'); close();", "exit-closed");
+    let id = exits.exited("exit-closed");
+    settle(&c);
+    gone(id);
+    pump_for(&c, 20);
+    ok(&c, "got.length === 1 && errors.length === 0");
+}
+
+#[test]
+fn the_exit_hook_runs_for_a_worker_whose_parent_goes_away() {
+    let c = ctx();
+    let exits = ExitWatch::new(&["exit-outer", "exit-inner"]);
+    let inner = "postMessage('inner up');";
+    let outer = format!(
+        "const n = new Worker(URL.createObjectURL(new Blob([{inner:?}])), {{ name: 'exit-inner' }}); \
+         n.onmessage = e => postMessage(e.data);"
+    );
+    worker_from(&c, &outer, "exit-outer");
+    assert!(pump_until(&c, "got.length === 1", 5000));
+    s(&c, "w.terminate(); 0");
+    let outer = exits.exited("exit-outer");
+    let inner = exits.exited("exit-inner");
+    assert_ne!(outer, inner);
+    settle(&c);
+    gone(outer);
+    gone(inner);
+}
+
+#[test]
+fn the_exit_hook_runs_for_a_worker_stopped_before_its_init_hook() {
+    let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    let exits = ExitWatch::new(&["exit-early"]);
+    let inits = Arc::new(AtomicUsize::new(0));
+    let i = Arc::clone(&inits);
+    init_hooks().lock().unwrap().insert(
+        context_id(&c),
+        Arc::new(move |_: &WorkerInfo, _: *mut c_void| {
+            i.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    publish_hooks().lock().unwrap().insert(
+        context_id(&c),
+        Arc::new(|shared: &Shared| shared.terminate()),
+    );
+    worker_from(&c, "postMessage('ran');", "exit-early");
+    let id = exits.exited("exit-early");
+    settle(&c);
+    gone(id);
+    assert_eq!(inits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_init_hook_runs_javascript_in_the_worker_before_its_script() {
+    let c = ctx();
+    let _unhook = Unhook(context_id(&c));
+    init_hooks().lock().unwrap().insert(
+        context_id(&c),
+        Arc::new(|_: &WorkerInfo, g: *mut c_void| unsafe {
+            let src = "globalThis.fromHook = Promise.resolve([1, 2, 3].map((n) => n * 2).join());";
+            let url = "hook.js";
+            let mut out = 0u64;
+            let status = crate::glue::rjs_eval8(
+                g,
+                src.as_ptr(),
+                src.len(),
+                url.as_ptr(),
+                url.len(),
+                &mut out,
+            );
+            assert_eq!(status, 0, "the hook's script ran");
+        }),
+    );
+    worker_from(&c, "fromHook.then((v) => postMessage(v));", "hooked");
+    assert!(pump_until(&c, "got.length === 1", 5000));
+    ok(&c, "got[0] === '2,4,6' && errors.length === 0");
+    s(&c, "w.terminate(); 0");
 }
 
 #[test]
