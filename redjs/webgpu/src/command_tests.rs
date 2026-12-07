@@ -374,6 +374,38 @@ fn webgpu_async_pipelines_resolve_and_reject() {
 }
 
 #[test]
+fn webgpu_uncaptured_error_warns_once_unless_a_listener_cancels_it() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        run_gpu(
+            &c,
+            r#"
+      const lines = [];
+      const warn = console.warn;
+      console.warn = (...args) => lines.push(args.join(' '));
+      const bad = () => new Promise(resolve => {
+        d.addEventListener('uncapturederror', () => resolve(), {once: true});
+        d.createBuffer({size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.STORAGE});
+      });
+      await bad();
+      await bad();
+      const cancel = event => event.preventDefault();
+      d.addEventListener('uncapturederror', cancel);
+      const other = new Promise(resolve => d.addEventListener('uncapturederror', resolve, {once: true}));
+      d.createTexture({size: [0, 0], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING});
+      await other;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      console.warn = warn;
+      d.destroy();
+      return [lines.length, lines[0].startsWith('WebGPU: uncaptured validation error: ')].join();
+    "#
+        ),
+        "1,true"
+    );
+}
+
+#[test]
 fn webgpu_onuncapturederror_fires_for_uncaptured_validation_errors() {
     let _host = HostGuard::new();
     let c = ctx();

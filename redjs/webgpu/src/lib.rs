@@ -186,6 +186,7 @@ struct State {
     ready: VecDeque<Box<dyn FnOnce(*mut c_void) + Send>>,
     clients: HashMap<u64, ClientRef>,
     scopes: HashMap<u64, Vec<Scope>>,
+    warned: std::collections::HashSet<String>,
     /// A worker's: its devices are its own, and it has no canvas, video or element sources.
     worker: bool,
 }
@@ -474,10 +475,16 @@ unsafe fn route(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>, wake: b
             let first = ready.is_empty();
             ready.push_back(Box::new(move |g| unsafe {
                 if let Some(target) = device_target(g, id) {
+                    let line = format!("WebGPU: uncaptured {} error: {}", e.kind, e.message);
                     let error = Val::new(g, error_object(g, e));
                     let event = Val::new(
                         g,
-                        redjs::webapi::events::new_trusted_event(g, "uncapturederror"),
+                        redjs::webapi::events::new_trusted_event_with(
+                            g,
+                            "uncapturederror",
+                            false,
+                            true,
+                        ),
                     );
                     define(g, event.v, "error", error.v, 1 | 2);
                     let proto = states().lock().unwrap()[&(g as usize)]
@@ -490,7 +497,9 @@ unsafe fn route(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>, wake: b
                         event.v as usize as capi::JSObjectRef,
                         proto as usize as capi::JSValueRef,
                     );
-                    redjs::webapi::events::dispatch(g, target.v, event.v);
+                    if redjs::webapi::events::dispatch(g, target.v, event.v) {
+                        warn_uncaptured(g, line);
+                    }
                 }
             }));
             drop(ss);
@@ -504,6 +513,23 @@ unsafe fn route(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>, wake: b
         }
     }
 }
+/// How many different uncaptured errors a context prints; one that repeats each frame prints once.
+const WARNED_ERRORS: usize = 32;
+
+/// What a browser does with an uncaptured error no listener cancelled: a console warning.
+unsafe fn warn_uncaptured(g: *mut c_void, line: String) {
+    {
+        let mut ss = states().lock().unwrap();
+        let warned = &mut ss.get_mut(&(g as usize)).unwrap().warned;
+        if warned.len() >= WARNED_ERRORS || !warned.insert(line.clone()) {
+            return;
+        }
+    }
+    let console = Val::new(g, get(g, glue::rjs_global(g), "console"));
+    let warn = Val::new(g, get(g, console.v, "warn"));
+    let _ = call(g, warn.v, console.v, &[js_string(g, &line)]);
+}
+
 #[redjs::host_fn]
 unsafe fn gpu_error_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
