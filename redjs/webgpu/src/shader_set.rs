@@ -418,7 +418,12 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
                 stage("vertex", vertex);
                 stage("fragment", fragment);
             }
-            Some(SetPass::Kernel { entry_point, .. }) => stage("compute", entry_point),
+            Some(SetPass::Kernel { entry_point, .. }) => {
+                stage("compute", entry_point);
+                // Only on a kernel, so `"dispatchSize" in shader` tells a kernel apart.
+                let f = Val::new(g, make_fn(g, "dispatchSize", 1, dispatch_size));
+                define(g, out.v, "dispatchSize", f.v, 2);
+            }
             None => {}
         }
         Ok(out.v)
@@ -657,10 +662,7 @@ pub(super) unsafe fn install(g: *mut c_void) {
         g,
         Kind::ShaderSet,
         "LoadedShader",
-        &[
-            ("bindGroup", 2, bind_group),
-            ("dispatchSize", 1, dispatch_size),
-        ],
+        &[("bindGroup", 2, bind_group)],
         &[],
     );
     let a = atom(g, "LoadedShader");
