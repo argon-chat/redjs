@@ -81,10 +81,13 @@ logical clients; native finalizers do not invoke JavaScript.
 ## Contexts and workers
 
 Every redjs context, a window's or a worker's, has its own WebGPU state on its own
-thread; only Rust values cross threads. A finished promise, an uncaptured error and a
-device loss wake the context they belong to, so a worker loop asleep in its idle wait
-delivers them at once. A loss wakes every context holding a client of that device or
-of a device made under it.
+thread; only Rust values cross threads. A worker loop asleep in its idle wait is woken
+for what it has to deliver: a finished promise, an uncaptured error raised in a JS call,
+an error recorded outside one (a resource dropped by GC, a helper thread), and a device
+loss. A loss, native or forwarded with `notify_lost`, wakes every context holding a
+client of that device or of a device made under it. A window is woken the same way,
+except for errors recorded outside a JS call, which its next pump delivers. No context
+is woken for an error a pump routes and delivers itself.
 
 A dedicated worker has `navigator.gpu` on its `WorkerNavigator`, with everything that
 needs no window: adapters and devices, error scopes, `uncapturederror` and `lost`,
@@ -98,7 +101,9 @@ its `copyExternalImageToTexture` takes `ImageBitmap` and `ImageData` and throws 
 A worker's `requestDevice` always gets a wgpu device of its own on the adapter, never
 the host's shared context: its own queue, validation, error scopes and loss, as in a
 browser. With a host the adapter is still the host's, the device follows the host
-generation's loss, and a Vulkan device keeps its own pipeline cache. When the worker
+generation's loss, and a Vulkan device keeps its own pipeline cache. Once the host's
+shared device is lost, or the adapter is not the shared context's, a worker's
+`requestDevice` rejects like a window's. When the worker
 ends, its pending promises are dropped, its clients destroyed and its device released
 with its last object.
 

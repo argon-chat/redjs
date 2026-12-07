@@ -5,11 +5,23 @@ use std::ffi::c_void;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+/// The worker of a test. A test context is never released, so a failed test terminates its worker
+/// here, or the next test would wait for it.
+#[must_use]
+struct Running<'a>(&'a Context);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.eval("w.terminate()");
+        }
+    }
+}
+
 /// Starts a worker running `body` in an async function; what it posts lands in `got`, a failure as
 /// `{ error }`.
-fn spawn(c: &Context, body: &str) {
+fn spawn<'a>(c: &'a Context, body: &str) -> Running<'a> {
     install_test_shader_loader();
-    // A failed test's worker ends with its context, maybe after the next test started.
     let deadline = Instant::now() + Duration::from_secs(20);
     while worker_states() > 0 {
         assert!(
@@ -30,6 +42,7 @@ fn spawn(c: &Context, body: &str) {
              w.onerror = e => got.push({{ error: String(e.message) }}); 0"
         ),
     );
+    Running(c)
 }
 
 fn until(c: &Context, expr: &str, ms: u64) -> bool {
@@ -80,7 +93,7 @@ fn end(c: &Context) {
     }
 }
 
-fn devices(worker: bool, g: Option<*mut c_void>) -> Vec<Arc<backend::Context>> {
+fn clients(worker: bool, g: Option<*mut c_void>) -> Vec<Arc<backend::Client>> {
     crate::states()
         .lock()
         .unwrap()
@@ -90,9 +103,15 @@ fn devices(worker: bool, g: Option<*mut c_void>) -> Vec<Arc<backend::Context>> {
             st.clients
                 .values()
                 .filter_map(|r| r.client.upgrade())
-                .map(|c| c.context.clone())
                 .collect::<Vec<_>>()
         })
+        .collect()
+}
+
+fn devices(worker: bool, g: Option<*mut c_void>) -> Vec<Arc<backend::Context>> {
+    clients(worker, g)
+        .into_iter()
+        .map(|c| c.context.clone())
         .collect()
 }
 
@@ -103,6 +122,23 @@ fn worker_states() -> usize {
         .values()
         .filter(|st| st.worker)
         .count()
+}
+
+/// Promises of the worker's still waiting for native work.
+fn worker_promises() -> usize {
+    crate::states()
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|st| st.worker)
+        .map(|st| st.pending.len())
+        .sum()
+}
+
+/// Waits for the worker's `index`th message and how long it took from `start`.
+fn timed_reply(c: &Context, index: usize, start: Instant) -> (String, Duration) {
+    let reply = reply(c, index);
+    (reply, start.elapsed())
 }
 
 fn released(devices: &[Weak<backend::Context>]) -> bool {
@@ -167,7 +203,7 @@ fn install_test_shader_loader() {
 fn a_worker_runs_a_compute_shader_and_posts_the_result() {
     let _host = HostGuard::new();
     let c = ctx();
-    spawn(
+    let _worker = spawn(
         &c,
         &format!("{SETUP}\npostMessage((await computeValues(d, [0, 1, 2, 31, 65535])).join(','));"),
     );
@@ -179,7 +215,7 @@ fn a_worker_runs_a_compute_shader_and_posts_the_result() {
 fn a_worker_runs_a_loaded_shader_set() {
     let _host = HostGuard::new();
     let c = ctx();
-    spawn(
+    let _worker = spawn(
         &c,
         &format!(
             "{SETUP}
@@ -205,7 +241,7 @@ fn a_workers_device_is_its_own_on_the_hosts_adapter() {
     let host = HostGuard::new();
     let c = ctx();
     assert_eq!(run_gpu(&c, "globalThis.mainDevice = d; return 'ok';"), "ok");
-    spawn(
+    let _worker = spawn(
         &c,
         &format!("{SETUP}\nglobalThis.kept = d; postMessage('ready');"),
     );
@@ -225,25 +261,51 @@ fn a_workers_device_is_its_own_on_the_hosts_adapter() {
 fn terminating_a_worker_with_gpu_work_pending_releases_its_device() {
     let _host = HostGuard::new();
     let c = ctx();
-    spawn(
+    let _worker = spawn(
         &c,
         &format!(
             "{SETUP}
-            const b = d.createBuffer({{size: 4096, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST}});
-            const module = d.createShaderModule({{code: '@compute @workgroup_size(1) fn main() {{}}'}});
-            d.createComputePipelineAsync({{layout: 'auto', compute: {{module, entryPoint: 'main'}}}})
-              .then(() => postMessage('late'), () => {{}});
+            const n = d.createBuffer({{size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST}});
+            d.queue.writeBuffer(n, 0, new Uint32Array([1 << 25]));
+            const out = d.createBuffer({{size: 16384, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC}});
+            const read = d.createBuffer({{size: 16384, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST}});
+            const module = d.createShaderModule({{code: `
+              @group(0) @binding(0) var<storage, read> n: array<u32>;
+              @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+              @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {{
+                var x = id.x;
+                for (var i = 0u; i < n[0]; i++) {{ x = x * 1664525u + 1013904223u; }}
+                out[id.x] = x;
+              }}`}});
+            const pipeline = d.createComputePipeline({{layout: 'auto', compute: {{module, entryPoint: 'main'}}}});
+            const group = d.createBindGroup({{layout: pipeline.getBindGroupLayout(0), entries: [
+              {{binding: 0, resource: {{buffer: n}}}}, {{binding: 1, resource: {{buffer: out}}}}]}});
+            const e = d.createCommandEncoder();
+            const pass = e.beginComputePass();
+            pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.dispatchWorkgroups(64); pass.end();
+            e.copyBufferToBuffer(out, 0, read, 0, 16384);
+            d.queue.submit([e.finish()]);
+            read.mapAsync(GPUMapMode.READ).then(() => postMessage('late'), () => {{}});
             d.queue.onSubmittedWorkDone().then(() => postMessage('late'), () => {{}});
-            b.mapAsync(GPUMapMode.READ).then(() => postMessage('late'), () => {{}});
+            // Compiling may well finish before the terminate: only the GPU work is sure to be pending.
+            d.createComputePipelineAsync({{layout: 'auto', compute: {{module, entryPoint: 'main'}}}})
+              .then(() => postMessage('pipeline'), () => {{}});
             postMessage('pending');"
         ),
     );
     assert_eq!(reply(&c, 0), "pending");
+    let in_flight = worker_promises();
     let owned: Vec<_> = devices(true, None).iter().map(Arc::downgrade).collect();
-    assert_eq!(owned.len(), 1);
     end(&c);
+    assert!(
+        in_flight >= 2,
+        "the dispatch ended before the worker was terminated ({in_flight} promises waiting)"
+    );
+    assert_eq!(owned.len(), 1);
     assert_eq!(worker_states(), 0, "the worker's WebGPU state outlived it");
     assert!(released(&owned), "the worker's device outlived it");
+    until(&c, "false", 300);
+    assert_eq!(s(&c, "String(got.includes('late'))"), "false");
     assert_eq!(
         run_gpu(&c, "return (await computeValues(d, [5])).join(',');"),
         "38"
@@ -251,30 +313,114 @@ fn terminating_a_worker_with_gpu_work_pending_releases_its_device() {
 }
 
 #[test]
-fn a_worker_gets_uncaptured_errors_and_loss_without_waiting_for_its_loop() {
+fn a_worker_gets_an_uncaptured_error_without_waiting_for_its_loop() {
     let _host = HostGuard::new();
     let c = ctx();
-    spawn(
+    let _worker = spawn(
         &c,
         &format!(
             "{SETUP}
             const start = performance.now();
-            d.onuncapturederror = () => {{
-              postMessage(performance.now() - start);
-              const destroyed = performance.now();
-              d.lost.then(info => postMessage(info.reason + ':' + (performance.now() - destroyed)));
-              d.destroy();
-            }};
+            d.onuncapturederror = () => postMessage(performance.now() - start);
             d.createBuffer({{size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.MAP_WRITE}});"
         ),
     );
     let uncaptured: f64 = reply(&c, 0).parse().unwrap();
     assert!(uncaptured < 300.0, "uncapturederror took {uncaptured} ms");
-    let lost = reply(&c, 1);
-    let (reason, ms) = lost.split_once(':').unwrap();
-    assert_eq!(reason, "destroyed");
-    let ms: f64 = ms.parse().unwrap();
-    assert!(ms < 300.0, "device.lost took {ms} ms");
+    end(&c);
+}
+
+/// A worker that has its device and then goes idle, posting `lost:<reason>` and `error` as they come.
+fn idle_worker(c: &Context) -> Running<'_> {
+    let worker = spawn(
+        c,
+        &format!(
+            "{SETUP}
+            d.lost.then(info => postMessage('lost:' + info.reason));
+            d.onuncapturederror = () => postMessage('error');
+            postMessage('ready');"
+        ),
+    );
+    assert_eq!(reply(c, 0), "ready");
+    // Long enough for the worker's loop to be in its idle wait.
+    until(c, "false", 50);
+    worker
+}
+
+#[test]
+fn a_native_loss_of_a_workers_device_reaches_it_at_once() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let _worker = idle_worker(&c);
+    let own = devices(true, None).pop().unwrap();
+    let start = Instant::now();
+    own.device.destroy();
+    let _ = own.device.poll(wgpu::PollType::Poll);
+    drop(own);
+    let (lost, waited) = timed_reply(&c, 1, start);
+    assert_eq!(lost, "lost:destroyed");
+    assert!(
+        waited < Duration::from_millis(500),
+        "device.lost took {waited:?}"
+    );
+    end(&c);
+}
+
+#[test]
+fn an_error_recorded_off_the_js_thread_reaches_a_sleeping_worker_at_once() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let _worker = idle_worker(&c);
+    let client = clients(true, None).pop().unwrap();
+    let start = Instant::now();
+    client.record_error("validation", "an error a helper thread recorded");
+    drop(client);
+    let (error, waited) = timed_reply(&c, 1, start);
+    assert_eq!(error, "error");
+    assert!(
+        waited < Duration::from_millis(500),
+        "uncapturederror took {waited:?}"
+    );
+    end(&c);
+}
+
+#[test]
+fn a_drain_does_not_wake_its_window_for_what_it_delivers() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    assert_eq!(
+        run_gpu(
+            &c,
+            "globalThis.events = 0; d.onuncapturederror = () => events++; return 'ok';"
+        ),
+        "ok"
+    );
+    let client = clients(false, Some(c.raw())).pop().unwrap();
+    let waker = redjs::web::waker(redjs::context::id_of(c.raw()).unwrap());
+    while waker.wait(Duration::ZERO) {}
+    client.record_error("validation", "an error a helper thread recorded");
+    unsafe { pump(&c) };
+    assert_eq!(s(&c, "String(events)"), "1");
+    assert!(
+        !waker.wait(Duration::ZERO),
+        "the drain woke its window for an event it delivered itself"
+    );
+}
+
+#[test]
+fn a_worker_cannot_get_a_device_once_the_renderer_is_lost() {
+    let _host = HostGuard::new();
+    let renderer = renderer_device();
+    backend::set_host(Some(Arc::new(SharedHost(renderer.clone()))));
+    renderer.notify_lost("unknown", "the renderer's device was removed");
+    let c = ctx();
+    let _worker = spawn(
+        &c,
+        "const adapter = await navigator.gpu.requestAdapter();
+         try { await adapter.requestDevice(); postMessage('device'); }
+         catch (e) { postMessage(e.name); }",
+    );
+    assert_eq!(reply(&c, 0), "OperationError");
     end(&c);
 }
 
@@ -304,7 +450,7 @@ fn a_renderer_loss_reaches_a_sleeping_worker_at_once() {
     let renderer = renderer_device();
     backend::set_host(Some(Arc::new(SharedHost(renderer.clone()))));
     let c = ctx();
-    spawn(
+    let _worker = spawn(
         &c,
         &format!(
             "{SETUP}
@@ -330,7 +476,7 @@ fn a_renderer_loss_reaches_a_sleeping_worker_at_once() {
 fn a_worker_has_no_canvas_or_element_sources() {
     let _host = HostGuard::new();
     let c = ctx();
-    spawn(
+    let _worker = spawn(
         &c,
         &format!(
             "{SETUP}
@@ -395,12 +541,13 @@ fn worker_device_memory() {
     let mb = |b: usize, a: usize| (a as f64 - b as f64) / (1024.0 * 1024.0);
     for round in 0..2 {
         let before = private_bytes();
-        spawn(&c, "postMessage('ready');");
+        let plain_worker = spawn(&c, "postMessage('ready');");
         assert_eq!(reply(&c, 0), "ready");
         let plain = private_bytes();
         end(&c);
+        drop(plain_worker);
         let before_gpu = private_bytes();
-        spawn(
+        let _gpu_worker = spawn(
             &c,
             &format!("{SETUP}\npostMessage((await computeValues(d, [1])).join(','));"),
         );

@@ -308,18 +308,20 @@ impl Adapter {
         if limits.max_immediate_size > 0 {
             native_features |= wgpu::Features::IMMEDIATES;
         }
-        if let Some(context) = self.shared.as_ref().filter(|_| share) {
-            let physical = context.device.limits();
-            let comparable = wgpu::Limits {
-                max_immediate_size: physical.max_immediate_size,
-                ..limits.clone()
-            };
+        if let Some(context) = &self.shared {
             if context.adapter.as_ref() != self.raw.as_ref() {
                 return Err("Shared GPU context belongs to a different adapter".into());
             }
             if let Some(loss) = context.loss() {
                 return Err(format!("Shared GPU device is lost: {}", loss.message));
             }
+        }
+        if let Some(context) = self.shared.as_ref().filter(|_| share) {
+            let physical = context.device.limits();
+            let comparable = wgpu::Limits {
+                max_immediate_size: physical.max_immediate_size,
+                ..limits.clone()
+            };
             // A different feature set or limit gets its own wgpu validation
             // domain. This also gates WGSL extensions on the requesting device.
             let enabled = context.device.features();
@@ -428,6 +430,8 @@ pub struct Client {
     pub(crate) video_blits:
         Mutex<std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     errors: Mutex<Vec<GpuError>>,
+    // A window's pump runs every frame anyway; waking it per error would only cost frames.
+    wake_worker: OnceLock<ContextId>,
 }
 
 #[cfg(test)]
@@ -457,7 +461,13 @@ impl Client {
             resources: Mutex::new(Resources::default()),
             video_blits: Mutex::default(),
             errors: Mutex::new(Vec::new()),
+            wake_worker: OnceLock::new(),
         })
+    }
+
+    /// The client belongs to worker `id`: an error recorded outside a JS call wakes its loop.
+    pub(crate) fn wake_worker_on_error(&self, id: ContextId) {
+        let _ = self.wake_worker.set(id);
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -524,10 +534,17 @@ impl Client {
     }
 
     pub fn record_error(&self, kind: &'static str, message: impl Into<String>) {
-        self.errors.lock().unwrap().push(GpuError {
-            kind,
-            message: message.into(),
-        });
+        let first = {
+            let mut errors = self.errors.lock().unwrap();
+            errors.push(GpuError {
+                kind,
+                message: message.into(),
+            });
+            errors.len() == 1
+        };
+        if let Some(&id) = self.wake_worker.get().filter(|_| first) {
+            redjs::web::wake(id);
+        }
     }
 
     pub fn has_errors(&self) -> bool {

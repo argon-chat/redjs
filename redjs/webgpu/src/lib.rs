@@ -446,6 +446,10 @@ unsafe fn error_object(g: *mut c_void, e: backend::GpuError) -> u64 {
     o.v
 }
 unsafe fn route_errors(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>) {
+    route(g, id, errors, true);
+}
+/// `wake: false` inside a drain, which delivers what it routes itself.
+unsafe fn route(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>, wake: bool) {
     for e in errors {
         let uncaptured = {
             let mut ss = states().lock().unwrap();
@@ -492,7 +496,7 @@ unsafe fn route_errors(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>) 
             drop(ss);
             // A worker's loop sleeps until woken: an error raised after this pump's drain would
             // otherwise wait out its whole idle wait.
-            if first {
+            if first && wake {
                 if let Some(context) = redjs::context::id_of(g) {
                     redjs::web::wake(context);
                 }
@@ -707,7 +711,7 @@ unsafe fn drain(g: *mut c_void) -> usize {
         })
         .unwrap_or_default();
     for c in clients {
-        route_errors(g, c.id, c.take_errors());
+        route(g, c.id, c.take_errors(), false);
     }
     let tasks = states()
         .lock()
@@ -1161,6 +1165,9 @@ unsafe fn make_device(g: *mut c_void, c: Arc<Client>) -> u64 {
     prune_clients(g);
     if let Some(id) = redjs::context::id_of(g) {
         c.context.watch(id);
+        if states().lock().unwrap()[&(g as usize)].worker {
+            c.wake_worker_on_error(id);
+        }
     }
     let o = Val::new(g, wrap(g, Kind::Device, Some(c.clone()), Resource::Device));
     let queue = Val::new(g, wrap(g, Kind::Queue, Some(c.clone()), Resource::Queue));
