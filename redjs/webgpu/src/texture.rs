@@ -155,7 +155,6 @@ pub(super) unsafe fn parse_format(g: *mut c_void, v: u64) -> Result<wgpu::Textur
 enum_parser!(parse_dimension,wgpu::TextureDimension,"2d";"1d"=>wgpu::TextureDimension::D1,"2d"=>wgpu::TextureDimension::D2,"3d"=>wgpu::TextureDimension::D3);
 enum_parser!(parse_view_dimension,wgpu::TextureViewDimension,"2d";"1d"=>wgpu::TextureViewDimension::D1,"2d"=>wgpu::TextureViewDimension::D2,"2d-array"=>wgpu::TextureViewDimension::D2Array,"cube"=>wgpu::TextureViewDimension::Cube,"cube-array"=>wgpu::TextureViewDimension::CubeArray,"3d"=>wgpu::TextureViewDimension::D3);
 enum_parser!(parse_aspect,wgpu::TextureAspect,"all";"all"=>wgpu::TextureAspect::All,"depth-only"=>wgpu::TextureAspect::DepthOnly,"stencil-only"=>wgpu::TextureAspect::StencilOnly,"plane-0"=>wgpu::TextureAspect::Plane0,"plane-1"=>wgpu::TextureAspect::Plane1,"plane-2"=>wgpu::TextureAspect::Plane2);
-enum_parser!(parse_address,wgpu::AddressMode,"clamp-to-edge";"clamp-to-edge"=>wgpu::AddressMode::ClampToEdge,"repeat"=>wgpu::AddressMode::Repeat,"mirror-repeat"=>wgpu::AddressMode::MirrorRepeat);
 enum_parser!(parse_filter,wgpu::FilterMode,"nearest";"nearest"=>wgpu::FilterMode::Nearest,"linear"=>wgpu::FilterMode::Linear);
 enum_parser!(parse_mipmap,wgpu::MipmapFilterMode,"nearest";"nearest"=>wgpu::MipmapFilterMode::Nearest,"linear"=>wgpu::MipmapFilterMode::Linear);
 enum_parser!(parse_compare,wgpu::CompareFunction,"always";"never"=>wgpu::CompareFunction::Never,"less"=>wgpu::CompareFunction::Less,"equal"=>wgpu::CompareFunction::Equal,"less-equal"=>wgpu::CompareFunction::LessEqual,"greater"=>wgpu::CompareFunction::Greater,"not-equal"=>wgpu::CompareFunction::NotEqual,"greater-equal"=>wgpu::CompareFunction::GreaterEqual,"always"=>wgpu::CompareFunction::Always);
@@ -573,9 +572,59 @@ unsafe fn create_sampler(g: *mut c_void, cf: *mut c_void) -> u64 {
         let c = client(g, &h)?;
         let d = Val::new(g, cf_arg(cf, 0));
         let label = text(g, field(g, d.v, "label")?.v, "")?;
-        let address_mode_u = parse_address(g, field(g, d.v, "addressModeU")?.v)?;
-        let address_mode_v = parse_address(g, field(g, d.v, "addressModeV")?.v)?;
-        let address_mode_w = parse_address(g, field(g, d.v, "addressModeW")?.v)?;
+        let address = |name| -> Result<wgpu::AddressMode, ()> {
+            Ok(
+                match text(g, field(g, d.v, name)?.v, "clamp-to-edge")?.as_str() {
+                    "clamp-to-edge" => wgpu::AddressMode::ClampToEdge,
+                    "repeat" => wgpu::AddressMode::Repeat,
+                    "mirror-repeat" => wgpu::AddressMode::MirrorRepeat,
+                    "clamp-to-border"
+                        if c.features
+                            .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) =>
+                    {
+                        wgpu::AddressMode::ClampToBorder
+                    }
+                    _ => {
+                        invalid(g, "Invalid or unrequested GPUAddressMode")?;
+                        unreachable!()
+                    }
+                },
+            )
+        };
+        let address_mode_u = address("addressModeU")?;
+        let address_mode_v = address("addressModeV")?;
+        let address_mode_w = address("addressModeW")?;
+        let border = field(g, d.v, "borderColor")?;
+        let border_color = if border.v == UNDEF {
+            None
+        } else {
+            let (color, feature) = match text(g, border.v, "")?.as_str() {
+                "transparent-black" => (
+                    wgpu::SamplerBorderColor::TransparentBlack,
+                    wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+                ),
+                "opaque-black" => (
+                    wgpu::SamplerBorderColor::OpaqueBlack,
+                    wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+                ),
+                "opaque-white" => (
+                    wgpu::SamplerBorderColor::OpaqueWhite,
+                    wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+                ),
+                "zero" => (
+                    wgpu::SamplerBorderColor::Zero,
+                    wgpu::Features::ADDRESS_MODE_CLAMP_TO_ZERO,
+                ),
+                _ => {
+                    invalid(g, "Invalid GPUSamplerBorderColor")?;
+                    unreachable!()
+                }
+            };
+            if !c.features.contains(feature) {
+                invalid(g, "borderColor requires wgpu-address-mode-clamp-to-border, or wgpu-address-mode-clamp-to-zero for 'zero'")?;
+            }
+            Some(color)
+        };
         let mag_filter = parse_filter(g, field(g, d.v, "magFilter")?.v)?;
         let min_filter = parse_filter(g, field(g, d.v, "minFilter")?.v)?;
         let mipmap_filter = parse_mipmap(g, field(g, d.v, "mipmapFilter")?.v)?;
@@ -604,7 +653,7 @@ unsafe fn create_sampler(g: *mut c_void, cf: *mut c_void) -> u64 {
                 lod_max_clamp,
                 compare,
                 anisotropy_clamp,
-                border_color: None,
+                border_color,
             })
         });
         Ok(wrap_labeled(
@@ -697,7 +746,27 @@ struct RenderSpec {
     primitive: wgpu::PrimitiveState,
     depth_stencil: Option<wgpu::DepthStencilState>,
     multisample: wgpu::MultisampleState,
+    multiview_mask: Option<std::num::NonZeroU32>,
     plan: Option<passthrough::Plan>,
+}
+/// `multiviewMask`: the views a pass, pipeline or bundle renders, one bit per array layer.
+pub(super) unsafe fn multiview_mask(
+    g: *mut c_void,
+    descriptor: u64,
+    c: &Client,
+) -> Result<Option<std::num::NonZeroU32>, ()> {
+    let v = field(g, descriptor, "multiviewMask")?;
+    if v.v == UNDEF {
+        return Ok(None);
+    }
+    if !c.features.contains(wgpu::Features::MULTIVIEW) {
+        invalid(g, "multiviewMask requires wgpu-multiview")?;
+    }
+    let Some(mask) = std::num::NonZeroU32::new(uint(g, v.v, 0)?) else {
+        invalid(g, "multiviewMask must name at least one view")?;
+        unreachable!()
+    };
+    Ok(Some(mask))
 }
 impl RenderSpec {
     fn buffers(&self) -> Vec<Option<wgpu::VertexBufferLayout<'_>>> {
@@ -771,7 +840,7 @@ impl RenderSpec {
             depth_stencil: self.depth_stencil.clone(),
             multisample: self.multisample,
             fragment,
-            multiview_mask: None,
+            multiview_mask: self.multiview_mask,
             cache: context.pipeline_cache().map(|c| &c.cache),
         })
     }
@@ -1003,10 +1072,27 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
             front_face: parse_front(g, field(g, p.v, "frontFace")?.v)?,
             cull_mode,
             unclipped_depth: boolean(g, field(g, p.v, "unclippedDepth")?.v),
-            ..Default::default()
+            polygon_mode: match text(g, field(g, p.v, "polygonMode")?.v, "fill")?.as_str() {
+                "fill" => wgpu::PolygonMode::Fill,
+                "line" if c.features.contains(wgpu::Features::POLYGON_MODE_LINE) => {
+                    wgpu::PolygonMode::Line
+                }
+                _ => {
+                    invalid(g, "Invalid or unrequested GPUPrimitiveState.polygonMode")?;
+                    unreachable!()
+                }
+            },
+            conservative: boolean(g, field(g, p.v, "conservative")?.v),
         };
         if primitive.unclipped_depth && !c.features.contains(wgpu::Features::DEPTH_CLIP_CONTROL) {
             invalid(g, "unclippedDepth requires depth-clip-control")?;
+        }
+        if primitive.conservative
+            && !c
+                .features
+                .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION)
+        {
+            invalid(g, "conservative requires wgpu-conservative-rasterization")?;
         }
         let depth_stencil = depth_state(g, field(g, d.v, "depthStencil")?.v)?;
         if depth_stencil
@@ -1055,6 +1141,7 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
             primitive,
             depth_stencil,
             multisample,
+            multiview_mask: multiview_mask(g, d.v, &c)?,
             plan: None,
         };
         spec.plan = spec.plan(&c);
@@ -1156,6 +1243,7 @@ unsafe fn begin_render_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
         let label = text(g, field(g, d.v, "label")?.v, "")?;
         let occlusion = query::occlusion_set(g, d.v, &c)?;
         let timestamps = query::timestamp_writes(g, d.v, &c)?;
+        let multiview = multiview_mask(g, d.v, &c)?;
         let mut colors = Vec::new();
         for a in seq(g, required(g, d.v, "colorAttachments")?.v)? {
             if a.v == NULL {
@@ -1247,7 +1335,7 @@ unsafe fn begin_render_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
                         }
                     }),
                     occlusion_query_set: occlusion.as_ref().map(|set| &set.raw),
-                    multiview_mask: None,
+                    multiview_mask: multiview,
                 })
                 .forget_lifetime()
         })?;
@@ -1526,6 +1614,48 @@ unsafe fn pass_draw_indexed_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
         Ok(UNDEF)
     })
 }
+/// `multiDrawIndirectCount(indirectBuffer, indirectOffset, countBuffer, countOffset, maxCount)`.
+unsafe fn multi_draw_count(g: *mut c_void, cf: *mut c_void, indexed: bool) -> Result<u64, ()> {
+    let (c, pass) = pass_this(g, cf)?;
+    let (b, offset) = indirect_buffer(g, cf, &c)?;
+    let h = owned(g, cf_arg(cf, 2), Kind::Buffer, &c)?;
+    let Resource::Buffer(count) = h.resource else {
+        unreachable!()
+    };
+    let count_offset = num(g, cf_arg(cf, 3), 0)?;
+    let max = uint(g, cf_arg(cf, 4), 0)?;
+    retain_pass(
+        g,
+        &pass,
+        &[Resource::Buffer(b.clone()), Resource::Buffer(count.clone())],
+    )?;
+    with_pass(g, &c, &pass, |raw| {
+        if indexed {
+            raw.multi_draw_indexed_indirect_count(&b.raw, offset, &count.raw, count_offset, max)
+        } else {
+            raw.multi_draw_indirect_count(&b.raw, offset, &count.raw, count_offset, max)
+        }
+    })?;
+    Ok(UNDEF)
+}
+#[redjs::host_fn]
+unsafe fn pass_multi_draw_count(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || multi_draw_count(g, cf, false))
+}
+#[redjs::host_fn]
+unsafe fn pass_multi_draw_indexed_count(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || multi_draw_count(g, cf, true))
+}
+#[redjs::host_fn]
+unsafe fn pass_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let (c, pass) = pass_this(g, cf)?;
+        let (set, index) = query::timestamp_target(g, cf, &c)?;
+        retain_pass(g, &pass, &[Resource::QuerySet(set.clone())])?;
+        with_pass(g, &c, &pass, |raw| raw.write_timestamp(&set.raw, index))?;
+        Ok(UNDEF)
+    })
+}
 #[redjs::host_fn]
 unsafe fn pass_begin_occlusion(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
@@ -1756,6 +1886,36 @@ unsafe fn copy_texture_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
         Ok(UNDEF)
     })
 }
+/// `clearTexture(texture, range)` zeroes a subresource range, like wgpu's `clear_texture`.
+#[redjs::host_fn]
+unsafe fn clear_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let h = this(g, cf, Kind::Encoder)?;
+        let c = client(g, &h)?;
+        let Resource::Encoder(encoder) = h.resource else {
+            unreachable!()
+        };
+        let h = owned(g, cf_arg(cf, 0), Kind::Texture, &c)?;
+        let Resource::Texture(texture) = h.resource else {
+            unreachable!()
+        };
+        let r = Val::new(g, cf_arg(cf, 1));
+        let range = wgpu::ImageSubresourceRange {
+            aspect: parse_aspect(g, field(g, r.v, "aspect")?.v)?,
+            base_mip_level: uint(g, field(g, r.v, "baseMipLevel")?.v, 0)?,
+            mip_level_count: optional_u32(g, field(g, r.v, "mipLevelCount")?.v)?,
+            base_array_layer: uint(g, field(g, r.v, "baseArrayLayer")?.v, 0)?,
+            array_layer_count: optional_u32(g, field(g, r.v, "arrayLayerCount")?.v)?,
+        };
+        if texture.destroyed.load(Ordering::Acquire) {
+            validation(g, &c, "clearTexture on a destroyed texture");
+            return Ok(UNDEF);
+        }
+        compute::retain_encoder(&encoder, &[Resource::Texture(texture.clone())]);
+        compute::with_encoder(g, &c, &encoder, |e| e.clear_texture(&texture.raw, &range))?;
+        Ok(UNDEF)
+    })
+}
 #[redjs::host_fn]
 unsafe fn write_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
@@ -1834,6 +1994,13 @@ pub(super) unsafe fn install(g: *mut c_void) {
             ("setImmediates", 2, pass_immediates),
             ("drawIndirect", 2, pass_draw_indirect),
             ("drawIndexedIndirect", 2, pass_draw_indexed_indirect),
+            ("multiDrawIndirectCount", 5, pass_multi_draw_count),
+            (
+                "multiDrawIndexedIndirectCount",
+                5,
+                pass_multi_draw_indexed_count,
+            ),
+            ("writeTimestamp", 2, pass_write_timestamp),
             ("beginOcclusionQuery", 1, pass_begin_occlusion),
             ("endOcclusionQuery", 0, pass_end_occlusion),
             ("pushDebugGroup", 1, pass_push_debug_group),
@@ -1881,6 +2048,7 @@ pub(super) unsafe fn install(g: *mut c_void) {
         3,
         copy_texture_texture,
     );
+    method(g, Kind::Encoder, "clearTexture", 1, clear_texture);
     method(g, Kind::Queue, "writeTexture", 4, write_texture);
     method(
         g,

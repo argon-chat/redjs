@@ -204,6 +204,49 @@ unsafe fn resolve(g: *mut c_void, cf: *mut c_void) -> u64 {
     })
 }
 
+/// The `(querySet, queryIndex)` arguments of a `writeTimestamp`.
+pub(super) unsafe fn timestamp_target(
+    g: *mut c_void,
+    cf: *mut c_void,
+    c: &Arc<Client>,
+) -> Result<(Arc<QuerySet>, u32), ()> {
+    let h = owned(g, cf_arg(cf, 0), Kind::QuerySet, c)?;
+    let Resource::QuerySet(set) = h.resource else {
+        unreachable!()
+    };
+    Ok((set, uint(g, cf_arg(cf, 1), 0)?))
+}
+
+#[redjs::host_fn]
+unsafe fn encoder_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let h = this(g, cf, Kind::Encoder)?;
+        let c = client(g, &h)?;
+        let Resource::Encoder(encoder) = h.resource else {
+            unreachable!()
+        };
+        let (set, index) = timestamp_target(g, cf, &c)?;
+        compute::retain_encoder(&encoder, &[Resource::QuerySet(set.clone())]);
+        compute::with_encoder(g, &c, &encoder, |e| e.write_timestamp(&set.raw, index))?;
+        Ok(UNDEF)
+    })
+}
+
+#[redjs::host_fn]
+unsafe fn compute_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let h = this(g, cf, Kind::ComputePass)?;
+        let c = client(g, &h)?;
+        let Resource::ComputePass(pass) = h.resource else {
+            unreachable!()
+        };
+        let (set, index) = timestamp_target(g, cf, &c)?;
+        compute::retain_pass(&pass, &[Resource::QuerySet(set.clone())]);
+        compute::with_pass(g, &c, &pass, |p| p.write_timestamp(&set.raw, index))?;
+        Ok(UNDEF)
+    })
+}
+
 pub(super) unsafe fn install(g: *mut c_void) {
     class(
         g,
@@ -214,4 +257,18 @@ pub(super) unsafe fn install(g: *mut c_void) {
     );
     method(g, Kind::Device, "createQuerySet", 1, create);
     method(g, Kind::Encoder, "resolveQuerySet", 5, resolve);
+    method(
+        g,
+        Kind::Encoder,
+        "writeTimestamp",
+        2,
+        encoder_write_timestamp,
+    );
+    method(
+        g,
+        Kind::ComputePass,
+        "writeTimestamp",
+        2,
+        compute_write_timestamp,
+    );
 }

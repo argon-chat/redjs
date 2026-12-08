@@ -244,24 +244,27 @@ fn webgpu_shader_i16_int64_and_int64_atomics_compute() {
 }
 
 const FULLSCREEN: &str = r#"
-  globalThis.drawTo = async (device, code, {format = 'rgba8unorm', depth = null, before = null} = {}) => {
+  globalThis.drawTo = async (device, code, {format = 'rgba8unorm', depth = null, size = 4, primitive = undefined, buffers = [], draw = p => p.draw(3)} = {}) => {
     const module = device.createShaderModule({code});
-    const target = device.createTexture({size: [4, 4], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+    const target = device.createTexture({size: [size, size], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
     device.pushErrorScope('validation');
-    const pipeline = device.createRenderPipeline({layout: 'auto', vertex: {module}, fragment: {module, targets: [{format}]},
+    const pipeline = device.createRenderPipeline({layout: 'auto', vertex: {module, buffers}, fragment: {module, targets: [{format}]}, primitive,
       depthStencil: depth ? {format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less'} : undefined});
-    const depthTexture = depth && device.createTexture({size: [4, 4], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+    const depthTexture = depth && device.createTexture({size: [size, size], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT});
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}],
       depthStencilAttachment: depth ? {view: depthTexture.createView(), depthLoadOp: 'clear', depthClearValue: depth, depthStoreOp: 'store'} : undefined});
-    pass.setPipeline(pipeline); if (before) before(pass); pass.draw(3); pass.end();
+    pass.setPipeline(pipeline); draw(pass); pass.end();
     device.queue.submit([encoder.finish()]);
     const error = await device.popErrorScope();
     if (error) throw new Error(error.message + (await module.getCompilationInfo()).messages.map(m => m.message).join());
-    const out = device.createBuffer({size: 256 * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
-    const e = device.createCommandEncoder(); e.copyTextureToBuffer({texture: target}, {buffer: out, bytesPerRow: 256}, [4, 4]); device.queue.submit([e.finish()]);
-    const bytes = await readBuffer(out, 256 * 4, device);
-    return (x, y) => Array.from(bytes.slice(y * 256 + x * 4, y * 256 + x * 4 + 4)).join();
+    const out = device.createBuffer({size: 256 * size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+    const e = device.createCommandEncoder(); e.copyTextureToBuffer({texture: target}, {buffer: out, bytesPerRow: 256}, [size, size]); device.queue.submit([e.finish()]);
+    const bytes = await readBuffer(out, 256 * size, device);
+    const pixel = (x, y) => Array.from(bytes.slice(y * 256 + x * 4, y * 256 + x * 4 + 4)).join();
+    pixel.lit = 0;
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (bytes[y * 256 + x * 4 + 3]) pixel.lit++;
+    return pixel;
   };
   globalThis.triangle = `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     var p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)); return vec4f(p[i], 0.5, 1); }`;
@@ -422,4 +425,262 @@ fn webgpu_unrestricted_bytes_per_row_and_adapter_specific_formats() {
         assert!(*part == ran || part.ends_with(":unsupported"), "{result}");
     }
     eprintln!("copies and formats: {result}");
+}
+
+/// `result` is `;`-separated `name:value` parts; each is `expected` or `name:unsupported`.
+fn each_ran_or_skipped(test: &str, result: &str, expected: &[&str]) {
+    let parts: Vec<_> = result.split(';').collect();
+    assert_eq!(parts.len(), expected.len(), "{test}: {result}");
+    for (part, ran) in parts.iter().zip(expected) {
+        assert!(
+            part == ran || part.ends_with(":unsupported"),
+            "{test}: {result}"
+        );
+    }
+    eprintln!("{test}: {result}");
+}
+
+#[test]
+fn webgpu_polygon_mode_line_and_conservative_rasterization_change_coverage() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = drawing(
+        &c,
+        r#"
+      const shader = vertices => `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+          var p = array<vec2f, 3>(${vertices}); return vec4f(p[i], 0.5, 1); }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(1); }`;
+      const big = shader('vec2f(-0.75, -0.75), vec2f(0.75, -0.75), vec2f(-0.75, 0.75)');
+      const tiny = shader('vec2f(-0.24, 0.01), vec2f(-0.2, 0.01), vec2f(-0.24, 0.05)');
+      const pipeline = (primitive) => d.createRenderPipeline({layout: 'auto', primitive,
+        vertex: {module: d.createShaderModule({code: big})}, fragment: {module: d.createShaderModule({code: big}), targets: [{format: 'rgba8unorm'}]}});
+      const out = ['gated:' + (typeError(() => pipeline({polygonMode: 'line'})) && typeError(() => pipeline({conservative: true})))];
+      const lines = await featured('wgpu-polygon-mode-line');
+      if (lines) {
+        const filled = await drawTo(lines, big, {size: 32});
+        const outline = await drawTo(lines, big, {size: 32, primitive: {polygonMode: 'line'}});
+        out.push('line:' + [filled(10, 20), outline(10, 20), outline.lit > 0 && outline.lit < filled.lit].join('/'));
+        lines.destroy();
+      } else out.push('line:unsupported');
+      const conservative = await featured('wgpu-conservative-rasterization');
+      if (conservative) {
+        const plain = await drawTo(conservative, tiny, {size: 8});
+        const covered = await drawTo(conservative, tiny, {size: 8, primitive: {conservative: true}});
+        out.push('conservative:' + [plain.lit, covered(3, 3)].join('/'));
+        conservative.destroy();
+      } else out.push('conservative:unsupported');
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "rasterization",
+        &result,
+        &[
+            "gated:true",
+            "line:255,255,255,255/0,0,0,0/true",
+            "conservative:0/255,255,255,255",
+        ],
+    );
+}
+
+#[test]
+fn webgpu_clamp_to_border_samples_the_border_colour() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const out = ['gated:' + (typeError(() => d.createSampler({addressModeU: 'clamp-to-border'})) && typeError(() => d.createSampler({borderColor: 'opaque-white'})))];
+      const fd = await featured('wgpu-address-mode-clamp-to-border', 'wgpu-address-mode-clamp-to-zero');
+      if (!fd) return out.concat('border:unsupported').join(';');
+      const t = fd.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+      fd.queue.writeTexture({texture: t}, new Uint8Array([255, 0, 0, 255]), {bytesPerRow: 4}, [1, 1]);
+      const sample = async descriptor => {
+        const o = storage(fd, new Float32Array(4));
+        await dispatch(fd, `@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler;
+          @group(0) @binding(2) var<storage, read_write> o: vec4f;
+          @compute @workgroup_size(1) fn main() { o = textureSampleLevel(t, s, vec2f(2.5, 2.5), 0); }`,
+          [t.createView(), fd.createSampler(descriptor), {buffer: o}]);
+        return (await words(fd, o, Float32Array)).join(',');
+      };
+      const border = mode => ({addressModeU: mode, addressModeV: mode});
+      out.push('border:' + [await sample(border('clamp-to-edge')),
+        await sample({...border('clamp-to-border'), borderColor: 'opaque-white'}),
+        await sample({...border('clamp-to-border'), borderColor: 'zero'})].join('/'));
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "clamp-to-border",
+        &result,
+        &["gated:true", "border:1,0,0,1/1,1,1,1/0,0,0,0"],
+    );
+}
+
+#[test]
+fn webgpu_clear_texture_zeroes_the_given_range() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const fill = device => {
+        const t = device.createTexture({size: [1, 1, 2], format: 'r32uint', usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST});
+        device.queue.writeTexture({texture: t}, new Uint32Array([7, 9]), {bytesPerRow: 4, rowsPerImage: 1}, [1, 1, 2]);
+        return t;
+      };
+      const read = async (device, t) => {
+        const b = device.createBuffer({size: 512, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+        const e = device.createCommandEncoder(); e.copyTextureToBuffer({texture: t}, {buffer: b, bytesPerRow: 256, rowsPerImage: 1}, [1, 1, 2]); device.queue.submit([e.finish()]);
+        const w = await words(device, b); return [w[0], w[64]].join(',');
+      };
+      const refused = await scope(() => { const e = d.createCommandEncoder(); e.clearTexture(fill(d)); e.finish(); });
+      const out = ['gated:' + (refused instanceof GPUValidationError)];
+      const fd = await featured('wgpu-clear-texture');
+      if (!fd) return out.concat('clear:unsupported').join(';');
+      const layer = fill(fd), all = fill(fd);
+      const e = fd.createCommandEncoder(); e.clearTexture(layer, {baseArrayLayer: 1, arrayLayerCount: 1}); e.clearTexture(all); fd.queue.submit([e.finish()]);
+      out.push('clear:' + await read(fd, layer) + '/' + await read(fd, all));
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped("clearTexture", &result, &["gated:true", "clear:7,0/0,0"]);
+}
+
+#[test]
+fn webgpu_timestamps_written_inside_encoders_and_passes_are_ordered() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const resolve = async (device, set, count) => {
+        const resolved = device.createBuffer({size: 8 * count, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC});
+        const e = device.createCommandEncoder(); e.resolveQuerySet(set, 0, count, resolved, 0); device.queue.submit([e.finish()]);
+        return await words(device, resolved, BigUint64Array);
+      };
+      const out = [];
+      if (adapter.features.has('timestamp-query')) {
+        const plain = await adapter.requestDevice({requiredFeatures: ['timestamp-query']});
+        const set = plain.createQuerySet({type: 'timestamp', count: 1});
+        const refused = await scope(() => { const e = plain.createCommandEncoder(); e.writeTimestamp(set, 0); e.finish(); }, plain);
+        out.push('gated:' + (refused instanceof GPUValidationError));
+        plain.destroy();
+      } else out.push('gated:unsupported');
+      const fd = await featured('wgpu-timestamp-query-inside-encoders', 'wgpu-timestamp-query-inside-passes');
+      if (!fd) return out.concat('ordered:unsupported').join(';');
+      const set = fd.createQuerySet({type: 'timestamp', count: 4});
+      const target = fd.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+      const error = await scope(() => {
+        const e = fd.createCommandEncoder();
+        e.writeTimestamp(set, 0);
+        const c = e.beginComputePass(); c.writeTimestamp(set, 1); c.end();
+        const r = e.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store'}]}); r.writeTimestamp(set, 2); r.end();
+        e.writeTimestamp(set, 3);
+        fd.queue.submit([e.finish()]);
+      }, fd);
+      const t = await resolve(fd, set, 4);
+      out.push('ordered:' + (error ? error.message : t[0] > 0n && t.every((v, i) => i === 0 || v >= t[i - 1])));
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "timestamps inside",
+        &result,
+        &["gated:true", "ordered:true"],
+    );
+}
+
+#[test]
+fn webgpu_multi_draw_indirect_count_draws_what_the_count_buffer_says() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = drawing(
+        &c,
+        r#"
+      // Positions come from a vertex buffer: on DX12 vertex_index restarts at 0 in every counted draw.
+      const code = `@vertex fn vs(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.5, 1); }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(1); }`;
+      const layout = [{arrayStride: 8, attributes: [{shaderLocation: 0, offset: 0, format: 'float32x2'}]}];
+      const buffers = (device, count) => {
+        const usage = GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
+        const vertices = device.createBuffer({size: 48, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
+        device.queue.writeBuffer(vertices, 0, new Float32Array([-1, -1, 0, -1, -1, 1, 0, -1, 1, -1, 0, 1]));
+        const args = device.createBuffer({size: 40, usage}); device.queue.writeBuffer(args, 0, new Uint32Array([3, 1, 0, 0, 3, 1, 3, 0, 0, 0]));
+        const indexed = device.createBuffer({size: 40, usage}); device.queue.writeBuffer(indexed, 0, new Uint32Array([3, 1, 0, 0, 0, 3, 1, 3, 0, 0]));
+        const counter = device.createBuffer({size: 4, usage}); device.queue.writeBuffer(counter, 0, new Uint32Array([count]));
+        const index = device.createBuffer({size: 12, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST}); device.queue.writeBuffer(index, 0, new Uint16Array([0, 1, 2, 0, 0, 0]));
+        return {args, indexed, counter, index, vertices};
+      };
+      const plain = buffers(d, 2);
+      const refused = await scope(() => {
+        const module = d.createShaderModule({code});
+        const pipeline = d.createRenderPipeline({layout: 'auto', vertex: {module, buffers: layout}, fragment: {module, targets: [{format: 'rgba8unorm'}]}});
+        const t = d.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+        const e = d.createCommandEncoder();
+        const p = e.beginRenderPass({colorAttachments: [{view: t.createView(), loadOp: 'clear', storeOp: 'store'}]});
+        p.setPipeline(pipeline); p.setVertexBuffer(0, plain.vertices); p.multiDrawIndirectCount(plain.args, 0, plain.counter, 0, 2); p.end(); e.finish();
+      });
+      const out = ['gated:' + (refused instanceof GPUValidationError)];
+      const fd = await featured('wgpu-multi-draw-indirect-count');
+      if (!fd) return out.concat('count:unsupported').join(';');
+      const one = buffers(fd, 1), two = buffers(fd, 2);
+      const lit = async (b, draw) => (await drawTo(fd, code, {size: 8, buffers: layout, draw: p => { p.setVertexBuffer(0, b.vertices); draw(p); }})).lit;
+      const counted = await lit(one, p => p.multiDrawIndirectCount(one.args, 0, one.counter, 0, 2));
+      const capped = await lit(two, p => p.multiDrawIndirectCount(two.args, 0, two.counter, 0, 1));
+      const both = await lit(two, p => p.multiDrawIndirectCount(two.args, 0, two.counter, 0, 2));
+      const indexed = await lit(two, p => { p.setIndexBuffer(two.index, 'uint16'); p.multiDrawIndexedIndirectCount(two.indexed, 0, one.counter, 0, 2); });
+      out.push('count:' + [counted > 0, capped === counted, both > counted, indexed === counted].join('/'));
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "multiDrawIndirectCount",
+        &result,
+        &["gated:true", "count:true/true/true/true"],
+    );
+}
+
+#[test]
+fn webgpu_multiview_renders_each_selected_layer() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const out = ['gated:' + typeError(() => d.createRenderBundleEncoder({colorFormats: ['rgba8unorm'], multiviewMask: 3}))];
+      const fd = await featured('wgpu-multiview', 'wgpu-selective-multiview');
+      if (!fd) return out.concat('views:unsupported').join(';');
+      const module = fd.createShaderModule({code: `
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+          var p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)); return vec4f(p[i], 0.5, 1); }
+        @fragment fn fs(@builtin(view_index) v: u32) -> @location(0) vec4f { return vec4f(f32(v) * 0.2, 1, 0, 1); }`});
+      const render = async (mask) => {
+        const target = fd.createTexture({size: [1, 1, 3], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+        const error = await scope(() => {
+          const pipeline = fd.createRenderPipeline({layout: 'auto', multiviewMask: mask, vertex: {module}, fragment: {module, targets: [{format: 'rgba8unorm'}]}});
+          const e = fd.createCommandEncoder();
+          const p = e.beginRenderPass({multiviewMask: mask, colorAttachments: [{view: target.createView({dimension: '2d-array'}), loadOp: 'clear', storeOp: 'store'}]});
+          p.setPipeline(pipeline); p.draw(3); p.end(); fd.queue.submit([e.finish()]);
+        }, fd);
+        if (error) return error.message;
+        const b = fd.createBuffer({size: 768, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+        const e = fd.createCommandEncoder(); e.copyTextureToBuffer({texture: target}, {buffer: b, bytesPerRow: 256, rowsPerImage: 1}, [1, 1, 3]); fd.queue.submit([e.finish()]);
+        const bytes = await readBuffer(b, 768, fd);
+        return [0, 1, 2].map(l => bytes[l * 256] + ':' + bytes[l * 256 + 1]).join(' ');
+      };
+      out.push('views:' + await render(3) + '/' + await render(4));
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "multiview",
+        &result,
+        &["gated:true", "views:0:255 51:255 0:0/0:0 0:0 102:255"],
+    );
 }

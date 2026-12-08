@@ -166,7 +166,12 @@ pub(super) unsafe fn with_encoder<T>(
     }))
 }
 
-unsafe fn with_pass<T>(
+pub(super) fn retain_pass(pass: &Arc<Mutex<ComputePass>>, resources: &[Resource]) {
+    let owner = pass.lock().unwrap().owner.clone();
+    retain_encoder(&owner, resources);
+}
+
+pub(super) unsafe fn with_pass<T>(
     g: *mut c_void,
     c: &Arc<Client>,
     pass: &Arc<Mutex<ComputePass>>,

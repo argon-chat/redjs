@@ -19,6 +19,7 @@ pub(super) struct Encoder {
     color_formats: Vec<Option<wgpu::TextureFormat>>,
     depth_stencil: Option<wgpu::RenderBundleDepthStencil>,
     sample_count: u32,
+    multiview: Option<std::num::NonZeroU32>,
     commands: Vec<Command>,
     resources: Vec<Resource>,
     // wgpu bundles carry no debug groups; their balance is still validated.
@@ -66,6 +67,7 @@ unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
             })
         };
         let sample_count = uint(g, field(g, d.v, "sampleCount")?.v, 1)?;
+        let multiview = texture::multiview_mask(g, d.v, &c)?;
         if color_formats.len() > c.limits.max_color_attachments as usize {
             validation(
                 g,
@@ -81,6 +83,7 @@ unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
                 color_formats,
                 depth_stencil,
                 sample_count,
+                multiview,
                 commands: Vec::new(),
                 resources: Vec::new(),
                 debug_depth: 0,
@@ -322,13 +325,23 @@ unsafe fn finish(g: *mut c_void, cf: *mut c_void) -> u64 {
         let (c, e) = encoder_this(g, cf)?;
         let d = Val::new(g, cf_arg(cf, 0));
         let label = text(g, field(g, d.v, "label")?.v, "")?;
-        let (formats, depth_stencil, sample_count, commands, resources, balanced, finished) = {
+        let (
+            formats,
+            depth_stencil,
+            sample_count,
+            multiview,
+            commands,
+            resources,
+            balanced,
+            finished,
+        ) = {
             let mut e = e.lock().unwrap();
             let finished = std::mem::replace(&mut e.finished, true);
             (
                 std::mem::take(&mut e.color_formats),
                 e.depth_stencil.clone(),
                 e.sample_count,
+                e.multiview,
                 std::mem::take(&mut e.commands),
                 std::mem::take(&mut e.resources),
                 !e.unbalanced && e.debug_depth == 0,
@@ -353,7 +366,7 @@ unsafe fn finish(g: *mut c_void, cf: *mut c_void) -> u64 {
                     color_formats: &formats,
                     depth_stencil,
                     sample_count,
-                    multiview: None,
+                    multiview,
                 },
             );
             for command in &commands {

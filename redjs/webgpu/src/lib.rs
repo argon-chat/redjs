@@ -1008,6 +1008,35 @@ const WEB_FEATURES: &[(&str, Features)] = &[
         "wgpu-mappable-primary-buffers",
         Features::MAPPABLE_PRIMARY_BUFFERS,
     ),
+    ("immediates", Features::IMMEDIATES),
+    ("wgpu-polygon-mode-line", Features::POLYGON_MODE_LINE),
+    (
+        "wgpu-conservative-rasterization",
+        Features::CONSERVATIVE_RASTERIZATION,
+    ),
+    (
+        "wgpu-address-mode-clamp-to-border",
+        Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+    ),
+    (
+        "wgpu-address-mode-clamp-to-zero",
+        Features::ADDRESS_MODE_CLAMP_TO_ZERO,
+    ),
+    ("wgpu-clear-texture", Features::CLEAR_TEXTURE),
+    (
+        "wgpu-timestamp-query-inside-encoders",
+        Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+    ),
+    (
+        "wgpu-timestamp-query-inside-passes",
+        Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+    ),
+    (
+        "wgpu-multi-draw-indirect-count",
+        Features::MULTI_DRAW_INDIRECT_COUNT,
+    ),
+    ("wgpu-multiview", Features::MULTIVIEW),
+    ("wgpu-selective-multiview", Features::SELECTIVE_MULTIVIEW),
 ];
 /// Features a requested one needs, granted with it.
 const IMPLIED_FEATURES: &[(Features, Features)] = &[
@@ -1031,7 +1060,47 @@ const IMPLIED_FEATURES: &[(Features, Features)] = &[
         Features::SHADER_INT64_ATOMIC_ALL_OPS,
         Features::SHADER_INT64.union(Features::SHADER_INT64_ATOMIC_MIN_MAX),
     ),
+    (
+        Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        Features::TIMESTAMP_QUERY,
+    ),
+    (
+        Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        Features::TIMESTAMP_QUERY,
+    ),
+    (Features::SELECTIVE_MULTIVIEW, Features::MULTIVIEW),
+    (
+        Features::ADDRESS_MODE_CLAMP_TO_ZERO,
+        Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+    ),
 ];
+/// The native limits a feature is useless without: a device with the feature gets the adapter's.
+fn raise_native_limits(limits: &mut wgpu::Limits, features: Features, adapter: &wgpu::Limits) {
+    if features.contains(Features::MULTIVIEW) {
+        limits.max_multiview_view_count = adapter.max_multiview_view_count;
+    }
+    if features.intersects(
+        Features::TEXTURE_BINDING_ARRAY
+            | Features::STORAGE_RESOURCE_BINDING_ARRAY
+            | Features::ACCELERATION_STRUCTURE_BINDING_ARRAY,
+    ) {
+        limits.max_binding_array_elements_per_shader_stage =
+            adapter.max_binding_array_elements_per_shader_stage;
+        limits.max_binding_array_sampler_elements_per_shader_stage =
+            adapter.max_binding_array_sampler_elements_per_shader_stage;
+    }
+    if features.contains(Features::ACCELERATION_STRUCTURE_BINDING_ARRAY) {
+        limits.max_binding_array_acceleration_structure_elements_per_shader_stage =
+            adapter.max_binding_array_acceleration_structure_elements_per_shader_stage;
+    }
+    if features.contains(Features::EXPERIMENTAL_RAY_QUERY) {
+        limits.max_blas_primitive_count = adapter.max_blas_primitive_count;
+        limits.max_blas_geometry_count = adapter.max_blas_geometry_count;
+        limits.max_tlas_instance_count = adapter.max_tlas_instance_count;
+        limits.max_acceleration_structures_per_shader_stage =
+            adapter.max_acceleration_structures_per_shader_stage;
+    }
+}
 #[redjs::host_fn]
 unsafe fn adapter_features(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
@@ -1093,6 +1162,16 @@ unsafe fn limits_object(g: *mut c_void, l: &wgpu::Limits) -> u64 {
     let o = Val::new(g, plain(g, Kind::Limits));
     macro_rules! write {($($js:ident=>$rust:ident),*)=>{$(define(g,o.v,stringify!($js),enc_f64(l.$rust as f64),1|2);)*};}
     limits_fields!(write);
+    write! {
+        maxMultiviewViewCount => max_multiview_view_count,
+        maxBindingArrayElementsPerShaderStage => max_binding_array_elements_per_shader_stage,
+        maxBindingArraySamplerElementsPerShaderStage => max_binding_array_sampler_elements_per_shader_stage,
+        maxBindingArrayAccelerationStructureElementsPerShaderStage => max_binding_array_acceleration_structure_elements_per_shader_stage,
+        maxBlasPrimitiveCount => max_blas_primitive_count,
+        maxBlasGeometryCount => max_blas_geometry_count,
+        maxTlasInstanceCount => max_tlas_instance_count,
+        maxAccelerationStructuresPerShaderStage => max_acceleration_structures_per_shader_stage
+    }
     o.v
 }
 #[redjs::host_fn]
@@ -1220,6 +1299,7 @@ unsafe fn request_device(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         macro_rules! read {($($js:ident=>$rust:ident),*)=>{$(let v=field(g,l.v,stringify!($js))?;if v.v!=UNDEF {limits.$rust=num(g,v.v,0)?.try_into().map_err(|_|{throw_type_error(g,"WebGPU limit out of range");})?;})*};}
         limits_fields!(read);
+        raise_native_limits(&mut limits, features, &adapter_limits);
         if available.contains(Features::CORE_FEATURES_AND_LIMITS) {
             features |= Features::CORE_FEATURES_AND_LIMITS;
         }
