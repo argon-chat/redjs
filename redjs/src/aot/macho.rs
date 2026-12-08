@@ -168,7 +168,24 @@ fn anchor_is_data(trie: &[u8]) -> Option<()> {
     }
 }
 
-pub(super) fn preflight(path: &Path) -> io::Result<()> {
+/// The bytes the segments of validated `commands` take in memory.
+fn vm_span(mut commands: &[u8], count: u32) -> Option<u64> {
+    let mut end = 0;
+    for _ in 0..count {
+        let length = word(commands, 4)? as usize;
+        let command = commands.get(..length)?;
+        commands = &commands[length..];
+        if word(command, 0)? == 0x19 {
+            let at = u64::from_le_bytes(command.get(24..32)?.try_into().ok()?);
+            let size = u64::from_le_bytes(command.get(32..40)?.try_into().ok()?);
+            end = end.max(at.checked_add(size)?);
+        }
+    }
+    Some(end)
+}
+
+/// Checks a container before dyld sees it; the bytes it takes in memory.
+pub(super) fn preflight(path: &Path) -> io::Result<u64> {
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(invalid());
@@ -196,7 +213,8 @@ pub(super) fn preflight(path: &Path) -> io::Result<()> {
     file.seek(SeekFrom::Start(u64::from(exports)))?;
     let mut trie = vec![0; size as usize];
     file.read_exact(&mut trie)?;
-    anchor_is_data(&trie).ok_or_else(invalid)
+    anchor_is_data(&trie).ok_or_else(invalid)?;
+    vm_span(&commands, count).ok_or_else(invalid)
 }
 
 #[cfg(test)]

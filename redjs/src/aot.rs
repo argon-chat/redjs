@@ -134,6 +134,12 @@ unsafe extern "C" {
     fn rjs_aot_forget_context(context: *mut c_void);
     #[cfg(target_os = "macos")]
     fn rjs_aot_macho_image_at(anchor: *const c_void, bytes: *mut *const u8) -> usize;
+    #[cfg(target_os = "macos")]
+    fn rjs_aot_macho_reserve_room(size: usize) -> bool;
+    #[cfg(target_os = "macos")]
+    fn rjs_aot_macho_open_room() -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    fn rjs_aot_macho_close_room(room: *mut c_void);
 }
 
 #[derive(Debug)]
@@ -427,6 +433,7 @@ pub unsafe fn map_macho_image(path: &Path) -> std::io::Result<&'static [u8]> {
     macho::preflight(&absolute)?;
     let path = CString::new(absolute.as_os_str().as_bytes())
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
+    let room = unsafe { rjs_aot_macho_open_room() };
     // SAFETY: The caller trusts the library and the path is absolute and null-terminated.
     let handle = unsafe {
         libc::dlopen(
@@ -434,6 +441,7 @@ pub unsafe fn map_macho_image(path: &Path) -> std::io::Result<&'static [u8]> {
             libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_FIRST,
         )
     };
+    unsafe { rjs_aot_macho_close_room(room) };
     if handle.is_null() {
         // SAFETY: dlerror returns a thread-local, null-terminated diagnostic until another call.
         let error = unsafe { libc::dlerror() };
@@ -463,6 +471,20 @@ pub unsafe fn map_macho_image(path: &Path) -> std::io::Result<&'static [u8]> {
     }
     // SAFETY: The native loader checked the mapped ranges and this reference is never closed.
     Ok(unsafe { std::slice::from_raw_parts(bytes, length) })
+}
+
+/// Reserves room for the image dylibs at `paths`, which this thread maps next with
+/// [`map_macho_image`], the first image's before the others: dyld then puts them together, where
+/// [`admit_further_images`] can take the further images. False when there is nothing to reserve.
+#[cfg(target_os = "macos")]
+pub fn reserve_macho_room(paths: &[&Path]) -> bool {
+    // dyld maps a whole library file for a moment before it maps the library itself.
+    let size: u64 = paths
+        .iter()
+        .filter_map(|path| macho::preflight(&path.canonicalize().ok()?).ok())
+        .map(|span| span.saturating_mul(2))
+        .fold(0, u64::saturating_add);
+    size > 0 && usize::try_from(size).is_ok_and(|size| unsafe { rjs_aot_macho_reserve_room(size) })
 }
 
 /// Read-only diagnostics for the image on this VM thread; no initialization.

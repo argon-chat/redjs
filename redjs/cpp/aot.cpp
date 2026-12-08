@@ -47,6 +47,8 @@
 #if defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_prot.h>
 #include <pthread.h>
 #include <signal.h>
@@ -422,6 +424,71 @@ bool pinModule(const uint8_t* base)
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(base), &module)
         && reinterpret_cast<const uint8_t*>(module) == base;
 }
+void releaseReservation(uint8_t* start, size_t)
+{
+    VirtualFree(start, 0, MEM_RELEASE);
+}
+#elif defined(__APPLE__)
+const uint8_t* moduleBaseOf(const void* address)
+{
+    Dl_info info;
+    if (!dladdr(address, &info))
+        return nullptr;
+    return static_cast<const uint8_t*>(info.dli_fbase);
+}
+// From the header to the end of the last segment. None for a library of the shared cache, whose
+// segments lie apart.
+std::span<const uint8_t> machOSpan(const uint8_t* base)
+{
+    const auto* header = reinterpret_cast<const mach_header_64*>(base);
+    if (!header || header->magic != MH_MAGIC_64 || (header->flags & MH_DYLIB_IN_CACHE))
+        return { };
+    uint64_t low = UINT64_MAX;
+    uint64_t high = 0;
+    uint64_t text = UINT64_MAX;
+    const auto* at = reinterpret_cast<const uint8_t*>(header + 1);
+    for (uint32_t index = 0; index < header->ncmds; ++index) {
+        const auto* command = reinterpret_cast<const load_command*>(at);
+        if (command->cmd == LC_SEGMENT_64) {
+            const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+            // __PAGEZERO maps nothing.
+            if (segment->vmsize && (segment->initprot || segment->maxprot)) {
+                low = std::min(low, segment->vmaddr);
+                high = std::max(high, segment->vmaddr + segment->vmsize);
+                if (!segment->fileoff && segment->filesize)
+                    text = segment->vmaddr;
+            }
+        }
+        at += command->cmdsize;
+    }
+    if (text == UINT64_MAX || low != text || high <= low)
+        return { };
+    return { base, static_cast<size_t>(high - low) };
+}
+std::span<const uint8_t> moduleSpanOf(const uint8_t* address)
+{
+    auto span = machOSpan(moduleBaseOf(address));
+    if (span.empty() || address < span.data() || static_cast<size_t>(address - span.data()) >= span.size())
+        return { };
+    return span;
+}
+bool pinModule(const uint8_t* base)
+{
+    Dl_info info;
+    if (!dladdr(base, &info) || info.dli_fbase != base || !info.dli_fname)
+        return false;
+    if (reinterpret_cast<const mach_header_64*>(base)->filetype == MH_EXECUTE)
+        return true;
+    // A reference that is never closed, on a library that cannot be unloaded anyway.
+    void* handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE);
+    return handle && moduleBaseOf(base) == base;
+}
+void releaseReservation(uint8_t* start, size_t size)
+{
+    mach_vm_deallocate(mach_task_self(), reinterpret_cast<mach_vm_address_t>(start), size);
+}
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
 // What lies between two modules that are to share the range.
 struct Gap {
     std::vector<uint8_t*> reserved;
@@ -429,12 +496,14 @@ struct Gap {
     std::vector<const uint8_t*> foreignModules;
     void release()
     {
-        for (auto* start : reserved)
-            VirtualFree(start, 0, MEM_RELEASE);
+        for (size_t index = 0; index < reserved.size(); ++index)
+            releaseReservation(reserved[index], reservedSizes[index]);
         reserved.clear();
         reservedSizes.clear();
     }
 };
+#endif
+#if defined(_WIN32)
 // [from, to) holds only modules the loader tracks and free space, which is reserved. `known` are the
 // modules already in the range; the others found are listed in `gap` to be pinned.
 bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, const std::vector<const uint8_t*>& known, Gap& gap)
@@ -472,9 +541,84 @@ bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, const std::vector<
     }
     return true;
 }
+#elif defined(__APPLE__)
+bool reserve(const uint8_t* at, const uint8_t* end, Gap& into)
+{
+    mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(at);
+    if (mach_vm_map(mach_task_self(), &address, static_cast<mach_vm_size_t>(end - at), 0, VM_FLAGS_FIXED,
+            MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE) != KERN_SUCCESS)
+        return false;
+    into.reserved.push_back(const_cast<uint8_t*>(at));
+    into.reservedSizes.push_back(static_cast<size_t>(end - at));
+    return true;
+}
+// Walks [from, to): `free` gets each free range, `mapped` each mapped region at the cursor and says
+// where to go on. Either stops the walk with false or null.
+template<typename Free, typename Mapped>
+bool walk(const uint8_t* from, const uint8_t* to, Free free, Mapped mapped)
+{
+    for (const uint8_t* at = from; at < to;) {
+        mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(at);
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        // The region at `at`, or the first one above it.
+        bool found = mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+            reinterpret_cast<vm_region_info_t>(&info), &count, &object) == KERN_SUCCESS;
+        const uint8_t* start = found ? reinterpret_cast<const uint8_t*>(address) : to;
+        if (start > at) {
+            const uint8_t* end = std::min(start, to);
+            if (!free(at, end))
+                return false;
+            at = end;
+            continue;
+        }
+        const uint8_t* next = mapped(at, reinterpret_cast<const uint8_t*>(address + size));
+        if (!next || next <= at)
+            return false;
+        at = next;
+    }
+    return true;
+}
+// Room for all the image dylibs of the process, reserved before dyld maps the first of them, so that
+// they lie together; what dyld has not taken of it stays reserved here.
+thread_local std::span<const uint8_t> room;
+thread_local Gap roomLeft;
+bool holdsOnlyModules(const uint8_t* from, const uint8_t* to, const std::vector<const uint8_t*>& known, Gap& gap)
+{
+    return walk(from, to, [&](const uint8_t* at, const uint8_t* end) { return reserve(at, end, gap); },
+        [&](const uint8_t* at, const uint8_t*) -> const uint8_t* {
+            for (size_t index = 0; index < roomLeft.reserved.size(); ++index) {
+                const uint8_t* piece = roomLeft.reserved[index];
+                if (at >= piece && at < piece + roomLeft.reservedSizes[index])
+                    return piece + roomLeft.reservedSizes[index];
+            }
+            // Mapped memory is only allowed as part of a module dyld tracks.
+            auto module = moduleSpanOf(at);
+            if (module.empty())
+                return nullptr;
+            const uint8_t* base = module.data();
+            if (std::find(known.begin(), known.end(), base) == known.end()
+                && std::find(gap.foreignModules.begin(), gap.foreignModules.end(), base) == gap.foreignModules.end())
+                gap.foreignModules.push_back(base);
+            return base + module.size();
+        });
+}
 #endif
 
 #if defined(_WIN32) || defined(__APPLE__)
+// Compiled code reaches its fault sites through these signals, on every thread that runs an image.
+void unblockAccessFaults()
+{
+#if defined(__APPLE__)
+    sigset_t accessFaults;
+    sigemptyset(&accessFaults);
+    sigaddset(&accessFaults, SIGSEGV);
+    sigaddset(&accessFaults, SIGBUS);
+    pthread_sigmask(SIG_UNBLOCK, &accessFaults, nullptr);
+#endif
+}
 AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const std::array<uint8_t, 16>& identity, bool further)
 {
     using AOT::Wire::ImageVerdict;
@@ -482,6 +626,7 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
     Locker locker { lock };
     if (const auto* image = AOT::Image::find(bytes)) {
         AOT::Image::setCurrentOfThread(image);
+        unblockAccessFaults();
         return ImageVerdict::Accepted;
     }
     if (further && (bytes.data() < storageOfImages.data() || bytes.size() > storageOfImages.size()
@@ -524,13 +669,7 @@ AOT::Wire::ImageVerdict useImageInModule(std::span<const uint8_t> bytes, const s
 #else
     UNUSED_PARAM(image);
 #endif
-#if defined(__APPLE__)
-    sigset_t accessFaults;
-    sigemptyset(&accessFaults);
-    sigaddset(&accessFaults, SIGSEGV);
-    sigaddset(&accessFaults, SIGBUS);
-    pthread_sigmask(SIG_UNBLOCK, &accessFaults, nullptr);
-#endif
+    unblockAccessFaults();
     activateSignalHandlersFor(Signal::AccessFault);
     return ImageVerdict::Accepted;
 }
@@ -681,7 +820,7 @@ extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, con
 {
     for (size_t index = 0; index < count; ++index)
         admitted[index] = 0;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     if (!imageActive || contextWasCreated.load(std::memory_order_acquire) || !storageOfImages.empty() || !initialImageView)
         return 0;
     auto first = moduleSpanOf(static_cast<const uint8_t*>(initialImageView));
@@ -738,6 +877,20 @@ extern "C" size_t rjs_aot_admit_further_images(const uint8_t* const* images, con
         admitted[index] = 1;
         ++admittedCount;
     }
+#if defined(__APPLE__)
+    // What is left of the room between the admitted modules stays reserved with the range.
+    for (size_t index = 0; index < roomLeft.reserved.size(); ++index) {
+        uint8_t* piece = roomLeft.reserved[index];
+        size_t size = roomLeft.reservedSizes[index];
+        if (piece >= low && piece + size <= high) {
+            ++report.regionsReserved;
+            report.bytesReserved += size;
+        } else
+            releaseReservation(piece, size);
+    }
+    roomLeft = { };
+    room = { };
+#endif
     {
         std::lock_guard guard(lastAdmissionLock);
         lastAdmission = report;
@@ -765,12 +918,58 @@ extern "C" void rjs_aot_admission_report(size_t* foreignModulesPinned, size_t* r
     *bytesReserved = report.bytesReserved;
 }
 
+#if defined(__APPLE__)
+// Reserves `size` bytes of room for the image dylibs the thread maps next, before the first of them.
+extern "C" bool rjs_aot_macho_reserve_room(size_t size)
+{
+    if (!room.empty() || !storageOfImages.empty() || !size)
+        return false;
+    mach_vm_address_t address = 0;
+    size_t page = WTF::pageSize();
+    size = (size + page - 1) / page * page;
+    if (mach_vm_map(mach_task_self(), &address, size, 0, VM_FLAGS_ANYWHERE, MEMORY_OBJECT_NULL, 0, false,
+            VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE) != KERN_SUCCESS)
+        return false;
+    room = { reinterpret_cast<const uint8_t*>(address), size };
+    roomLeft.reserved = { reinterpret_cast<uint8_t*>(address) };
+    roomLeft.reservedSizes = { size };
+    return true;
+}
+
+// For one dlopen, until rjs_aot_macho_close_room: dyld maps a library into the lowest free range
+// that holds it, so every free range below the room is taken and the room is freed.
+extern "C" void* rjs_aot_macho_open_room()
+{
+    if (room.empty() || !storageOfImages.empty())
+        return nullptr;
+    auto below = std::make_unique<Gap>();
+    walk(nullptr, room.data(), [&](const uint8_t* at, const uint8_t* end) {
+        reserve(at, end, *below);
+        return true;
+    }, [](const uint8_t*, const uint8_t* end) { return end; });
+    roomLeft.release();
+    return below.release();
+}
+
+extern "C" void rjs_aot_macho_close_room(void* handle)
+{
+    std::unique_ptr<Gap> below(static_cast<Gap*>(handle));
+    if (!below)
+        return;
+    walk(room.data(), room.data() + room.size(), [](const uint8_t* at, const uint8_t* end) {
+        reserve(at, end, roomLeft);
+        return true;
+    }, [](const uint8_t*, const uint8_t* end) { return end; });
+    below->release();
+}
+#endif
+
 // One of the admitted images, for the calling thread: the contexts this thread makes afterwards
 // run it, and those of other threads keep theirs.
 extern "C" uint32_t rjs_aot_load_further_on_thread(const uint8_t* bytes, size_t length, const uint8_t* identity)
 {
     using AOT::Wire::ImageVerdict;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     auto profile = initializedMemoryProfile.load(std::memory_order_acquire);
     if (profile == noMemoryProfile || compilerInitialized.load(std::memory_order_acquire) || imageActive)
         return static_cast<uint32_t>(ImageVerdict::OptionsConflict);
