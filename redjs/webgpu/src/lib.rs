@@ -964,6 +964,73 @@ const WEB_FEATURES: &[(&str, Features)] = &[
         "texture-component-swizzle",
         Features::TEXTURE_COMPONENT_SWIZZLE,
     ),
+    (
+        "wgpu-texture-format-16-bit-norm",
+        Features::TEXTURE_FORMAT_16BIT_NORM,
+    ),
+    ("wgpu-texture-format-nv12", Features::TEXTURE_FORMAT_NV12),
+    ("wgpu-texture-format-p010", Features::TEXTURE_FORMAT_P010),
+    (
+        "wgpu-texture-adapter-specific-format-features",
+        Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+    ),
+    ("wgpu-texture-atomic", Features::TEXTURE_ATOMIC),
+    ("wgpu-texture-int64-atomic", Features::TEXTURE_INT64_ATOMIC),
+    ("wgpu-shader-i16", Features::SHADER_I16),
+    ("wgpu-shader-int64", Features::SHADER_INT64),
+    (
+        "wgpu-shader-int64-atomic-min-max",
+        Features::SHADER_INT64_ATOMIC_MIN_MAX,
+    ),
+    (
+        "wgpu-shader-int64-atomic-all-ops",
+        Features::SHADER_INT64_ATOMIC_ALL_OPS,
+    ),
+    ("wgpu-shader-barycentrics", Features::SHADER_BARYCENTRICS),
+    ("wgpu-shader-per-vertex", Features::SHADER_PER_VERTEX),
+    (
+        "wgpu-shader-early-depth-test",
+        Features::SHADER_EARLY_DEPTH_TEST,
+    ),
+    (
+        "wgpu-memory-decoration-coherent",
+        Features::MEMORY_DECORATION_COHERENT,
+    ),
+    (
+        "wgpu-unrestricted-bytes-per-row",
+        Features::UNRESTRICTED_BYTES_PER_ROW,
+    ),
+    (
+        "wgpu-vertex-writable-storage",
+        Features::VERTEX_WRITABLE_STORAGE,
+    ),
+    (
+        "wgpu-mappable-primary-buffers",
+        Features::MAPPABLE_PRIMARY_BUFFERS,
+    ),
+];
+/// Features a requested one needs, granted with it.
+const IMPLIED_FEATURES: &[(Features, Features)] = &[
+    (
+        Features::TEXTURE_COMPRESSION_BC_SLICED_3D,
+        Features::TEXTURE_COMPRESSION_BC,
+    ),
+    (
+        Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D,
+        Features::TEXTURE_COMPRESSION_ASTC,
+    ),
+    (
+        Features::TEXTURE_INT64_ATOMIC,
+        Features::TEXTURE_ATOMIC.union(Features::SHADER_INT64),
+    ),
+    (
+        Features::SHADER_INT64_ATOMIC_MIN_MAX,
+        Features::SHADER_INT64,
+    ),
+    (
+        Features::SHADER_INT64_ATOMIC_ALL_OPS,
+        Features::SHADER_INT64.union(Features::SHADER_INT64_ATOMIC_MIN_MAX),
+    ),
 ];
 #[redjs::host_fn]
 unsafe fn adapter_features(g: *mut c_void, cf: *mut c_void) -> u64 {
@@ -1140,11 +1207,10 @@ unsafe fn request_device(g: *mut c_void, cf: *mut c_void) -> u64 {
             };
             features |= flag;
         }
-        if features.contains(Features::TEXTURE_COMPRESSION_BC_SLICED_3D) {
-            features |= Features::TEXTURE_COMPRESSION_BC;
-        }
-        if features.contains(Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D) {
-            features |= Features::TEXTURE_COMPRESSION_ASTC;
+        for &(feature, implied) in IMPLIED_FEATURES {
+            if features.contains(feature) {
+                features |= implied & available;
+            }
         }
         let l = field(g, d.v, "requiredLimits")?;
         let adapter_limits = a.limits();

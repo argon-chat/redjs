@@ -1029,3 +1029,6 @@ mod poll_tests;
 
 #[path = "worker_tests.rs"]
 mod worker_tests;
+
+#[path = "native_feature_tests.rs"]
+mod native_feature_tests;

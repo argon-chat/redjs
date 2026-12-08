@@ -403,7 +403,7 @@ unsafe fn required(g: *mut c_void, object: u64, name: &str) -> Result<Val, ()> {
     Ok(value)
 }
 
-unsafe fn binding_type(g: *mut c_void, entry: u64) -> Result<wgpu::BindingType, ()> {
+unsafe fn binding_type(g: *mut c_void, entry: u64, c: &Client) -> Result<wgpu::BindingType, ()> {
     let buffer = field(g, entry, "buffer")?;
     let sampler = field(g, entry, "sampler")?;
     let texture = field(g, entry, "texture")?;
@@ -473,6 +473,9 @@ unsafe fn binding_type(g: *mut c_void, entry: u64) -> Result<wgpu::BindingType, 
         "write-only" => wgpu::StorageTextureAccess::WriteOnly,
         "read-only" => wgpu::StorageTextureAccess::ReadOnly,
         "read-write" => wgpu::StorageTextureAccess::ReadWrite,
+        "atomic" if c.features.contains(wgpu::Features::TEXTURE_ATOMIC) => {
+            wgpu::StorageTextureAccess::Atomic
+        }
         _ => {
             invalid(g, "Invalid GPUStorageTextureAccess")?;
             unreachable!()
@@ -512,7 +515,7 @@ unsafe fn create_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility,
-                ty: binding_type(g, entry.v)?,
+                ty: binding_type(g, entry.v, &c)?,
                 count: None,
             });
         }

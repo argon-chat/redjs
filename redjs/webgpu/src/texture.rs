@@ -65,6 +65,8 @@ macro_rules! formats {
         "rg32uint"=>Rg32Uint,"rg32sint"=>Rg32Sint,"rg32float"=>Rg32Float,
         "rgba16uint"=>Rgba16Uint,"rgba16sint"=>Rgba16Sint,"rgba16float"=>Rgba16Float,
         "rgba32uint"=>Rgba32Uint,"rgba32sint"=>Rgba32Sint,"rgba32float"=>Rgba32Float,
+        "r16unorm"=>R16Unorm,"r16snorm"=>R16Snorm,"rg16unorm"=>Rg16Unorm,"rg16snorm"=>Rg16Snorm,"rgba16unorm"=>Rgba16Unorm,"rgba16snorm"=>Rgba16Snorm,
+        "r64uint"=>R64Uint,"nv12"=>NV12,"p010"=>P010,
         "stencil8"=>Stencil8,"depth16unorm"=>Depth16Unorm,"depth24plus"=>Depth24Plus,"depth24plus-stencil8"=>Depth24PlusStencil8,"depth32float"=>Depth32Float,"depth32float-stencil8"=>Depth32FloatStencil8,
         "bc1-rgba-unorm"=>Bc1RgbaUnorm,
         "bc1-rgba-unorm-srgb"=>Bc1RgbaUnormSrgb,
@@ -135,12 +137,24 @@ unsafe fn named_format(g: *mut c_void, name: &str) -> Result<wgpu::TextureFormat
     })
 }
 
+/// What `format` allows on this device: the adapter's own capabilities when
+/// `wgpu-texture-adapter-specific-format-features` is enabled, else the WebGPU guarantees.
+fn format_features(c: &Client, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
+    if c.features
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        c.context.adapter.get_texture_format_features(format)
+    } else {
+        format.guaranteed_format_features(c.features)
+    }
+}
+
 pub(super) unsafe fn parse_format(g: *mut c_void, v: u64) -> Result<wgpu::TextureFormat, ()> {
     named_format(g, &text(g, v, "")?)
 }
 enum_parser!(parse_dimension,wgpu::TextureDimension,"2d";"1d"=>wgpu::TextureDimension::D1,"2d"=>wgpu::TextureDimension::D2,"3d"=>wgpu::TextureDimension::D3);
 enum_parser!(parse_view_dimension,wgpu::TextureViewDimension,"2d";"1d"=>wgpu::TextureViewDimension::D1,"2d"=>wgpu::TextureViewDimension::D2,"2d-array"=>wgpu::TextureViewDimension::D2Array,"cube"=>wgpu::TextureViewDimension::Cube,"cube-array"=>wgpu::TextureViewDimension::CubeArray,"3d"=>wgpu::TextureViewDimension::D3);
-enum_parser!(parse_aspect,wgpu::TextureAspect,"all";"all"=>wgpu::TextureAspect::All,"depth-only"=>wgpu::TextureAspect::DepthOnly,"stencil-only"=>wgpu::TextureAspect::StencilOnly);
+enum_parser!(parse_aspect,wgpu::TextureAspect,"all";"all"=>wgpu::TextureAspect::All,"depth-only"=>wgpu::TextureAspect::DepthOnly,"stencil-only"=>wgpu::TextureAspect::StencilOnly,"plane-0"=>wgpu::TextureAspect::Plane0,"plane-1"=>wgpu::TextureAspect::Plane1,"plane-2"=>wgpu::TextureAspect::Plane2);
 enum_parser!(parse_address,wgpu::AddressMode,"clamp-to-edge";"clamp-to-edge"=>wgpu::AddressMode::ClampToEdge,"repeat"=>wgpu::AddressMode::Repeat,"mirror-repeat"=>wgpu::AddressMode::MirrorRepeat);
 enum_parser!(parse_filter,wgpu::FilterMode,"nearest";"nearest"=>wgpu::FilterMode::Nearest,"linear"=>wgpu::FilterMode::Linear);
 enum_parser!(parse_mipmap,wgpu::MipmapFilterMode,"nearest";"nearest"=>wgpu::MipmapFilterMode::Nearest,"linear"=>wgpu::MipmapFilterMode::Linear);
@@ -351,7 +365,7 @@ unsafe fn create_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
                 "GPUTexture format requires a feature not enabled on this device",
             )?;
         }
-        let guaranteed = format.guaranteed_format_features(c.features);
+        let guaranteed = format_features(&c, format);
         if !guaranteed.allowed_usages.contains(usage) {
             invalid(g, "GPUTexture usage is not allowed for this format")?;
         }
@@ -1008,7 +1022,7 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
             alpha_to_coverage_enabled: boolean(g, field(g, ms.v, "alphaToCoverageEnabled")?.v),
         };
         for target in targets.iter().flatten() {
-            let caps = target.format.guaranteed_format_features(c.features);
+            let caps = format_features(&c, target.format);
             if !caps
                 .allowed_usages
                 .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)

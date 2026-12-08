@@ -245,7 +245,10 @@ impl Adapter {
             // WebGPU resolves timestamps in nanoseconds; an unnormalized
             // device period cannot honour that.
             Some(c) if c.queue.get_timestamp_period() != 1.0 => {
-                self.raw.features() - wgpu::Features::TIMESTAMP_QUERY
+                self.raw.features()
+                    - wgpu::Features::TIMESTAMP_QUERY
+                    - wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                    - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             }
             _ => self.raw.features(),
         }
