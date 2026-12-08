@@ -174,13 +174,32 @@ pub fn set_standalone_backends(backends: Option<wgpu::Backends>) {
 pub struct Dx12Shaders {
     /// A `dxcompiler.dll` to compile WGSL with, instead of the one wgpu looks for beside the exe.
     pub dxc: Option<String>,
-    /// Without a DXC, run at shader model 6 all the same ([`BLOB_SHADER_MODEL`]), so its
+    /// Without a DXC, run at this shader model all the same (capped by the device), so its
     /// features are offered and precompiled DXIL runs; WGSL compiled at run time then fails.
-    pub shader_model_6: bool,
+    pub shader_model: Option<wgpu::DxcShaderModel>,
 }
 
-/// The shader model of the DXIL in shader sets, as redslangc builds it.
-pub const BLOB_SHADER_MODEL: wgpu::DxcShaderModel = wgpu::DxcShaderModel::V6_0;
+/// The shader models a host may force, by the name sk.config.json gives them.
+pub const SHADER_MODELS: [(&str, wgpu::DxcShaderModel); 10] = [
+    ("6.0", wgpu::DxcShaderModel::V6_0),
+    ("6.1", wgpu::DxcShaderModel::V6_1),
+    ("6.2", wgpu::DxcShaderModel::V6_2),
+    ("6.3", wgpu::DxcShaderModel::V6_3),
+    ("6.4", wgpu::DxcShaderModel::V6_4),
+    ("6.5", wgpu::DxcShaderModel::V6_5),
+    ("6.6", wgpu::DxcShaderModel::V6_6),
+    ("6.7", wgpu::DxcShaderModel::V6_7),
+    ("6.8", wgpu::DxcShaderModel::V6_8),
+    ("6.9", wgpu::DxcShaderModel::V6_9),
+];
+
+/// The [`SHADER_MODELS`] entry named `name`.
+pub fn shader_model(name: &str) -> Option<wgpu::DxcShaderModel> {
+    SHADER_MODELS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, model)| model)
+}
 
 fn dx12_slot() -> &'static RwLock<Dx12Shaders> {
     static SHADERS: OnceLock<RwLock<Dx12Shaders>> = OnceLock::new();
@@ -201,10 +220,15 @@ impl Dx12Shaders {
             .filter(|p| std::path::Path::new(p).is_file())
     }
 
-    /// Whether instances run at shader model 6 with no compiler for it. Then the shaders a host
+    /// The shader model instances are forced to with no compiler for it. Then the shaders a host
     /// compiles from WGSL at run time fail too, a canvas presenter's among them.
+    pub fn forced_shader_model(&self) -> Option<wgpu::DxcShaderModel> {
+        self.shader_model
+            .filter(|_| cfg!(windows) && self.dxc_path().is_none() && !dxc_found())
+    }
+
     pub fn forces_shader_model(&self) -> bool {
-        self.shader_model_6 && cfg!(windows) && self.dxc_path().is_none() && !dxc_found()
+        self.forced_shader_model().is_some()
     }
 }
 
@@ -219,7 +243,7 @@ pub fn configure_dx12(descriptor: &mut wgpu::InstanceDescriptor) {
     configure_dx12_with(descriptor, &dx12_shaders());
 }
 
-/// Forcing shader model 6 without a DXC also turns off wgpu's validation of indirect calls: it
+/// Forcing a shader model without a DXC also turns off wgpu's validation of indirect calls: it
 /// compiles WGSL of its own when the device is created.
 pub fn configure_dx12_with(descriptor: &mut wgpu::InstanceDescriptor, shaders: &Dx12Shaders) {
     let dx12 = &mut descriptor.backend_options.dx12;
@@ -227,18 +251,20 @@ pub fn configure_dx12_with(descriptor: &mut wgpu::InstanceDescriptor, shaders: &
         dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
             dxc_path: path.to_string(),
         };
-    } else if shaders.forces_shader_model() {
-        force_shader_model(descriptor);
+    } else if let Some(model) = shaders.forced_shader_model() {
+        force_shader_model(descriptor, model);
     }
 }
 
-pub(crate) fn force_shader_model(descriptor: &mut wgpu::InstanceDescriptor) {
+pub(crate) fn force_shader_model(
+    descriptor: &mut wgpu::InstanceDescriptor,
+    model: wgpu::DxcShaderModel,
+) {
     let dx12 = &mut descriptor.backend_options.dx12;
     dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     // SAFETY: the device's own highest model still caps it, and precompiled DXIL is checked
     // against that before it runs. FXC cannot compile for it, which `explain` reports.
-    dx12.force_shader_model =
-        unsafe { wgpu::ForceShaderModelToken::with_shader_model(BLOB_SHADER_MODEL) };
+    dx12.force_shader_model = unsafe { wgpu::ForceShaderModelToken::with_shader_model(model) };
     descriptor
         .flags
         .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
@@ -266,14 +292,14 @@ fn dxc_found() -> bool {
     false
 }
 
-/// A native error, with the way out when WGSL failed to compile only because shader model 6 was
+/// A native error, with the way out when WGSL failed to compile only because a shader model was
 /// forced without a DXC.
 pub(crate) fn explain(message: String) -> String {
     if FORCED_SHADER_MODEL.load(Ordering::Acquire)
         && message.contains("unrecognized compiler target")
     {
         format!(
-            "WGSL cannot be compiled at run time here: this app runs WebGPU at shader model 6 \
+            "WGSL cannot be compiled at run time here: this app forces a shader model for WebGPU \
              without a DirectX shader compiler. Ship the shader precompiled in a shader set, or \
              put dxcompiler.dll beside the executable.\n{message}"
         )

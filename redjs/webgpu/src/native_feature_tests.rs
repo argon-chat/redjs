@@ -1026,13 +1026,48 @@ fn webgpu_ray_queries_hit_the_instances_of_built_acceleration_structures() {
 /// `output[id.x] = id.x * 7 + 3` over `@group(0) @binding(0) var<storage, read_write>`.
 #[cfg(windows)]
 #[test]
-fn webgpu_shader_model_6_without_a_dxc_runs_dxil_and_explains_wgsl() {
+fn webgpu_a_forced_shader_model_without_a_dxc_runs_dxil_and_explains_wgsl() {
     let _host = HostGuard::new();
+    for model in [wgpu::DxcShaderModel::V6_0, wgpu::DxcShaderModel::V6_5] {
+        run_forced(model);
+    }
+}
+
+#[cfg(windows)]
+fn forced_adapter(model: wgpu::DxcShaderModel) -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::DX12;
-    backend::force_shader_model(&mut descriptor);
+    backend::force_shader_model(&mut descriptor, model);
     let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    pollster::block_on(instance.request_adapter(&Default::default())).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn webgpu_a_forced_shader_model_offers_what_dxc_would_up_to_that_model() {
+    let gated = wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::EXPERIMENTAL_MESH_SHADER;
+    assert!((forced_adapter(wgpu::DxcShaderModel::V6_0).features() & gated).is_empty());
+    let forced = forced_adapter(wgpu::DxcShaderModel::V6_5).features() & gated;
+    eprintln!(
+        "forced shader model 6.5: ray query {}, mesh shader {}",
+        forced.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+        forced.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER)
+    );
+    let Some(dxc_path) = test_dxc() else {
+        eprintln!("forced shader model: no dxcompiler.dll to compare with");
+        return;
+    };
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::DX12;
+    descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path };
+    let instance = wgpu::Instance::new(descriptor);
+    let dxc = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    assert_eq!(forced, dxc.features() & gated);
+}
+
+#[cfg(windows)]
+fn run_forced(model: wgpu::DxcShaderModel) {
+    let adapter = forced_adapter(model);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: adapter.features()
             & (wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::TIMESTAMP_QUERY),
@@ -1055,7 +1090,7 @@ fn webgpu_shader_model_6_without_a_dxc_runs_dxil_and_explains_wgsl() {
     });
     let explained = backend::explain(
         error
-            .expect("WGSL compiled at shader model 6 by FXC")
+            .expect("WGSL compiled at a forced shader model by FXC")
             .to_string(),
     );
     assert!(
@@ -1066,7 +1101,7 @@ fn webgpu_shader_model_6_without_a_dxc_runs_dxil_and_explains_wgsl() {
         .features()
         .contains(wgpu::Features::PASSTHROUGH_SHADERS)
     {
-        eprintln!("forced shader model: DXIL skipped, the adapter takes no passthrough shaders");
+        eprintln!("forced {model:?}: DXIL skipped, the adapter takes no passthrough shaders");
         return;
     }
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1148,9 +1183,9 @@ fn webgpu_shader_model_6_without_a_dxc_runs_dxil_and_explains_wgsl() {
         .chunks_exact(4)
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect();
-    assert_eq!(words, [3, 10, 17, 24]);
+    assert_eq!(words, [3, 10, 17, 24], "forced {model:?}");
     eprintln!(
-        "forced shader model: DXIL ran, WGSL explained; subgroups {}, int64 {}",
+        "forced {model:?}: DXIL ran, WGSL explained; subgroups {}, int64 {}",
         adapter.features().contains(wgpu::Features::SUBGROUP),
         adapter.features().contains(wgpu::Features::SHADER_INT64)
     );

@@ -111,7 +111,7 @@ fn physical() -> Arc<backend::Context> {
             }
             backend::set_dx12_shaders(backend::Dx12Shaders {
                 dxc,
-                shader_model_6: false,
+                shader_model: None,
             });
             backend::configure_dx12(&mut descriptor);
         }
