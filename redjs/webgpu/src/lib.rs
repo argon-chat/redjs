@@ -1071,6 +1071,11 @@ const WEB_FEATURES: &[(&str, Features)] = &[
         "wgpu-acceleration-structure-binding-array",
         Features::ACCELERATION_STRUCTURE_BINDING_ARRAY,
     ),
+    ("wgpu-mesh-shader", Features::EXPERIMENTAL_MESH_SHADER),
+    (
+        "wgpu-mesh-shader-multiview",
+        Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW,
+    ),
 ];
 /// Any of these lets a bind group layout entry have a `count` and a bind group entry an array.
 const BINDING_ARRAYS: Features = Features::TEXTURE_BINDING_ARRAY
@@ -1119,6 +1124,10 @@ const IMPLIED_FEATURES: &[(Features, Features)] = &[
         Features::ACCELERATION_STRUCTURE_BINDING_ARRAY,
         Features::EXPERIMENTAL_RAY_QUERY,
     ),
+    (
+        Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW,
+        Features::EXPERIMENTAL_MESH_SHADER.union(Features::MULTIVIEW),
+    ),
 ];
 /// The native limits a feature is useless without: a device with the feature gets the adapter's.
 fn raise_native_limits(limits: &mut wgpu::Limits, features: Features, adapter: &wgpu::Limits) {
@@ -1145,6 +1154,23 @@ fn raise_native_limits(limits: &mut wgpu::Limits, features: Features, adapter: &
         limits.max_tlas_instance_count = adapter.max_tlas_instance_count;
         limits.max_acceleration_structures_per_shader_stage =
             adapter.max_acceleration_structures_per_shader_stage;
+    }
+    if features.contains(Features::EXPERIMENTAL_MESH_SHADER) {
+        limits.max_task_workgroup_total_count = adapter.max_task_workgroup_total_count;
+        limits.max_task_workgroups_per_dimension = adapter.max_task_workgroups_per_dimension;
+        limits.max_mesh_workgroup_total_count = adapter.max_mesh_workgroup_total_count;
+        limits.max_mesh_workgroups_per_dimension = adapter.max_mesh_workgroups_per_dimension;
+        limits.max_task_invocations_per_workgroup = adapter.max_task_invocations_per_workgroup;
+        limits.max_task_invocations_per_dimension = adapter.max_task_invocations_per_dimension;
+        limits.max_mesh_invocations_per_workgroup = adapter.max_mesh_invocations_per_workgroup;
+        limits.max_mesh_invocations_per_dimension = adapter.max_mesh_invocations_per_dimension;
+        limits.max_task_payload_size = adapter.max_task_payload_size;
+        limits.max_mesh_output_vertices = adapter.max_mesh_output_vertices;
+        limits.max_mesh_output_primitives = adapter.max_mesh_output_primitives;
+        limits.max_mesh_output_layers = adapter.max_mesh_output_layers;
+    }
+    if features.contains(Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW) {
+        limits.max_mesh_multiview_view_count = adapter.max_mesh_multiview_view_count;
     }
 }
 #[redjs::host_fn]
@@ -1216,7 +1242,20 @@ unsafe fn limits_object(g: *mut c_void, l: &wgpu::Limits) -> u64 {
         maxBlasPrimitiveCount => max_blas_primitive_count,
         maxBlasGeometryCount => max_blas_geometry_count,
         maxTlasInstanceCount => max_tlas_instance_count,
-        maxAccelerationStructuresPerShaderStage => max_acceleration_structures_per_shader_stage
+        maxAccelerationStructuresPerShaderStage => max_acceleration_structures_per_shader_stage,
+        maxTaskWorkgroupTotalCount => max_task_workgroup_total_count,
+        maxTaskWorkgroupsPerDimension => max_task_workgroups_per_dimension,
+        maxMeshWorkgroupTotalCount => max_mesh_workgroup_total_count,
+        maxMeshWorkgroupsPerDimension => max_mesh_workgroups_per_dimension,
+        maxTaskInvocationsPerWorkgroup => max_task_invocations_per_workgroup,
+        maxTaskInvocationsPerDimension => max_task_invocations_per_dimension,
+        maxMeshInvocationsPerWorkgroup => max_mesh_invocations_per_workgroup,
+        maxMeshInvocationsPerDimension => max_mesh_invocations_per_dimension,
+        maxTaskPayloadSize => max_task_payload_size,
+        maxMeshOutputVertices => max_mesh_output_vertices,
+        maxMeshOutputPrimitives => max_mesh_output_primitives,
+        maxMeshOutputLayers => max_mesh_output_layers,
+        maxMeshMultiviewViewCount => max_mesh_multiview_view_count
     }
     o.v
 }

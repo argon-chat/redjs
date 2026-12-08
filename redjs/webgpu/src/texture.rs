@@ -735,12 +735,19 @@ struct FragmentSpec {
     constants: Vec<(String, f64)>,
     targets: Vec<Option<wgpu::ColorTargetState>>,
 }
+struct TaskSpec {
+    shader: compute::Shader,
+    entry: Option<String>,
+    constants: Vec<(String, f64)>,
+}
+/// A render pipeline's: for a mesh pipeline, `vertex_*` is its mesh stage.
 struct RenderSpec {
     label: String,
     layout: Option<compute::PipelineLayout>,
     vertex_shader: compute::Shader,
     vertex_entry: Option<String>,
     vertex_constants: Vec<(String, f64)>,
+    mesh: Option<Option<TaskSpec>>,
     buffers: Vec<Option<VertexLayout>>,
     fragment: Option<FragmentSpec>,
     primitive: wgpu::PrimitiveState,
@@ -824,6 +831,39 @@ impl RenderSpec {
                 targets: &f.targets,
             }
         });
+        if let Some(task) = &self.mesh {
+            let task_constants = task.as_ref().map_or_else(Vec::new, |t| refs(&t.constants));
+            let task_module = task.as_ref().map(|t| t.shader.wgsl(device));
+            return device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
+                label: Some(&self.label),
+                layout: self.layout.as_ref().map(|l| &l.raw),
+                task: task
+                    .as_ref()
+                    .zip(task_module.as_ref())
+                    .map(|(t, module)| wgpu::TaskState {
+                        module,
+                        entry_point: t.entry.as_deref(),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &task_constants,
+                            ..Default::default()
+                        },
+                    }),
+                mesh: wgpu::MeshState {
+                    module: vertex_module,
+                    entry_point: vertex_entry,
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &vertex_constants,
+                        ..Default::default()
+                    },
+                },
+                primitive: self.primitive,
+                depth_stencil: self.depth_stencil.clone(),
+                multisample: self.multisample,
+                fragment,
+                multiview: self.multiview_mask,
+                cache: context.pipeline_cache().map(|c| &c.cache),
+            });
+        }
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&self.label),
             layout: self.layout.as_ref().map(|l| &l.raw),
@@ -846,6 +886,9 @@ impl RenderSpec {
     }
 
     fn plan(&self, c: &Client) -> Option<passthrough::Plan> {
+        if self.mesh.is_some() {
+            return None;
+        }
         let buffers = self.buffers();
         let no_targets = [];
         let check = passthrough::RenderCheck {
@@ -892,60 +935,108 @@ impl RenderSpec {
         )
     }
 }
+unsafe fn create_pipeline(g: *mut c_void, cf: *mut c_void, mesh: bool) -> Result<u64, ()> {
+    let (c, spec) = render_spec(g, cf, mesh)?;
+    let label = spec.label.clone();
+    let pipeline = compute::made(g, &c, || spec.make(&c.context));
+    Ok(wrap_labeled(
+        g,
+        Kind::RenderPipeline,
+        Some(c),
+        Resource::RenderPipeline(pipeline),
+        &label,
+    ))
+}
+unsafe fn create_pipeline_async(g: *mut c_void, cf: *mut c_void, mesh: bool) -> Result<u64, ()> {
+    let Ok((c, spec)) = render_spec(g, cf, mesh) else {
+        return Ok(rejected_from_exception(g));
+    };
+    let label = spec.label.clone();
+    Ok(compute::pipeline_async(
+        g,
+        cf,
+        c,
+        label,
+        move |context| spec.make(context),
+        |raw| (Kind::RenderPipeline, Resource::RenderPipeline(raw)),
+    ))
+}
 #[redjs::host_fn]
 unsafe fn create_render_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
-    run(g, || {
-        let (c, spec) = render_spec(g, cf)?;
-        let label = spec.label.clone();
-        let pipeline = compute::made(g, &c, || spec.make(&c.context));
-        Ok(wrap_labeled(
-            g,
-            Kind::RenderPipeline,
-            Some(c),
-            Resource::RenderPipeline(pipeline),
-            &label,
-        ))
-    })
+    run(g, || create_pipeline(g, cf, false))
 }
 #[redjs::host_fn]
 unsafe fn create_render_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 {
-    run(g, || {
-        let Ok((c, spec)) = render_spec(g, cf) else {
-            return Ok(rejected_from_exception(g));
-        };
-        let label = spec.label.clone();
-        Ok(compute::pipeline_async(
-            g,
-            cf,
-            c,
-            label,
-            move |context| spec.make(context),
-            |raw| (Kind::RenderPipeline, Resource::RenderPipeline(raw)),
-        ))
+    run(g, || create_pipeline_async(g, cf, false))
+}
+#[redjs::host_fn]
+unsafe fn create_mesh_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || create_pipeline(g, cf, true))
+}
+#[redjs::host_fn]
+unsafe fn create_mesh_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || create_pipeline_async(g, cf, true))
+}
+/// A `GPUProgrammableStage`: its module, entry point and constants.
+unsafe fn stage(g: *mut c_void, stage: u64, c: &Arc<Client>) -> Result<TaskSpec, ()> {
+    let shader = owned(g, required(g, stage, "module")?.v, Kind::Shader, c)?;
+    let Resource::Shader(shader) = shader.resource else {
+        unreachable!()
+    };
+    let entry = field(g, stage, "entryPoint")?;
+    Ok(TaskSpec {
+        shader,
+        entry: if entry.v == UNDEF {
+            None
+        } else {
+            Some(text(g, entry.v, "")?)
+        },
+        constants: compute::stage_constants(g, stage)?,
     })
 }
-unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, RenderSpec), ()> {
+/// `mesh`: parses a `GPUMeshPipelineDescriptor`, with `task` and `mesh` stages in place of `vertex`.
+unsafe fn render_spec(
+    g: *mut c_void,
+    cf: *mut c_void,
+    mesh: bool,
+) -> Result<(Arc<Client>, RenderSpec), ()> {
     {
         let h = this(g, cf, Kind::Device)?;
         let c = client(g, &h)?;
+        if mesh
+            && !c
+                .features
+                .contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER)
+        {
+            invalid(g, "Mesh pipelines need the 'wgpu-mesh-shader' feature")?;
+        }
         let d = Val::new(g, cf_arg(cf, 0));
         let label = text(g, field(g, d.v, "label")?.v, "")?;
         let layout = compute::parse_pipeline_layout(g, d.v, &c)?;
-        let vertex = required(g, d.v, "vertex")?;
-        let shader = owned(g, required(g, vertex.v, "module")?.v, Kind::Shader, &c)?;
-        let Resource::Shader(vs) = shader.resource else {
-            unreachable!()
-        };
-        let vp = field(g, vertex.v, "entryPoint")?;
-        let vs_entry = if vp.v == UNDEF {
-            None
+        let vertex = required(g, d.v, if mesh { "mesh" } else { "vertex" })?;
+        let TaskSpec {
+            shader: vs,
+            entry: vs_entry,
+            constants: vs_constants,
+        } = stage(g, vertex.v, &c)?;
+        let task = if mesh {
+            let task = field(g, d.v, "task")?;
+            Some(if task.v == UNDEF {
+                None
+            } else {
+                Some(stage(g, task.v, &c)?)
+            })
         } else {
-            Some(text(g, vp.v, "")?)
+            None
         };
-        let vs_constants = compute::stage_constants(g, vertex.v)?;
         let mut vertex_owned = Vec::new();
         let mut attribute_count = 0usize;
-        for v in seq(g, field(g, vertex.v, "buffers")?.v)? {
+        let buffers = if mesh {
+            None
+        } else {
+            Some(field(g, vertex.v, "buffers")?)
+        };
+        for v in seq(g, buffers.as_ref().map_or(UNDEF, |b| b.v))? {
             if v.v == NULL {
                 vertex_owned.push(None);
                 continue;
@@ -1136,6 +1227,7 @@ unsafe fn render_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, R
             vertex_shader: vs,
             vertex_entry: vs_entry,
             vertex_constants: vs_constants,
+            mesh: task,
             buffers: vertex_owned,
             fragment,
             primitive,
@@ -1646,6 +1738,77 @@ unsafe fn pass_multi_draw_count(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn pass_multi_draw_indexed_count(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || multi_draw_count(g, cf, true))
 }
+unsafe fn mesh_pass(
+    g: *mut c_void,
+    cf: *mut c_void,
+) -> Result<(Arc<Client>, Arc<Mutex<RenderPass>>), ()> {
+    let (c, pass) = pass_this(g, cf)?;
+    if !c
+        .features
+        .contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER)
+    {
+        invalid(g, "Mesh draws need the 'wgpu-mesh-shader' feature")?;
+    }
+    Ok((c, pass))
+}
+#[redjs::host_fn]
+unsafe fn pass_draw_mesh_tasks(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let (c, pass) = mesh_pass(g, cf)?;
+        let x = uint(g, cf_arg(cf, 0), 0)?;
+        let y = uint(g, cf_arg(cf, 1), 1)?;
+        let z = uint(g, cf_arg(cf, 2), 1)?;
+        with_pass(g, &c, &pass, |raw| raw.draw_mesh_tasks(x, y, z))?;
+        Ok(UNDEF)
+    })
+}
+#[redjs::host_fn]
+unsafe fn pass_draw_mesh_tasks_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let (c, pass) = mesh_pass(g, cf)?;
+        let (b, offset) = indirect_buffer(g, cf, &c)?;
+        retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
+        with_pass(g, &c, &pass, |raw| {
+            raw.draw_mesh_tasks_indirect(&b.raw, offset)
+        })?;
+        Ok(UNDEF)
+    })
+}
+#[redjs::host_fn]
+unsafe fn pass_multi_draw_mesh_tasks_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let (c, pass) = mesh_pass(g, cf)?;
+        let (b, offset) = indirect_buffer(g, cf, &c)?;
+        let count = uint(g, cf_arg(cf, 2), 0)?;
+        retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
+        with_pass(g, &c, &pass, |raw| {
+            raw.multi_draw_mesh_tasks_indirect(&b.raw, offset, count)
+        })?;
+        Ok(UNDEF)
+    })
+}
+#[redjs::host_fn]
+unsafe fn pass_multi_draw_mesh_tasks_indirect_count(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let (c, pass) = mesh_pass(g, cf)?;
+        let (b, offset) = indirect_buffer(g, cf, &c)?;
+        let h = owned(g, cf_arg(cf, 2), Kind::Buffer, &c)?;
+        let Resource::Buffer(count) = h.resource else {
+            unreachable!()
+        };
+        let count_offset = num(g, cf_arg(cf, 3), 0)?;
+        let max = uint(g, cf_arg(cf, 4), 0)?;
+        retain_pass(
+            g,
+            &pass,
+            &[Resource::Buffer(b.clone()), Resource::Buffer(count.clone())],
+        )?;
+        with_pass(g, &c, &pass, |raw| {
+            raw.multi_draw_mesh_tasks_indirect_count(&b.raw, offset, &count.raw, count_offset, max)
+        })?;
+        Ok(UNDEF)
+    })
+}
 #[redjs::host_fn]
 unsafe fn pass_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
@@ -2000,6 +2163,18 @@ pub(super) unsafe fn install(g: *mut c_void) {
                 5,
                 pass_multi_draw_indexed_count,
             ),
+            ("drawMeshTasks", 1, pass_draw_mesh_tasks),
+            ("drawMeshTasksIndirect", 2, pass_draw_mesh_tasks_indirect),
+            (
+                "multiDrawMeshTasksIndirect",
+                3,
+                pass_multi_draw_mesh_tasks_indirect,
+            ),
+            (
+                "multiDrawMeshTasksIndirectCount",
+                5,
+                pass_multi_draw_mesh_tasks_indirect_count,
+            ),
             ("writeTimestamp", 2, pass_write_timestamp),
             ("beginOcclusionQuery", 1, pass_begin_occlusion),
             ("endOcclusionQuery", 0, pass_end_occlusion),
@@ -2025,6 +2200,20 @@ pub(super) unsafe fn install(g: *mut c_void) {
         "createRenderPipelineAsync",
         1,
         create_render_pipeline_async,
+    );
+    method(
+        g,
+        Kind::Device,
+        "createMeshPipeline",
+        1,
+        create_mesh_pipeline,
+    );
+    method(
+        g,
+        Kind::Device,
+        "createMeshPipelineAsync",
+        1,
+        create_mesh_pipeline_async,
     );
     method(g, Kind::Encoder, "beginRenderPass", 1, begin_render_pass);
     method(

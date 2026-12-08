@@ -776,6 +776,95 @@ fn webgpu_storage_texture_binding_arrays_take_non_uniform_writes() {
 }
 
 #[test]
+fn webgpu_mesh_pipelines_draw_what_task_and_mesh_shaders_emit() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const code = `enable wgpu_mesh_shader;
+        struct Payload { blue: f32 }
+        var<task_payload> payload: Payload;
+        struct V { @builtin(position) p: vec4f }
+        struct P { @builtin(triangle_indices) i: vec3u, @per_primitive @location(0) colour: vec4f }
+        struct Out { @builtin(vertices) v: array<V, 4>, @builtin(primitives) p: array<P, 2>, @builtin(vertex_count) vc: u32, @builtin(primitive_count) pc: u32 }
+        var<workgroup> out: Out;
+        fn half(x: f32, colour: vec4f) {
+          out.vc = 4; out.pc = 2;
+          out.v[0].p = vec4f(x, -1, 0.5, 1); out.v[1].p = vec4f(x + 1, -1, 0.5, 1);
+          out.v[2].p = vec4f(x, 1, 0.5, 1); out.v[3].p = vec4f(x + 1, 1, 0.5, 1);
+          out.p[0].i = vec3u(0, 1, 2); out.p[1].i = vec3u(1, 3, 2);
+          out.p[0].colour = colour; out.p[1].colour = colour;
+        }
+        @task @payload(payload) @workgroup_size(1)
+        fn ts() -> @builtin(mesh_task_size) vec3u { payload.blue = 1.0; return vec3u(2, 1, 1); }
+        @mesh(out) @payload(payload) @workgroup_size(1)
+        fn tasked(@builtin(workgroup_id) w: vec3u) { half(f32(w.x) - 1, vec4f(0, 0, payload.blue, 1)); }
+        @mesh(out) @workgroup_size(1)
+        fn direct(@builtin(workgroup_id) w: vec3u) { half(f32(w.x) - 1, vec4f(f32(w.x), 1, 0, 1)); }
+        struct F { @per_primitive @location(0) colour: vec4f }
+        @fragment fn fs(f: F) -> @location(0) vec4f { return f.colour; }`;
+      const describe = (device, module, entry, task, extra = {}) => ({layout: 'auto', mesh: {module, entryPoint: entry},
+        task: task ? {module, entryPoint: 'ts'} : undefined, fragment: {module, entryPoint: 'fs', targets: [{format: 'rgba8unorm'}]}, ...extra});
+      const render = async (device, descriptor, draw, layers = 1) => {
+        const target = device.createTexture({size: [4, 4, layers], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+        const error = await scope(async () => {
+          const pipeline = await device.createMeshPipelineAsync(descriptor);
+          const e = device.createCommandEncoder();
+          const p = e.beginRenderPass({multiviewMask: descriptor.multiviewMask, colorAttachments: [{
+            view: target.createView({dimension: layers > 1 ? '2d-array' : '2d'}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
+          p.setPipeline(pipeline); draw(p); p.end(); device.queue.submit([e.finish()]);
+        }, device);
+        if (error) return error.message;
+        const b = device.createBuffer({size: 1024 * layers, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+        const e = device.createCommandEncoder(); e.copyTextureToBuffer({texture: target}, {buffer: b, bytesPerRow: 256, rowsPerImage: 4}, [4, 4, layers]); device.queue.submit([e.finish()]);
+        const bytes = await readBuffer(b, 1024 * layers, device);
+        const px = (layer, x) => Array.from(bytes.slice(layer * 1024 + 256 + x * 4, layer * 1024 + 256 + x * 4 + 4)).join();
+        return Array.from({length: layers}, (_, l) => px(l, 0) + '|' + px(l, 3)).join(' ');
+      };
+      const args = (device, values) => {
+        const b = device.createBuffer({size: values.length * 4, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST});
+        device.queue.writeBuffer(b, 0, new Uint32Array(values)); return b;
+      };
+      const out = ['gated:' + typeError(() => d.createMeshPipeline({layout: 'auto', mesh: {module: d.createShaderModule({code: '@compute @workgroup_size(1) fn main() {}'})}}))];
+      const fd = await featured('wgpu-mesh-shader');
+      if (!fd) return out.concat(['task:unsupported', 'indirect:unsupported', 'count:unsupported', 'multiview:unsupported']).join(';');
+      const module = fd.createShaderModule({code});
+      out.push('task:' + await render(fd, describe(fd, module, 'tasked', true), p => p.drawMeshTasks(1)));
+      const indirect = await render(fd, describe(fd, module, 'direct'), p => p.drawMeshTasksIndirect(args(fd, [2, 1, 1]), 0));
+      const multi = await render(fd, describe(fd, module, 'direct'), p => p.multiDrawMeshTasksIndirect(args(fd, [0, 1, 1, 2, 1, 1]), 0, 2));
+      out.push('indirect:' + indirect + '/' + multi);
+      fd.destroy();
+      const cd = await featured('wgpu-mesh-shader', 'wgpu-multi-draw-indirect-count');
+      if (cd) {
+        const cm = cd.createShaderModule({code});
+        out.push('count:' + await render(cd, describe(cd, cm, 'direct'), p => p.multiDrawMeshTasksIndirectCount(args(cd, [1, 1, 1, 2, 1, 1]), 0, args(cd, [1]), 0, 2)));
+        cd.destroy();
+      } else out.push('count:unsupported');
+      const vd = await featured('wgpu-mesh-shader-multiview');
+      if (vd) {
+        const vm = vd.createShaderModule({code: code + `@mesh(out) @workgroup_size(1) fn viewed(@builtin(workgroup_id) w: vec3u, @builtin(view_index) v: u32) { half(f32(w.x) - 1, vec4f(f32(v), 1, 0, 1)); }`});
+        const descriptor = describe(vd, vm, 'viewed', false, {multiviewMask: 3});
+        out.push('multiview:' + await render(vd, descriptor, p => p.drawMeshTasks(2), 2));
+        vd.destroy();
+      } else out.push('multiview:unsupported');
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "mesh shaders",
+        &result,
+        &[
+            "gated:true",
+            "task:0,0,255,255|0,0,255,255",
+            "indirect:0,255,0,255|255,255,0,255/0,255,0,255|255,255,0,255",
+            "count:0,255,0,255|0,0,0,0",
+            "multiview:0,255,0,255|0,255,0,255 255,255,0,255|255,255,0,255",
+        ],
+    );
+}
+
+#[test]
 fn webgpu_ray_queries_hit_the_instances_of_built_acceleration_structures() {
     let _host = HostGuard::new();
     let c = ctx();
