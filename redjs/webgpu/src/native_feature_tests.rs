@@ -684,3 +684,93 @@ fn webgpu_multiview_renders_each_selected_layer() {
         &["gated:true", "views:0:255 51:255 0:0/0:0 0:0 102:255"],
     );
 }
+
+#[test]
+fn webgpu_binding_arrays_bind_and_index_arrays_of_textures_and_samplers() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const texturesLayout = (device, count, extra = []) => device.createBindGroupLayout({entries: [
+        {binding: 0, visibility: GPUShaderStage.COMPUTE, texture: {sampleType: 'unfilterable-float'}, count},
+        {binding: 1, visibility: GPUShaderStage.COMPUTE, sampler: {type: 'non-filtering'}, count: 2},
+        {binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: {type: 'storage'}}, ...extra]});
+      const texels = (device, values) => values.map(v => {
+        const t = device.createTexture({size: [1, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+        device.queue.writeTexture({texture: t}, new Float32Array([v]), {bytesPerRow: 4}, [1, 1]); return t.createView();
+      });
+      const gated = typeError(() => texturesLayout(d, 3)) && typeError(() => d.createBindGroup({layout: d.createBindGroupLayout({entries: [
+        {binding: 0, visibility: GPUShaderStage.COMPUTE, texture: {}}]}), entries: [{binding: 0, resource: texels(d, [1])}]}));
+      const out = ['gated:' + gated];
+      const fd = await featured('wgpu-texture-binding-array', 'wgpu-sampled-texture-and-storage-buffer-array-non-uniform-indexing', 'wgpu-partially-bound-binding-array');
+      if (!fd) return out.concat('uniform:unsupported', 'non-uniform:unsupported', 'partial:unsupported').join(';');
+      const samplers = [fd.createSampler(), fd.createSampler({addressModeU: 'repeat'})];
+      const uniform = storage(fd, new Float32Array(3));
+      await dispatch(fd, `enable wgpu_binding_array;
+        @group(0) @binding(0) var t: binding_array<texture_2d<f32>, 3>;
+        @group(0) @binding(1) var s: binding_array<sampler, 2>;
+        @group(0) @binding(2) var<storage, read_write> o: array<f32, 3>;
+        @compute @workgroup_size(1) fn main() {
+          for (var i = 0u; i < 3u; i++) { o[i] = textureSampleLevel(t[i], s[i % 2u], vec2f(0.5), 0).r; }
+        }`, [texels(fd, [1, 2, 3]), samplers, {buffer: uniform}], texturesLayout(fd, 3));
+      out.push('uniform:' + (await words(fd, uniform, Float32Array)).join());
+      const nonUniform = storage(fd, new Float32Array(3));
+      await dispatch(fd, `enable wgpu_binding_array;
+        @group(0) @binding(0) var t: binding_array<texture_2d<f32>, 3>;
+        @group(0) @binding(1) var s: binding_array<sampler, 2>;
+        @group(0) @binding(2) var<storage, read_write> o: array<f32, 3>;
+        @compute @workgroup_size(3) fn main(@builtin(local_invocation_index) i: u32) {
+          o[i] = textureLoad(t[2u - i], vec2i(0), 0).r;
+        }`, [texels(fd, [4, 5, 6]), samplers, {buffer: nonUniform}], texturesLayout(fd, 3));
+      out.push('non-uniform:' + (await words(fd, nonUniform, Float32Array)).join());
+      const partial = storage(fd, new Float32Array(3));
+      await dispatch(fd, `enable wgpu_binding_array;
+        @group(0) @binding(0) var t: binding_array<texture_2d<f32>, 8>;
+        @group(0) @binding(1) var s: binding_array<sampler, 2>;
+        @group(0) @binding(2) var<storage, read_write> o: array<f32, 3>;
+        @compute @workgroup_size(1) fn main() { o[0] = textureLoad(t[1], vec2i(0), 0).r; }`,
+        [texels(fd, [7, 8]), samplers, {buffer: partial}], texturesLayout(fd, 8));
+      out.push('partial:' + (await words(fd, partial, Float32Array))[0]);
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "binding arrays",
+        &result,
+        &[
+            "gated:true",
+            "uniform:1,2,3",
+            "non-uniform:6,5,4",
+            "partial:8",
+        ],
+    );
+}
+
+#[test]
+fn webgpu_storage_texture_binding_arrays_take_non_uniform_writes() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const fd = await featured('wgpu-texture-binding-array', 'wgpu-storage-resource-binding-array', 'wgpu-storage-texture-array-non-uniform-indexing');
+      if (!fd) return 'storage:unsupported';
+      const textures = [0, 1, 2].map(() => fd.createTexture({size: [3, 1], format: 'r32uint', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC}));
+      const layout = fd.createBindGroupLayout({entries: [{binding: 0, visibility: GPUShaderStage.COMPUTE, storageTexture: {format: 'r32uint'}, count: 3}]});
+      await dispatch(fd, `enable wgpu_binding_array;
+        @group(0) @binding(0) var t: binding_array<texture_storage_2d<r32uint, write>, 3>;
+        @compute @workgroup_size(3) fn main(@builtin(local_invocation_index) i: u32) { textureStore(t[i], vec2i(i32(i), 0), vec4u(i * 10u + 1u)); }`,
+        [textures.map(t => t.createView())], layout);
+      const b = fd.createBuffer({size: 768, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+      const e = fd.createCommandEncoder();
+      textures.forEach((texture, i) => e.copyTextureToBuffer({texture}, {buffer: b, offset: 256 * i, bytesPerRow: 256}, [3, 1]));
+      fd.queue.submit([e.finish()]);
+      const w = await words(fd, b);
+      fd.destroy();
+      return 'storage:' + [w[0], w[65], w[130]].join();
+    "#,
+    );
+    each_ran_or_skipped("storage binding arrays", &result, &["storage:1,11,21"]);
+}

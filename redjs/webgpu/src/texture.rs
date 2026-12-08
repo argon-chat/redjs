@@ -220,7 +220,7 @@ unsafe fn required(g: *mut c_void, obj: u64, name: &str) -> Result<Val, ()> {
     }
     Ok(v)
 }
-unsafe fn is_sequence(g: *mut c_void, v: u64) -> Result<bool, ()> {
+pub(super) unsafe fn is_sequence(g: *mut c_void, v: u64) -> Result<bool, ()> {
     let a = glue::rjs_atom_wellknown(g, 0);
     let mut out = UNDEF;
     let rc = glue::rjs_get(g, v, a, &mut out);

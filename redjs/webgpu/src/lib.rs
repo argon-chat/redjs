@@ -1037,7 +1037,31 @@ const WEB_FEATURES: &[(&str, Features)] = &[
     ),
     ("wgpu-multiview", Features::MULTIVIEW),
     ("wgpu-selective-multiview", Features::SELECTIVE_MULTIVIEW),
+    (
+        "wgpu-texture-binding-array",
+        Features::TEXTURE_BINDING_ARRAY,
+    ),
+    (
+        "wgpu-storage-resource-binding-array",
+        Features::STORAGE_RESOURCE_BINDING_ARRAY,
+    ),
+    (
+        "wgpu-sampled-texture-and-storage-buffer-array-non-uniform-indexing",
+        Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+    ),
+    (
+        "wgpu-storage-texture-array-non-uniform-indexing",
+        Features::STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING,
+    ),
+    (
+        "wgpu-partially-bound-binding-array",
+        Features::PARTIALLY_BOUND_BINDING_ARRAY,
+    ),
 ];
+/// Any of these lets a bind group layout entry have a `count` and a bind group entry an array.
+const BINDING_ARRAYS: Features = Features::TEXTURE_BINDING_ARRAY
+    .union(Features::STORAGE_RESOURCE_BINDING_ARRAY)
+    .union(Features::ACCELERATION_STRUCTURE_BINDING_ARRAY);
 /// Features a requested one needs, granted with it.
 const IMPLIED_FEATURES: &[(Features, Features)] = &[
     (

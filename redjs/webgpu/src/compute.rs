@@ -517,11 +517,25 @@ unsafe fn create_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
                 invalid(g, "Invalid GPUShaderStage flags")?;
                 unreachable!()
             };
+            let ty = binding_type(g, entry.v, &c)?;
+            let count = field(g, entry.v, "count")?;
+            let count = if count.v == UNDEF {
+                None
+            } else {
+                if !c.features.intersects(BINDING_ARRAYS) {
+                    invalid(g, "count requires a binding array feature")?;
+                }
+                let Some(count) = std::num::NonZeroU32::new(uint(g, count.v, 0)?) else {
+                    invalid(g, "GPUBindGroupLayoutEntry.count must be positive")?;
+                    unreachable!()
+                };
+                Some(count)
+            };
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility,
-                ty: binding_type(g, entry.v, &c)?,
-                count: None,
+                ty,
+                count,
             });
         }
         let raw = checked(g, &c, || {
@@ -596,31 +610,96 @@ pub(super) enum Binding {
     Buffer(Arc<buffer::Buffer>, u64, Option<NonZeroU64>),
     Texture(texture::TextureView),
     Sampler(wgpu::Sampler),
+    Textures(Vec<texture::TextureView>),
+    Samplers(Vec<wgpu::Sampler>),
 }
 impl Binding {
-    pub(super) fn retained(&self) -> Resource {
+    fn retain(&self, out: &mut Vec<Resource>) {
         match self {
-            Self::External(t) => Resource::ExternalTexture(t.clone()),
-            Self::Buffer(buffer, _, _) => Resource::Buffer(buffer.clone()),
-            Self::Texture(view) => Resource::TextureView(view.clone()),
-            Self::Sampler(sampler) => Resource::Sampler(sampler.clone()),
-        }
-    }
-    pub(super) fn resource(&self) -> wgpu::BindingResource<'_> {
-        match self {
-            Self::External(t) => wgpu::BindingResource::ExternalTexture(&t.raw),
-            Self::Buffer(b, offset, size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &b.raw,
-                offset: *offset,
-                size: *size,
-            }),
-            Self::Texture(v) => wgpu::BindingResource::TextureView(&v.raw),
-            Self::Sampler(s) => wgpu::BindingResource::Sampler(s),
+            Self::External(t) => out.push(Resource::ExternalTexture(t.clone())),
+            Self::Buffer(buffer, _, _) => out.push(Resource::Buffer(buffer.clone())),
+            Self::Texture(view) => out.push(Resource::TextureView(view.clone())),
+            Self::Sampler(sampler) => out.push(Resource::Sampler(sampler.clone())),
+            Self::Textures(views) => out.extend(views.iter().cloned().map(Resource::TextureView)),
+            Self::Samplers(samplers) => out.extend(samplers.iter().cloned().map(Resource::Sampler)),
         }
     }
 }
 
-pub(super) unsafe fn binding(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<Binding, ()> {
+/// The native references an entry's resource borrows, arrays included.
+enum Refs<'a> {
+    One(wgpu::BindingResource<'a>),
+    Views(Vec<&'a wgpu::TextureView>),
+    Samplers(Vec<&'a wgpu::Sampler>),
+}
+impl<'a> Refs<'a> {
+    fn of(binding: &'a Binding) -> Self {
+        match binding {
+            Binding::External(t) => Self::One(wgpu::BindingResource::ExternalTexture(&t.raw)),
+            Binding::Buffer(b, offset, size) => {
+                Self::One(wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &b.raw,
+                    offset: *offset,
+                    size: *size,
+                }))
+            }
+            Binding::Texture(v) => Self::One(wgpu::BindingResource::TextureView(&v.raw)),
+            Binding::Sampler(s) => Self::One(wgpu::BindingResource::Sampler(s)),
+            Binding::Textures(views) => Self::Views(views.iter().map(|v| &v.raw).collect()),
+            Binding::Samplers(samplers) => Self::Samplers(samplers.iter().collect()),
+        }
+    }
+    fn resource(&self) -> wgpu::BindingResource<'_> {
+        match self {
+            Self::One(r) => r.clone(),
+            Self::Views(views) => wgpu::BindingResource::TextureViewArray(views),
+            Self::Samplers(samplers) => wgpu::BindingResource::SamplerArray(samplers),
+        }
+    }
+}
+
+/// Creates a bind group of `values`, retaining every resource it binds.
+pub(super) unsafe fn bind_group(
+    g: *mut c_void,
+    c: &Arc<Client>,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    values: &[(u32, Binding)],
+) -> BindGroup {
+    let refs: Vec<_> = values.iter().map(|(_, b)| Refs::of(b)).collect();
+    let entries: Vec<_> = values
+        .iter()
+        .zip(&refs)
+        .map(|((binding, _), r)| wgpu::BindGroupEntry {
+            binding: *binding,
+            resource: r.resource(),
+        })
+        .collect();
+    let raw = checked(g, c, || {
+        c.context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &entries,
+            })
+    });
+    let mut resources = Vec::new();
+    for (_, b) in values {
+        b.retain(&mut resources);
+    }
+    BindGroup {
+        raw,
+        _resources: Arc::new(resources),
+    }
+}
+
+/// A host object usable as a bind group resource, or `None` for anything else.
+unsafe fn resource_object(
+    g: *mut c_void,
+    value: u64,
+    c: &Arc<Client>,
+) -> Result<Option<Binding>, ()> {
     // Check host brands without invoking user-visible getters or relying on
     // instanceof (whose prototype is writable by application code).
     let hosts: Vec<_> = {
@@ -635,18 +714,58 @@ pub(super) unsafe fn binding(g: *mut c_void, value: u64, c: &Arc<Client>) -> Res
     let resource = hosts
         .into_iter()
         .find_map(|host| host_data::<Handle>(g, host, value).cloned());
-    if let Some(h) = resource {
-        if h.client.as_ref().map(|x| x.id) != Some(c.id) {
-            invalid(g, "Bind group resource belongs to a different device")?;
+    let Some(h) = resource else {
+        return Ok(None);
+    };
+    if h.client.as_ref().map(|x| x.id) != Some(c.id) {
+        invalid(g, "Bind group resource belongs to a different device")?;
+    }
+    Ok(Some(match h.resource {
+        Resource::ExternalTexture(t) => Binding::External(t),
+        Resource::TextureView(v) => Binding::Texture(v),
+        Resource::Sampler(s) => Binding::Sampler(s),
+        _ => {
+            invalid(g, "Unsupported bind group resource interface")?;
+            unreachable!()
         }
-        match h.resource {
-            Resource::ExternalTexture(t) => return Ok(Binding::External(t)),
-            Resource::TextureView(v) => return Ok(Binding::Texture(v)),
-            Resource::Sampler(s) => return Ok(Binding::Sampler(s)),
+    }))
+}
+
+/// A sequence of texture views or samplers bound to one binding array entry.
+unsafe fn binding_array(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<Binding, ()> {
+    if !c.features.intersects(BINDING_ARRAYS) {
+        invalid(g, "An array of resources requires a binding array feature")?;
+    }
+    let mut views = Vec::new();
+    let mut samplers = Vec::new();
+    for item in seq(g, value)? {
+        match resource_object(g, item.v, c)? {
+            Some(Binding::Texture(v)) if samplers.is_empty() => views.push(v),
+            Some(Binding::Sampler(s)) if views.is_empty() => samplers.push(s),
             _ => {
-                invalid(g, "Unsupported bind group resource interface")?;
+                invalid(
+                    g,
+                    "A binding array holds only texture views or only samplers",
+                )?;
             }
         }
+    }
+    Ok(match (views.is_empty(), samplers.is_empty()) {
+        (false, _) => Binding::Textures(views),
+        (_, false) => Binding::Samplers(samplers),
+        _ => {
+            invalid(g, "A binding array needs at least one resource")?;
+            unreachable!()
+        }
+    })
+}
+
+pub(super) unsafe fn binding(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<Binding, ()> {
+    if let Some(b) = resource_object(g, value, c)? {
+        return Ok(b);
+    }
+    if is_cell(value) && texture::is_sequence(g, value)? {
+        return binding_array(g, value, c);
     }
     let b = field(g, value, "buffer")?;
     let h = owned(g, b.v, Kind::Buffer, c)?;
@@ -686,36 +805,12 @@ unsafe fn create_bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
             let res = required(g, value.v, "resource")?;
             values.push((index, binding(g, res.v, &c)?));
         }
-        let entries: Vec<_> = values
-            .iter()
-            .map(|(binding, value)| wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: value.resource(),
-            })
-            .collect();
-        let raw = checked(g, &c, || {
-            c.context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&label),
-                    layout: &layout,
-                    entries: &entries,
-                })
-        });
-        let resources = Arc::new(
-            values
-                .iter()
-                .map(|(_, binding)| binding.retained())
-                .collect(),
-        );
+        let group = bind_group(g, &c, &label, &layout, &values);
         Ok(wrap_labeled(
             g,
             Kind::BindGroup,
             Some(c),
-            Resource::BindGroup(BindGroup {
-                raw,
-                _resources: resources,
-            }),
+            Resource::BindGroup(group),
             &label,
         ))
     })

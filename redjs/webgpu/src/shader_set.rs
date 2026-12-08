@@ -583,31 +583,12 @@ unsafe fn bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
             };
             values.push((entry.binding, resource));
         }
-        let entries: Vec<_> = values
-            .iter()
-            .map(|(binding, value)| wgpu::BindGroupEntry {
-                binding: *binding,
-                resource: value.resource(),
-            })
-            .collect();
-        let raw = checked(g, &c, || {
-            c.context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&label),
-                    layout: &group.layout,
-                    entries: &entries,
-                })
-        });
-        let resources = Arc::new(values.iter().map(|(_, b)| b.retained()).collect());
+        let bind_group = compute::bind_group(g, &c, &label, &group.layout, &values);
         Ok(wrap_labeled(
             g,
             Kind::BindGroup,
             Some(c),
-            Resource::BindGroup(compute::BindGroup {
-                raw,
-                _resources: resources,
-            }),
+            Resource::BindGroup(bind_group),
             &label,
         ))
     })
