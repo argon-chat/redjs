@@ -16,6 +16,8 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"
 naga = { version = "31.0.1", default-features = false }
 wgpu-naga-bridge = "31.0.1"
 pollster = "0.4"
+# Whether precompiled DXIL was built from the WGSL shipped with it.
+sha2 = "0.10"
 # Exact IEEE f16 encoding for external-image texture uploads.
 half = { version = "2", default-features = false }
 

@@ -367,7 +367,7 @@ fn shader_model(text: &str) -> Option<(u8, u8)> {
 /// The highest shader model the D3D12 device runs. wgpu-hal's own is capped by its compiler: 5.1
 /// with FXC, on a device that runs DXIL.
 #[cfg(windows)]
-fn dx12_shader_model(device: &wgpu::Device) -> Option<(u8, u8)> {
+pub(crate) fn dx12_shader_model(device: &wgpu::Device) -> Option<(u8, u8)> {
     use windows::Win32::Graphics::Direct3D12 as d3d;
     // SAFETY: the raw device is only queried, and the guard keeps it alive meanwhile.
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
@@ -405,7 +405,7 @@ fn dx12_shader_model(device: &wgpu::Device) -> Option<(u8, u8)> {
 }
 
 #[cfg(not(windows))]
-fn dx12_shader_model(_device: &wgpu::Device) -> Option<(u8, u8)> {
+pub(crate) fn dx12_shader_model(_device: &wgpu::Device) -> Option<(u8, u8)> {
     None
 }
 
@@ -931,7 +931,7 @@ pub(super) struct Unusable {
 
 /// DXIL the D3D12 runtime runs: a DXBC container whose hash DXC's validator filled in. An
 /// unsigned container keeps it zero, and D3D12 refuses it.
-fn signed_dxil(code: &[u8]) -> bool {
+pub(crate) fn signed_dxil(code: &[u8]) -> bool {
     code.len() >= 20 && code.starts_with(b"DXBC") && code[4..20].iter().any(|&b| b != 0)
 }
 

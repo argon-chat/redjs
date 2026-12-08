@@ -2,7 +2,7 @@
 //! Canvas presentation and external image conversion live in separate modules.
 use super::*;
 #[path = "external.rs"]
-mod external;
+pub(crate) mod external;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct Texture {

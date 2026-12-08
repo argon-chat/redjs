@@ -1359,11 +1359,145 @@ fn run_forced(model: wgpu::DxcShaderModel) {
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect();
     assert_eq!(words, [3, 10, 17, 24], "forced {model:?}");
+    assert_eq!(
+        forced_video_copy(&device, &queue),
+        [100, 50, 25, 128],
+        "forced {model:?}: the video copy"
+    );
     eprintln!(
         "forced {model:?}: DXIL ran, WGSL explained; subgroups {}, int64 {}",
         adapter.features().contains(wgpu::Features::SUBGROUP),
         adapter.features().contains(wgpu::Features::SHADER_INT64)
     );
+}
+
+/// wgpu-core compiles WGSL to normalize the timestamps of a device whose period is not 1 ns, as
+/// WARP's is: at a forced shader model that would fail the device.
+#[cfg(windows)]
+#[test]
+fn webgpu_a_forced_shader_model_creates_devices_that_count_timestamps_in_other_units() {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::DX12;
+    descriptor.flags |= wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION;
+    backend::force_shader_model(&mut descriptor, wgpu::DxcShaderModel::V6_0);
+    let instance = wgpu::Instance::new(descriptor);
+    let Ok(warp) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    })) else {
+        eprintln!("forced shader model: no WARP adapter");
+        return;
+    };
+    let (_, queue) = pollster::block_on(warp.request_device(&Default::default()))
+        .expect("a device at a forced shader model");
+    eprintln!("WARP timestamp period: {}", queue.get_timestamp_period());
+    let adapter = backend::Adapter {
+        raw: Arc::new(warp),
+        shared: None,
+    };
+    assert!(!adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+}
+
+/// A premultiplying copy of a plane of (200, 100, 50, 128), through the precompiled video copy.
+#[cfg(windows)]
+fn forced_video_copy(device: &wgpu::Device, queue: &wgpu::Queue) -> [u8; 4] {
+    use wgpu::util::DeviceExt;
+    let texture = |usage| wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+    let plane = device.create_texture_with_data(
+        queue,
+        &texture(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST),
+        Default::default(),
+        &[200, 100, 50, 128].repeat(16),
+    );
+    let target = device.create_texture(&texture(
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    ));
+    let pipeline = crate::texture::external::video_blit::pipeline(
+        device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        None,
+    );
+    let params: Vec<u8> = [0u32, 0, 0, 0, 4, 0, 1, 0]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &params,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let plane_view = plane.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&plane_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+        ],
+    });
+    let view = target.create_view(&Default::default());
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            },
+        },
+        target.size(),
+    );
+    queue.submit([encoder.finish()]);
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let pixels = read.slice(..).get_mapped_range().unwrap();
+    [pixels[0], pixels[1], pixels[2], pixels[3]]
 }
 
 #[test]

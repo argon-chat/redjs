@@ -13,6 +13,7 @@ pub mod canvas;
 mod compute;
 mod passthrough;
 pub mod pipeline_cache;
+pub mod precompiled;
 mod query;
 mod ray;
 mod readback;

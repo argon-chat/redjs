@@ -220,8 +220,8 @@ impl Dx12Shaders {
             .filter(|p| std::path::Path::new(p).is_file())
     }
 
-    /// The shader model instances are forced to with no compiler for it. Then the shaders a host
-    /// compiles from WGSL at run time fail too, a canvas presenter's among them.
+    /// The shader model instances are forced to with no compiler for it. WGSL fails to compile
+    /// then; a host's own shaders run from [`crate::precompiled`] DXIL.
     pub fn forced_shader_model(&self) -> Option<wgpu::DxcShaderModel> {
         self.shader_model
             .filter(|_| cfg!(windows) && self.dxc_path().is_none() && !dxc_found())
@@ -243,8 +243,9 @@ pub fn configure_dx12(descriptor: &mut wgpu::InstanceDescriptor) {
     configure_dx12_with(descriptor, &dx12_shaders());
 }
 
-/// Forcing a shader model without a DXC also turns off wgpu's validation of indirect calls: it
-/// compiles WGSL of its own when the device is created.
+/// Forcing a shader model without a DXC also turns off wgpu's validation of indirect calls and its
+/// timestamp normalization: each compiles WGSL of its own when the device is created. Set the
+/// instance's other flags first.
 pub fn configure_dx12_with(descriptor: &mut wgpu::InstanceDescriptor, shaders: &Dx12Shaders) {
     let dx12 = &mut descriptor.backend_options.dx12;
     if let Some(path) = shaders.dxc_path() {
@@ -265,9 +266,10 @@ pub(crate) fn force_shader_model(
     // SAFETY: the device's own highest model still caps it, and precompiled DXIL is checked
     // against that before it runs. FXC cannot compile for it, which `explain` reports.
     dx12.force_shader_model = unsafe { wgpu::ForceShaderModelToken::with_shader_model(model) };
-    descriptor
-        .flags
-        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    descriptor.flags.remove(
+        wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL
+            | wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION,
+    );
     FORCED_SHADER_MODEL.store(true, Ordering::Release);
 }
 
@@ -381,16 +383,23 @@ pub fn shareable_capabilities(adapter: &wgpu::Adapter) -> (wgpu::Features, wgpu:
 
 impl Adapter {
     pub fn features(&self) -> wgpu::Features {
-        match &self.shared {
-            // WebGPU resolves timestamps in nanoseconds; an unnormalized
-            // device period cannot honour that.
-            Some(c) if c.queue.get_timestamp_period() != 1.0 => {
-                self.raw.features()
-                    - wgpu::Features::TIMESTAMP_QUERY
-                    - wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-                    - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+        // WebGPU resolves timestamps in nanoseconds; an unnormalized device period cannot honour
+        // that. A forced shader model leaves an instance of redjs's own unnormalized, whatever
+        // the period of its devices.
+        let unnormalized = match &self.shared {
+            Some(c) => c.queue.get_timestamp_period() != 1.0,
+            None => {
+                FORCED_SHADER_MODEL.load(Ordering::Acquire)
+                    && self.raw.get_info().backend == wgpu::Backend::Dx12
             }
-            _ => self.raw.features(),
+        };
+        if unnormalized {
+            self.raw.features()
+                - wgpu::Features::TIMESTAMP_QUERY
+                - wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+                - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+        } else {
+            self.raw.features()
         }
     }
 

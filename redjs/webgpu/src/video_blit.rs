@@ -2,26 +2,77 @@
 use super::*;
 use wgpu::util::DeviceExt;
 
-const BLIT: &str = r#"
-struct Params { src: vec2u, dst: vec2u, height: u32, flip: u32, premultiply: u32, srgb: u32 };
-@group(0) @binding(0) var plane: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> p: Params;
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    let xy = array(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
-    return vec4f(xy[i], 0, 1);
+pub(crate) static VIDEO_COPY: precompiled::Precompiled = precompiled::Precompiled {
+    label: "Video copy",
+    wgsl: include_str!("../shaders/video-copy.wgsl"),
+    dxil: include_bytes!("../shaders/video-copy.dxil"),
+};
+
+pub(crate) fn pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Video copy"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Video copy"),
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: 0,
+    });
+    precompiled::build(device, &VIDEO_COPY, |modules| {
+        let (vertex, vs) = modules.stage("vs");
+        let (fragment, fs) = modules.stage("fs");
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Video copy"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: vertex,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: fragment,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache,
+        })
+    })
 }
-@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    var xy = vec2u(pos.xy) - p.dst;
-    if p.flip != 0 { xy.y = p.height - 1u - xy.y; }
-    let color = textureLoad(plane, p.src + xy, 0);
-    var rgb = color.rgb;
-    if p.premultiply != 0 { rgb *= color.a; }
-    if p.srgb != 0 {
-        rgb = select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045));
-    }
-    return vec4f(rgb, color.a);
-}
-"#;
 
 pub(super) fn copy(
     client: &Client,
@@ -40,35 +91,11 @@ pub(super) fn copy(
         .unwrap()
         .entry(format)
         .or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Video copy"),
-                source: wgpu::ShaderSource::Wgsl(BLIT.into()),
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Video copy"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: client.context.pipeline_cache().map(|c| &c.cache),
-            })
+            pipeline(
+                device,
+                format,
+                client.context.pipeline_cache().map(|c| &c.cache),
+            )
         })
         .clone();
     let params: Vec<_> = [

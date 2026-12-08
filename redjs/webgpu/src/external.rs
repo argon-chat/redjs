@@ -2,7 +2,7 @@
 use super::*;
 use redjs::webapi::image::{external_pixels, ExternalImage};
 #[path = "video_blit.rs"]
-mod video_blit;
+pub(crate) mod video_blit;
 
 unsafe fn source_origin(g: *mut c_void, value: u64) -> Result<(u32, u32), ()> {
     if value == UNDEF || value == NULL {
