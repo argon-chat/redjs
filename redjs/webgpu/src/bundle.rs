@@ -53,7 +53,7 @@ unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
             color_formats.push(if f.v == NULL || f.v == UNDEF {
                 None
             } else {
-                Some(texture::parse_format(g, f.v)?)
+                Some(texture::parse_format(g, f.v, &c)?)
             });
         }
         let depth = field(g, d.v, "depthStencilFormat")?;
@@ -61,13 +61,13 @@ unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
             None
         } else {
             Some(wgpu::RenderBundleDepthStencil {
-                format: texture::parse_format(g, depth.v)?,
+                format: texture::parse_format(g, depth.v, &c)?,
                 depth_read_only: boolean(g, field(g, d.v, "depthReadOnly")?.v),
                 stencil_read_only: boolean(g, field(g, d.v, "stencilReadOnly")?.v),
             })
         };
         let sample_count = uint(g, field(g, d.v, "sampleCount")?.v, 1)?;
-        let multiview = texture::multiview_mask(g, d.v, &c)?;
+        let multiview = texture::multiview_mask(g, d.v, &c, texture::Views::Pass)?;
         if color_formats.len() > c.limits.max_color_attachments as usize {
             validation(
                 g,

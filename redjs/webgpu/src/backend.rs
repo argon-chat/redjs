@@ -169,6 +169,119 @@ pub fn set_standalone_backends(backends: Option<wgpu::Backends>) {
     *standalone_slot().write().unwrap() = backends;
 }
 
+/// How D3D12 compiles shaders, for redjs's own instances and those [`configure_dx12`] sets up.
+#[derive(Clone, Debug, Default)]
+pub struct Dx12Shaders {
+    /// A `dxcompiler.dll` to compile WGSL with, instead of the one wgpu looks for beside the exe.
+    pub dxc: Option<String>,
+    /// Without a DXC, run at shader model 6 all the same ([`BLOB_SHADER_MODEL`]), so its
+    /// features are offered and precompiled DXIL runs; WGSL compiled at run time then fails.
+    pub shader_model_6: bool,
+}
+
+/// The shader model of the DXIL in shader sets, as redslangc builds it.
+pub const BLOB_SHADER_MODEL: wgpu::DxcShaderModel = wgpu::DxcShaderModel::V6_0;
+
+fn dx12_slot() -> &'static RwLock<Dx12Shaders> {
+    static SHADERS: OnceLock<RwLock<Dx12Shaders>> = OnceLock::new();
+    SHADERS.get_or_init(RwLock::default)
+}
+
+static FORCED_SHADER_MODEL: AtomicBool = AtomicBool::new(false);
+
+/// Applies to instances created after it.
+pub fn set_dx12_shaders(shaders: Dx12Shaders) {
+    *dx12_slot().write().unwrap() = shaders;
+}
+
+impl Dx12Shaders {
+    fn dxc_path(&self) -> Option<&str> {
+        self.dxc
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).is_file())
+    }
+
+    /// Whether instances run at shader model 6 with no compiler for it. Then the shaders a host
+    /// compiles from WGSL at run time fail too, a canvas presenter's among them.
+    pub fn forces_shader_model(&self) -> bool {
+        self.shader_model_6 && cfg!(windows) && self.dxc_path().is_none() && !dxc_found()
+    }
+}
+
+/// What [`set_dx12_shaders`] chose.
+pub fn dx12_shaders() -> Dx12Shaders {
+    dx12_slot().read().unwrap().clone()
+}
+
+/// Sets the D3D12 shader compiler of an instance about to be created, as [`set_dx12_shaders`]
+/// chose.
+pub fn configure_dx12(descriptor: &mut wgpu::InstanceDescriptor) {
+    configure_dx12_with(descriptor, &dx12_shaders());
+}
+
+/// Forcing shader model 6 without a DXC also turns off wgpu's validation of indirect calls: it
+/// compiles WGSL of its own when the device is created.
+pub fn configure_dx12_with(descriptor: &mut wgpu::InstanceDescriptor, shaders: &Dx12Shaders) {
+    let dx12 = &mut descriptor.backend_options.dx12;
+    if let Some(path) = shaders.dxc_path() {
+        dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+            dxc_path: path.to_string(),
+        };
+    } else if shaders.forces_shader_model() {
+        force_shader_model(descriptor);
+    }
+}
+
+pub(crate) fn force_shader_model(descriptor: &mut wgpu::InstanceDescriptor) {
+    let dx12 = &mut descriptor.backend_options.dx12;
+    dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    // SAFETY: the device's own highest model still caps it, and precompiled DXIL is checked
+    // against that before it runs. FXC cannot compile for it, which `explain` reports.
+    dx12.force_shader_model =
+        unsafe { wgpu::ForceShaderModelToken::with_shader_model(BLOB_SHADER_MODEL) };
+    descriptor
+        .flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    FORCED_SHADER_MODEL.store(true, Ordering::Release);
+}
+
+/// Whether wgpu's `Auto` compiler would find a `dxcompiler.dll`, as it looks for one.
+#[cfg(windows)]
+fn dxc_found() -> bool {
+    use windows::Win32::{Foundation::FreeLibrary, System::LibraryLoader::LoadLibraryW};
+    // SAFETY: the library is loaded only to see that it can be, and freed at once.
+    unsafe {
+        match LoadLibraryW(windows::core::w!("dxcompiler.dll")) {
+            Ok(module) => {
+                let _ = FreeLibrary(module);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn dxc_found() -> bool {
+    false
+}
+
+/// A native error, with the way out when WGSL failed to compile only because shader model 6 was
+/// forced without a DXC.
+pub(crate) fn explain(message: String) -> String {
+    if FORCED_SHADER_MODEL.load(Ordering::Acquire)
+        && message.contains("unrecognized compiler target")
+    {
+        format!(
+            "WGSL cannot be compiled at run time here: this app runs WebGPU at shader model 6 \
+             without a DirectX shader compiler. Ship the shader precompiled in a shader set, or \
+             put dxcompiler.dll beside the executable.\n{message}"
+        )
+    } else {
+        message
+    }
+}
+
 pub async fn request_adapter(options: AdapterOptions) -> Result<Option<Adapter>, String> {
     let host = host_slot().read().unwrap().clone();
     if let Some(host) = host {
@@ -190,6 +303,7 @@ pub async fn request_adapter(options: AdapterOptions) -> Result<Option<Adapter>,
                 wgpu::Backends::PRIMARY
             });
     descriptor.flags |= wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION;
+    configure_dx12(&mut descriptor);
     let instance = wgpu::Instance::new(descriptor);
     match instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -424,10 +538,16 @@ pub struct GpuError {
     pub message: String,
 }
 
+/// A resource a device's `destroy()` releases besides buffers and textures.
+pub(crate) trait Destroy: Send + Sync {
+    fn destroy(&self);
+}
+
 #[derive(Default)]
 struct Resources {
     buffers: Vec<Weak<wgpu::Buffer>>,
     textures: Vec<Weak<wgpu::Texture>>,
+    others: Vec<Weak<dyn Destroy>>,
 }
 
 /// One logical JavaScript GPUDevice. Resource brands use this id even when
@@ -514,6 +634,17 @@ impl Client {
         }
     }
 
+    pub(crate) fn track_destroyable(&self, resource: Arc<dyn Destroy>) {
+        let mut resources = self.resources.lock().unwrap();
+        if self.destroyed.load(Ordering::Acquire) {
+            drop(resources);
+            resource.destroy();
+        } else {
+            resources.others.retain(|r| r.strong_count() != 0);
+            resources.others.push(Arc::downgrade(&resource));
+        }
+    }
+
     /// Transfers an expired canvas buffer to a host presentation owner. Its JS
     /// wrapper is already invalid; physical destruction now follows that owner.
     pub(super) fn release_presented_texture(&self, texture: &Arc<wgpu::Texture>) -> bool {
@@ -542,6 +673,9 @@ impl Client {
         }
         for texture in resources.textures.into_iter().filter_map(|t| t.upgrade()) {
             texture.destroy();
+        }
+        for other in resources.others.into_iter().filter_map(|r| r.upgrade()) {
+            other.destroy();
         }
     }
 
@@ -592,7 +726,7 @@ impl Client {
                 wgpu::Error::OutOfMemory { .. } => "out-of-memory",
                 wgpu::Error::Internal { .. } => "internal",
             };
-            self.record_error(kind, error.to_string());
+            self.record_error(kind, explain(error.to_string()));
         }
         result
     }

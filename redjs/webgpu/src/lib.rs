@@ -263,6 +263,9 @@ unsafe fn boolean(g: *mut c_void, v: u64) -> bool {
     glue::rjs_to_boolean(g, v) != 0
 }
 unsafe fn seq(g: *mut c_void, v: u64) -> Result<Vec<Val>, ()> {
+    seq_up_to(g, v, 65536)
+}
+unsafe fn seq_up_to(g: *mut c_void, v: u64, max: u32) -> Result<Vec<Val>, ()> {
     if v == UNDEF {
         return Ok(Vec::new());
     }
@@ -279,7 +282,7 @@ unsafe fn seq(g: *mut c_void, v: u64) -> Result<Vec<Val>, ()> {
         }
     };
     let n = uint(g, field(g, arr.v, "length")?.v, 0)?;
-    if n > 65536 {
+    if n > max {
         throw_type_error(g, "WebGPU descriptor sequence is too large");
         return Err(());
     }
@@ -418,6 +421,8 @@ fn resource_alive(r: &Resource) -> bool {
         Resource::BindGroup(b) => b._resources.iter().all(resource_alive),
         Resource::QuerySet(q) => !q.destroyed.load(Ordering::Acquire),
         Resource::Bundle(b) => b.resources.iter().all(resource_alive),
+        Resource::Blas(b) => !b.destroyed(),
+        Resource::Tlas(t) => !t.destroyed(),
         _ => true,
     }
 }
@@ -1154,6 +1159,8 @@ fn raise_native_limits(limits: &mut wgpu::Limits, features: Features, adapter: &
         limits.max_tlas_instance_count = adapter.max_tlas_instance_count;
         limits.max_acceleration_structures_per_shader_stage =
             adapter.max_acceleration_structures_per_shader_stage;
+        limits.max_buffers_and_acceleration_structures_per_shader_stage =
+            adapter.max_buffers_and_acceleration_structures_per_shader_stage;
     }
     if features.contains(Features::EXPERIMENTAL_MESH_SHADER) {
         limits.max_task_workgroup_total_count = adapter.max_task_workgroup_total_count;
@@ -1243,6 +1250,7 @@ unsafe fn limits_object(g: *mut c_void, l: &wgpu::Limits) -> u64 {
         maxBlasGeometryCount => max_blas_geometry_count,
         maxTlasInstanceCount => max_tlas_instance_count,
         maxAccelerationStructuresPerShaderStage => max_acceleration_structures_per_shader_stage,
+        maxBuffersAndAccelerationStructuresPerShaderStage => max_buffers_and_acceleration_structures_per_shader_stage,
         maxTaskWorkgroupTotalCount => max_task_workgroup_total_count,
         maxTaskWorkgroupsPerDimension => max_task_workgroups_per_dimension,
         maxMeshWorkgroupTotalCount => max_mesh_workgroup_total_count,

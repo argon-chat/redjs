@@ -60,6 +60,36 @@ impl backend::GpuHost for SharedHost {
     }
 }
 
+/// A dxcompiler.dll for the shader model 6 tests: `SK_TEST_DXC` (a path, or `0` for none), else
+/// the one redslangc brought into Skathi's cache, else the newest Windows SDK's.
+fn test_dxc() -> Option<String> {
+    if let Ok(named) = std::env::var("SK_TEST_DXC") {
+        return (named != "0").then_some(named);
+    }
+    let newest = |dir: std::path::PathBuf, inner: &str| {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join(inner).join("dxcompiler.dll"))
+            .filter(|p| p.is_file())
+            .collect();
+        found.sort();
+        found.pop()
+    };
+    let cache = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("skathi").join("redslangc"));
+    let sdk = std::env::var_os("ProgramFiles(x86)").map(|d| {
+        std::path::PathBuf::from(d)
+            .join("Windows Kits")
+            .join("10")
+            .join("bin")
+    });
+    cache
+        .and_then(|d| newest(d, ""))
+        .or_else(|| sdk.and_then(|d| newest(d, "x64")))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 fn physical() -> Arc<backend::Context> {
     static GPU: OnceLock<Arc<backend::Context>> = OnceLock::new();
     GPU.get_or_init(|| {
@@ -70,6 +100,21 @@ fn physical() -> Arc<backend::Context> {
             wgpu::Backends::PRIMARY
         };
         descriptor.flags |= wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION;
+        if cfg!(target_os = "windows") {
+            let dxc = test_dxc();
+            match &dxc {
+                Some(path) => eprintln!("WebGPU tests: D3D12 shaders through DXC ({path})"),
+                None => eprintln!(
+                    "WebGPU tests: D3D12 shaders through FXC; no dxcompiler.dll found, so the \
+                     shader model 6 features skip"
+                ),
+            }
+            backend::set_dx12_shaders(backend::Dx12Shaders {
+                dxc,
+                shader_model_6: false,
+            });
+            backend::configure_dx12(&mut descriptor);
+        }
         let instance = wgpu::Instance::new(descriptor);
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))

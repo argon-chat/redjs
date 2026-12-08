@@ -204,12 +204,31 @@ unsafe fn resolve(g: *mut c_void, cf: *mut c_void) -> u64 {
     })
 }
 
-/// The `(querySet, queryIndex)` arguments of a `writeTimestamp`.
+/// The `(querySet, queryIndex)` arguments of a `writeTimestamp` in an encoder or, with `in_pass`,
+/// a pass.
 pub(super) unsafe fn timestamp_target(
     g: *mut c_void,
     cf: *mut c_void,
     c: &Arc<Client>,
+    in_pass: bool,
 ) -> Result<(Arc<QuerySet>, u32), ()> {
+    let (feature, name) = if in_pass {
+        (
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+            "wgpu-timestamp-query-inside-passes",
+        )
+    } else {
+        (
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            "wgpu-timestamp-query-inside-encoders",
+        )
+    };
+    if !c.features.contains(feature) {
+        invalid(
+            g,
+            &format!("writeTimestamp here needs the '{name}' feature"),
+        )?;
+    }
     let h = owned(g, cf_arg(cf, 0), Kind::QuerySet, c)?;
     let Resource::QuerySet(set) = h.resource else {
         unreachable!()
@@ -225,7 +244,7 @@ unsafe fn encoder_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
         let Resource::Encoder(encoder) = h.resource else {
             unreachable!()
         };
-        let (set, index) = timestamp_target(g, cf, &c)?;
+        let (set, index) = timestamp_target(g, cf, &c, false)?;
         compute::retain_encoder(&encoder, &[Resource::QuerySet(set.clone())]);
         compute::with_encoder(g, &c, &encoder, |e| e.write_timestamp(&set.raw, index))?;
         Ok(UNDEF)
@@ -240,7 +259,7 @@ unsafe fn compute_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
         let Resource::ComputePass(pass) = h.resource else {
             unreachable!()
         };
-        let (set, index) = timestamp_target(g, cf, &c)?;
+        let (set, index) = timestamp_target(g, cf, &c, true)?;
         compute::retain_pass(&pass, &[Resource::QuerySet(set.clone())]);
         compute::with_pass(g, &c, &pass, |p| p.write_timestamp(&set.raw, index))?;
         Ok(UNDEF)

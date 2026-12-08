@@ -402,7 +402,7 @@ unsafe fn configure(g: *mut c_void, cf: *mut c_void) -> u64 {
         let mut names = Vec::new();
         for v in seq(g, field(g, d.v, "viewFormats")?.v)? {
             let name = text(g, v.v, "")?;
-            let f = texture::parse_format(g, v.v)?;
+            let f = texture::parse_format(g, v.v, &c)?;
             if f.remove_srgb_suffix() != format {
                 invalid(
                     g,

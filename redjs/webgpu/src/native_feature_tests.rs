@@ -149,6 +149,32 @@ fn webgpu_nv12_and_p010_planes_are_written_and_read_through_plane_views() {
 }
 
 #[test]
+fn webgpu_planar_textures_are_2d_with_one_mip_level() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const out = [];
+      for (const [format, features] of [['nv12', ['wgpu-texture-format-nv12']], ['p010', ['wgpu-texture-format-p010', 'wgpu-texture-format-16-bit-norm']]]) {
+        const fd = await featured(...features);
+        if (!fd) { out.push(format + ':unsupported'); continue; }
+        const make = extra => () => fd.createTexture({size: [4, 4], format, usage: GPUTextureUsage.TEXTURE_BINDING, ...extra});
+        const refused = [make({mipLevelCount: 2}), make({dimension: '3d', size: [4, 4, 2]})].map(typeError);
+        out.push(format + ':' + refused.join() + '/' + (await computeValues(fd, [1])).join());
+        fd.destroy();
+      }
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "planar descriptors",
+        &result,
+        &["nv12:true,true/10", "p010:true,true/10"],
+    );
+}
+
+#[test]
 fn webgpu_texture_atomics_need_their_feature_and_add_up() {
     let _host = HostGuard::new();
     let c = ctx();
@@ -535,8 +561,7 @@ fn webgpu_clear_texture_zeroes_the_given_range() {
         const e = device.createCommandEncoder(); e.copyTextureToBuffer({texture: t}, {buffer: b, bytesPerRow: 256, rowsPerImage: 1}, [1, 1, 2]); device.queue.submit([e.finish()]);
         const w = await words(device, b); return [w[0], w[64]].join(',');
       };
-      const refused = await scope(() => { const e = d.createCommandEncoder(); e.clearTexture(fill(d)); e.finish(); });
-      const out = ['gated:' + (refused instanceof GPUValidationError)];
+      const out = ['gated:' + typeError(() => d.createCommandEncoder().clearTexture(fill(d)))];
       const fd = await featured('wgpu-clear-texture');
       if (!fd) return out.concat('clear:unsupported').join(';');
       const layer = fill(fd), all = fill(fd);
@@ -565,8 +590,11 @@ fn webgpu_timestamps_written_inside_encoders_and_passes_are_ordered() {
       if (adapter.features.has('timestamp-query')) {
         const plain = await adapter.requestDevice({requiredFeatures: ['timestamp-query']});
         const set = plain.createQuerySet({type: 'timestamp', count: 1});
-        const refused = await scope(() => { const e = plain.createCommandEncoder(); e.writeTimestamp(set, 0); e.finish(); }, plain);
-        out.push('gated:' + (refused instanceof GPUValidationError));
+        const target = plain.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+        const e = () => plain.createCommandEncoder();
+        const refused = [() => e().writeTimestamp(set, 0), () => e().beginComputePass().writeTimestamp(set, 0),
+          () => e().beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store'}]}).writeTimestamp(set, 0)];
+        out.push('gated:' + refused.every(typeError));
         plain.destroy();
       } else out.push('gated:unsupported');
       const fd = await featured('wgpu-timestamp-query-inside-encoders', 'wgpu-timestamp-query-inside-passes');
@@ -616,15 +644,11 @@ fn webgpu_multi_draw_indirect_count_draws_what_the_count_buffer_says() {
         return {args, indexed, counter, index, vertices};
       };
       const plain = buffers(d, 2);
-      const refused = await scope(() => {
-        const module = d.createShaderModule({code});
-        const pipeline = d.createRenderPipeline({layout: 'auto', vertex: {module, buffers: layout}, fragment: {module, targets: [{format: 'rgba8unorm'}]}});
-        const t = d.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
-        const e = d.createCommandEncoder();
-        const p = e.beginRenderPass({colorAttachments: [{view: t.createView(), loadOp: 'clear', storeOp: 'store'}]});
-        p.setPipeline(pipeline); p.setVertexBuffer(0, plain.vertices); p.multiDrawIndirectCount(plain.args, 0, plain.counter, 0, 2); p.end(); e.finish();
-      });
-      const out = ['gated:' + (refused instanceof GPUValidationError)];
+      const t = d.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+      const pass = () => d.createCommandEncoder().beginRenderPass({colorAttachments: [{view: t.createView(), loadOp: 'clear', storeOp: 'store'}]});
+      const refused = [() => pass().multiDrawIndirectCount(plain.args, 0, plain.counter, 0, 2),
+        () => pass().multiDrawIndexedIndirectCount(plain.indexed, 0, plain.counter, 0, 2)];
+      const out = ['gated:' + refused.every(typeError)];
       const fd = await featured('wgpu-multi-draw-indirect-count');
       if (!fd) return out.concat('count:unsupported').join(';');
       const one = buffers(fd, 1), two = buffers(fd, 2);
@@ -654,7 +678,7 @@ fn webgpu_multiview_renders_each_selected_layer() {
         r#"
       const out = ['gated:' + typeError(() => d.createRenderBundleEncoder({colorFormats: ['rgba8unorm'], multiviewMask: 3}))];
       const fd = await featured('wgpu-multiview', 'wgpu-selective-multiview');
-      if (!fd) return out.concat('views:unsupported').join(';');
+      if (!fd) return out.concat('views:unsupported', 'bounded:unsupported').join(';');
       const module = fd.createShaderModule({code: `
         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
           var p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3)); return vec4f(p[i], 0.5, 1); }
@@ -674,6 +698,12 @@ fn webgpu_multiview_renders_each_selected_layer() {
         return [0, 1, 2].map(l => bytes[l * 256] + ':' + bytes[l * 256 + 1]).join(' ');
       };
       out.push('views:' + await render(3) + '/' + await render(4));
+      const layers = fd.createTexture({size: [1, 1, 2], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+      const bounded = [0xFFFFFFFF, 2 ** fd.limits.maxMultiviewViewCount].flatMap(mask => [
+        () => fd.createRenderPipeline({layout: 'auto', multiviewMask: mask, vertex: {module}, fragment: {module, targets: [{format: 'rgba8unorm'}]}}),
+        () => fd.createCommandEncoder().beginRenderPass({multiviewMask: mask, colorAttachments: [{view: layers.createView({dimension: '2d-array'}), loadOp: 'clear', storeOp: 'store'}]}),
+        () => fd.createRenderBundleEncoder({colorFormats: ['rgba8unorm'], multiviewMask: mask})]);
+      out.push('bounded:' + bounded.map(typeError).join() + '/' + (await computeValues(fd, [1])).join());
       fd.destroy();
       return out.join(';');
     "#,
@@ -681,7 +711,11 @@ fn webgpu_multiview_renders_each_selected_layer() {
     each_ran_or_skipped(
         "multiview",
         &result,
-        &["gated:true", "views:0:255 51:255 0:0/0:0 0:0 102:255"],
+        &[
+            "gated:true",
+            "views:0:255 51:255 0:0/0:0 0:0 102:255",
+            "bounded:true,true,true,true,true,true/10",
+        ],
     );
 }
 
@@ -828,19 +862,29 @@ fn webgpu_mesh_pipelines_draw_what_task_and_mesh_shaders_emit() {
       };
       const out = ['gated:' + typeError(() => d.createMeshPipeline({layout: 'auto', mesh: {module: d.createShaderModule({code: '@compute @workgroup_size(1) fn main() {}'})}}))];
       const fd = await featured('wgpu-mesh-shader');
-      if (!fd) return out.concat(['task:unsupported', 'indirect:unsupported', 'count:unsupported', 'multiview:unsupported']).join(';');
+      if (!fd) return out.concat(['task:unsupported', 'indirect:unsupported', 'count:unsupported', 'multiview-gated:unsupported', 'multiview:unsupported']).join(';');
       const module = fd.createShaderModule({code});
       out.push('task:' + await render(fd, describe(fd, module, 'tasked', true), p => p.drawMeshTasks(1)));
       const indirect = await render(fd, describe(fd, module, 'direct'), p => p.drawMeshTasksIndirect(args(fd, [2, 1, 1]), 0));
       const multi = await render(fd, describe(fd, module, 'direct'), p => p.multiDrawMeshTasksIndirect(args(fd, [0, 1, 1, 2, 1, 1]), 0, 2));
-      out.push('indirect:' + indirect + '/' + multi);
+      let countGated = false;
+      await render(fd, describe(fd, module, 'direct'), p => { countGated = typeError(() => p.multiDrawMeshTasksIndirectCount(args(fd, [1, 1, 1]), 0, args(fd, [1]), 0, 1)); });
+      out.push('indirect:' + indirect + '/' + multi + '/' + countGated);
       fd.destroy();
       const cd = await featured('wgpu-mesh-shader', 'wgpu-multi-draw-indirect-count');
       if (cd) {
         const cm = cd.createShaderModule({code});
-        out.push('count:' + await render(cd, describe(cd, cm, 'direct'), p => p.multiDrawMeshTasksIndirectCount(args(cd, [1, 1, 1, 2, 1, 1]), 0, args(cd, [1]), 0, 2)));
+        const counted = await render(cd, describe(cd, cm, 'direct'), p => p.multiDrawMeshTasksIndirectCount(args(cd, [1, 1, 1, 2, 1, 1]), 0, args(cd, [1]), 0, 2));
+        const misaligned = await render(cd, describe(cd, cm, 'direct'), p => p.multiDrawMeshTasksIndirectCount(args(cd, [1, 1, 1]), 0, args(cd, [1, 1]), 2, 1));
+        out.push('count:' + counted + '/' + misaligned);
         cd.destroy();
       } else out.push('count:unsupported');
+      const md = await featured('wgpu-mesh-shader', 'wgpu-multiview');
+      if (md) {
+        const mm = md.createShaderModule({code});
+        out.push('multiview-gated:' + typeError(() => md.createMeshPipeline(describe(md, mm, 'direct', false, {multiviewMask: 3}))));
+        md.destroy();
+      } else out.push('multiview-gated:unsupported');
       const vd = await featured('wgpu-mesh-shader-multiview');
       if (vd) {
         const vm = vd.createShaderModule({code: code + `@mesh(out) @workgroup_size(1) fn viewed(@builtin(workgroup_id) w: vec3u, @builtin(view_index) v: u32) { half(f32(w.x) - 1, vec4f(f32(v), 1, 0, 1)); }`});
@@ -857,8 +901,9 @@ fn webgpu_mesh_pipelines_draw_what_task_and_mesh_shaders_emit() {
         &[
             "gated:true",
             "task:0,0,255,255|0,0,255,255",
-            "indirect:0,255,0,255|255,255,0,255/0,255,0,255|255,255,0,255",
-            "count:0,255,0,255|0,0,0,0",
+            "indirect:0,255,0,255|255,255,0,255/0,255,0,255|255,255,0,255/true",
+            "count:0,255,0,255|0,0,0,0/countOffset must be a multiple of 4",
+            "multiview-gated:true",
             "multiview:0,255,0,255|0,255,0,255 255,255,0,255|255,255,0,255",
         ],
     );
@@ -973,6 +1018,318 @@ fn webgpu_ray_queries_hit_the_instances_of_built_acceleration_structures() {
             "aabb:2,5,1500",
             "extended:true,1,3",
             "array:7,9",
+        ],
+    );
+}
+
+/// `testdata/fill.dxil`: redslangc 0.2.0's shader model 6.0 DXIL of
+/// `output[id.x] = id.x * 7 + 3` over `@group(0) @binding(0) var<storage, read_write>`.
+#[cfg(windows)]
+#[test]
+fn webgpu_shader_model_6_without_a_dxc_runs_dxil_and_explains_wgsl() {
+    let _host = HostGuard::new();
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::DX12;
+    backend::force_shader_model(&mut descriptor);
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features()
+            & (wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::TIMESTAMP_QUERY),
+        ..Default::default()
+    }))
+    .expect("a device at a forced shader model");
+    let wgsl = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+    });
+    let (_, error) = backend::scoped(&device, || {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &wgsl,
+            entry_point: None,
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    });
+    let explained = backend::explain(
+        error
+            .expect("WGSL compiled at shader model 6 by FXC")
+            .to_string(),
+    );
+    assert!(
+        explained.contains("put dxcompiler.dll beside the executable"),
+        "{explained}"
+    );
+    if !device
+        .features()
+        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        eprintln!("forced shader model: DXIL skipped, the adapter takes no passthrough shaders");
+        return;
+    }
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    // SAFETY: DXC built and signed the blob for this layout.
+    let module = unsafe {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            entry_points: vec![wgpu::PassthroughShaderEntryPoint {
+                name: "main".into(),
+                workgroup_size: (4, 1, 1),
+            }]
+            .into(),
+            dxil: Some(include_bytes!("../testdata/fill.dxil").as_slice().into()),
+            ..Default::default()
+        })
+    };
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            }),
+        ),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: output.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &read, 0, 16);
+    queue.submit([encoder.finish()]);
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let words: Vec<u32> = read
+        .slice(..)
+        .get_mapped_range()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    assert_eq!(words, [3, 10, 17, 24]);
+    eprintln!(
+        "forced shader model: DXIL ran, WGSL explained; subgroups {}, int64 {}",
+        adapter.features().contains(wgpu::Features::SUBGROUP),
+        adapter.features().contains(wgpu::Features::SHADER_INT64)
+    );
+}
+
+#[test]
+fn webgpu_clear_texture_refuses_a_range_outside_the_texture() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const fd = await featured('wgpu-clear-texture');
+      if (!fd) return 'range:unsupported';
+      const t = fd.createTexture({size: [1, 1, 2], format: 'r32uint', usage: GPUTextureUsage.COPY_DST});
+      const refused = [];
+      for (const range of [{baseMipLevel: 5}, {baseArrayLayer: 3}, {baseArrayLayer: 1, arrayLayerCount: 2}, {mipLevelCount: 2}]) {
+        const error = await scope(() => { const e = fd.createCommandEncoder(); e.clearTexture(t, range); fd.queue.submit([e.finish()]); }, fd);
+        refused.push(error instanceof GPUValidationError);
+      }
+      const works = (await computeValues(fd, [1])).join();
+      fd.destroy();
+      return 'range:' + refused.join() + '/' + works;
+    "#,
+    );
+    each_ran_or_skipped(
+        "clearTexture range",
+        &result,
+        &["range:true,true,true,true/10"],
+    );
+}
+
+#[test]
+fn webgpu_count_draws_refuse_a_misaligned_count_offset() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const fd = await featured('wgpu-multi-draw-indirect-count');
+      if (!fd) return 'misaligned:unsupported';
+      const module = fd.createShaderModule({code: `@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0, 0, 0.5, 1); }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(1); }`});
+      const pipeline = fd.createRenderPipeline({layout: 'auto', vertex: {module}, fragment: {module, targets: [{format: 'rgba8unorm'}]}, primitive: {topology: 'point-list'}});
+      const usage = GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
+      const args = fd.createBuffer({size: 20, usage}); fd.queue.writeBuffer(args, 0, new Uint32Array([1, 1, 0, 0, 0]));
+      const counter = fd.createBuffer({size: 8, usage}); fd.queue.writeBuffer(counter, 0, new Uint32Array([1, 1]));
+      const index = fd.createBuffer({size: 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST});
+      const target = fd.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT});
+      const draw = f => scope(() => {
+        const e = fd.createCommandEncoder();
+        const p = e.beginRenderPass({colorAttachments: [{view: target.createView(), loadOp: 'clear', storeOp: 'store'}]});
+        p.setPipeline(pipeline); p.setIndexBuffer(index, 'uint16'); f(p); p.end(); fd.queue.submit([e.finish()]);
+      }, fd);
+      const errors = [await draw(p => p.multiDrawIndirectCount(args, 0, counter, 2, 1)),
+        await draw(p => p.multiDrawIndexedIndirectCount(args, 0, counter, 2, 1))];
+      const works = (await computeValues(fd, [1])).join();
+      fd.destroy();
+      return 'misaligned:' + errors.map(e => e instanceof GPUValidationError).join() + '/' + works;
+    "#,
+    );
+    each_ran_or_skipped(
+        "misaligned countOffset",
+        &result,
+        &["misaligned:true,true/10"],
+    );
+}
+
+#[test]
+fn webgpu_native_values_are_type_errors_on_a_device_without_their_feature() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const t = d.createTexture({size: [4, 4], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+      const plain = [
+        () => t.createView({format: 'rgba16unorm'}),
+        () => d.createBindGroupLayout({entries: [{binding: 0, visibility: GPUShaderStage.COMPUTE, storageTexture: {format: 'r16unorm'}}]}),
+        () => d.createRenderBundleEncoder({colorFormats: ['rgba16unorm']}),
+        () => d.createRenderBundleEncoder({colorFormats: [], depthStencilFormat: 'depth32float-stencil8'}),
+        () => t.createView({aspect: 'plane-0'}),
+        () => d.queue.writeTexture({texture: t, aspect: 'plane-1'}, new Uint8Array(4), {bytesPerRow: 4}, [1, 1]),
+      ].map(typeError);
+      const out = ['plain:' + plain.join()];
+      const ad = await featured('wgpu-texture-binding-array');
+      if (ad) {
+        const entry = layout => () => ad.createBindGroupLayout({entries: [{binding: 0, visibility: GPUShaderStage.COMPUTE, count: 2, ...layout}]});
+        out.push('count:' + [entry({buffer: {}}), entry({storageTexture: {format: 'r32uint'}}), entry({externalTexture: {}})].map(typeError).join());
+        ad.destroy();
+      } else out.push('count:unsupported');
+      const nd = await featured('wgpu-texture-format-nv12');
+      if (nd) {
+        const planar = nd.createTexture({size: [4, 4], format: 'nv12', usage: GPUTextureUsage.TEXTURE_BINDING});
+        out.push('plane-2:' + typeError(() => planar.createView({format: 'r8unorm', aspect: 'plane-2'})));
+        nd.destroy();
+      } else out.push('plane-2:unsupported');
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "native values",
+        &result,
+        &[
+            "plain:true,true,true,true,true,true",
+            "count:true,true,true",
+            "plane-2:true",
+        ],
+    );
+}
+
+#[test]
+fn webgpu_binding_arrays_take_more_than_65536_resources() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const fd = await featured('wgpu-texture-binding-array');
+      if (!fd) return 'large:unsupported';
+      const count = 70000;
+      if (fd.limits.maxBindingArrayElementsPerShaderStage < count) return 'large:unsupported';
+      const layout = fd.createBindGroupLayout({entries: [{binding: 0, visibility: GPUShaderStage.COMPUTE, texture: {}, count}]});
+      const view = fd.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING}).createView();
+      const error = await scope(() => fd.createBindGroup({layout, entries: [{binding: 0, resource: new Array(count).fill(view)}]}), fd);
+      fd.destroy();
+      return 'large:' + (error === null);
+    "#,
+    );
+    each_ran_or_skipped("large binding array", &result, &["large:true"]);
+}
+
+#[test]
+fn webgpu_acceleration_structures_destroy_refuse_oversize_and_bind_without_copies() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const fd = await featured('wgpu-ray-query');
+      if (!fd) return ['limit', 'oversize', 'destroyed', 'bind'].map(n => n + ':unsupported').join(';');
+      const out = ['limit:' + (fd.limits.maxBuffersAndAccelerationStructuresPerShaderStage === adapter.limits.maxBuffersAndAccelerationStructuresPerShaderStage)];
+      const layout = fd.createBindGroupLayout({entries: [{binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {}}]});
+      const bind = tlas => scope(() => fd.createBindGroup({layout, entries: [{binding: 0, resource: tlas}]}), fd);
+      const blas = fd.createBlas({triangles: [{vertexFormat: 'float32x3', vertexCount: 3}]});
+      const limit = fd.limits.maxTlasInstanceCount;
+      let oversize;
+      const created = await scope(() => { oversize = fd.createTlas({maxInstances: limit + 1}); }, fd);
+      const instance = await scope(() => oversize.setInstance(0, {blas}), fd);
+      out.push('oversize:' + [created, instance, await bind(oversize)].map(e => e instanceof GPUValidationError).join() + ',' + (oversize.maxInstances === limit + 1));
+      const tlas = fd.createTlas({maxInstances: 1});
+      const gone = fd.createBlas({triangles: [{vertexFormat: 'float32x3', vertexCount: 3}]});
+      gone.destroy(); tlas.destroy();
+      const vertices = fd.createBuffer({size: 36, usage: GPUBufferUsage.BLAS_INPUT});
+      const build = await scope(() => { const e = fd.createCommandEncoder(); e.buildAccelerationStructures([{blas: gone, triangles: [{vertexBuffer: vertices}]}], []); fd.queue.submit([e.finish()]); }, fd);
+      const live = fd.createTlas({maxInstances: 1});
+      out.push('destroyed:' + [await scope(() => live.setInstance(0, {blas: gone}), fd), await scope(() => tlas.setInstance(0, {blas}), fd), build, await bind(tlas)]
+        .map(e => e instanceof GPUValidationError).join());
+      const big = fd.createTlas({maxInstances: Math.min(limit, 1 << 20)});
+      let took = 0;
+      const error = await scope(() => {
+        const start = Date.now();
+        for (let i = 0; i < 16; i++) fd.createBindGroup({layout, entries: [{binding: 0, resource: big}]});
+        took = Date.now() - start;
+      }, fd);
+      out.push('bind:' + (error === null && took < 250));
+      console.log('16 bind groups of a ' + big.maxInstances + '-instance TLAS: ' + took + ' ms');
+      fd.destroy();
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "acceleration structure lifetime",
+        &result,
+        &[
+            "limit:true",
+            "oversize:true,true,true,true",
+            "destroyed:true,true,true,true",
+            "bind:true",
         ],
     );
 }

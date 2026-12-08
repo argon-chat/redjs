@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Native WebGPU for redjs over wgpu. A crate of its own so that redjs and wgpu compile in parallel."
 repository = "https://github.com/argon-chat/redjs"
 homepage = "https://skathi.land"
-exclude = ["/examples", "src/tests.rs", "src/*_tests.rs"]
+exclude = ["/examples", "/testdata", "src/tests.rs", "src/*_tests.rs"]
 
 [dependencies]
 redjs = { path = "..", version = "0.11.0", default-features = false, features = ["canvas"] }
@@ -20,6 +20,6 @@ half = { version = "2", default-features = false }
 # The tests run WebGPU inside workers too.
 redjs = { path = "..", version = "0.11.0", default-features = false, features = ["canvas", "workers"] }
 
-# wgpu-hal's own D3D12 bindings, to ask the device for its shader model.
+# wgpu-hal's own D3D12 bindings, to ask the device for its shader model and look for a DXC.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12"] }
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_LibraryLoader"] }

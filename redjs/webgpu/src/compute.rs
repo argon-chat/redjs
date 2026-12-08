@@ -500,7 +500,7 @@ unsafe fn binding_type(g: *mut c_void, entry: u64, c: &Client) -> Result<wgpu::B
             unreachable!()
         }
     };
-    let format = texture::parse_format(g, field(g, storage.v, "format")?.v)?;
+    let format = texture::parse_format(g, field(g, storage.v, "format")?.v, c)?;
     Ok(wgpu::BindingType::StorageTexture {
         access,
         format,
@@ -536,8 +536,29 @@ unsafe fn create_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             let count = if count.v == UNDEF {
                 None
             } else {
-                if !c.features.intersects(BINDING_ARRAYS) {
-                    invalid(g, "count requires a binding array feature")?;
+                use wgpu::Features as F;
+                let (needed, name) = match ty {
+                    wgpu::BindingType::Texture { .. } | wgpu::BindingType::Sampler(_) => {
+                        (F::TEXTURE_BINDING_ARRAY, "'wgpu-texture-binding-array'")
+                    }
+                    wgpu::BindingType::StorageTexture { .. } => (
+                        F::TEXTURE_BINDING_ARRAY | F::STORAGE_RESOURCE_BINDING_ARRAY,
+                        "'wgpu-texture-binding-array' and 'wgpu-storage-resource-binding-array'",
+                    ),
+                    wgpu::BindingType::AccelerationStructure { .. } => (
+                        F::ACCELERATION_STRUCTURE_BINDING_ARRAY,
+                        "'wgpu-acceleration-structure-binding-array'",
+                    ),
+                    _ => {
+                        invalid(
+                            g,
+                            "count is only for textures, samplers, storage textures and acceleration structures",
+                        )?;
+                        unreachable!()
+                    }
+                };
+                if !c.features.contains(needed) {
+                    invalid(g, &format!("count here needs {name}"))?;
                 }
                 let Some(count) = std::num::NonZeroU32::new(uint(g, count.v, 0)?) else {
                     invalid(g, "GPUBindGroupLayoutEntry.count must be positive")?;
@@ -642,12 +663,11 @@ impl Binding {
             Self::Tlases(list) => out.extend(list.iter().cloned().map(Resource::Tlas)),
         }
     }
-    /// Copies of the TLASes it binds: a TLAS's instance list stays writable while bound.
-    fn tlases(&self) -> Vec<wgpu::Tlas> {
+    fn tlases(&self) -> &[Arc<ray::Tlas>] {
         match self {
-            Self::Tlas(t) => vec![t.raw.lock().unwrap().clone()],
-            Self::Tlases(list) => list.iter().map(|t| t.raw.lock().unwrap().clone()).collect(),
-            _ => Vec::new(),
+            Self::Tlas(t) => std::slice::from_ref(t),
+            Self::Tlases(list) => list,
+            _ => &[],
         }
     }
 }
@@ -696,8 +716,38 @@ pub(super) unsafe fn bind_group(
     layout: &wgpu::BindGroupLayout,
     values: &[(u32, Binding)],
 ) -> BindGroup {
-    let tlases: Vec<_> = values.iter().map(|(_, b)| b.tlases()).collect();
-    let tlas_refs: Vec<Vec<&wgpu::Tlas>> = tlases.iter().map(|t| t.iter().collect()).collect();
+    let mut tlases: Vec<&Arc<ray::Tlas>> = Vec::new();
+    for t in values.iter().flat_map(|(_, b)| b.tlases()) {
+        if !tlases.iter().any(|x| Arc::ptr_eq(x, t)) {
+            tlases.push(t);
+        }
+    }
+    let guards: Vec<_> = tlases.iter().map(|t| t.raw.lock().unwrap()).collect();
+    if guards.iter().any(|t| t.is_none()) {
+        drop(guards);
+        validation(g, c, "createBindGroup with a destroyed GPUTlas");
+        let (raw, _) = backend::scoped(&c.context.device, || {
+            c.context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries: &[],
+                })
+        });
+        return BindGroup {
+            raw,
+            _resources: Arc::new(Vec::new()),
+        };
+    }
+    let raw_tlas = |t: &Arc<ray::Tlas>| {
+        let i = tlases.iter().position(|x| Arc::ptr_eq(x, t)).unwrap();
+        guards[i].as_ref().unwrap()
+    };
+    let tlas_refs: Vec<Vec<&wgpu::Tlas>> = values
+        .iter()
+        .map(|(_, b)| b.tlases().iter().map(raw_tlas).collect())
+        .collect();
     let refs: Vec<_> = values
         .iter()
         .zip(&tlas_refs)
@@ -781,7 +831,12 @@ unsafe fn binding_array(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<B
     let mut views = Vec::new();
     let mut samplers = Vec::new();
     let mut tlases = Vec::new();
-    for item in seq(g, value)? {
+    let most = c
+        .limits
+        .max_binding_array_elements_per_shader_stage
+        .max(c.limits.max_binding_array_sampler_elements_per_shader_stage)
+        .max(65536);
+    for item in seq_up_to(g, value, most)? {
         let one_kind = |n: usize| views.len() + samplers.len() + tlases.len() == n;
         match resource_object(g, item.v, c)? {
             Some(Binding::Texture(v)) if one_kind(views.len()) => views.push(v),
@@ -1038,7 +1093,11 @@ pub(super) unsafe fn pipeline_async<T: Send + 'static>(
                     wgpu::Error::Validation { .. } => "validation",
                     _ => "internal",
                 };
-                Err(pipeline_error(g, reason, &error.to_string()))
+                Err(pipeline_error(
+                    g,
+                    reason,
+                    &backend::explain(error.to_string()),
+                ))
             }
             None => {
                 passthrough::settle(fallback);

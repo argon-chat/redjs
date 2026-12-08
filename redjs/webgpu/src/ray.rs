@@ -1,14 +1,39 @@
 //! Ray query acceleration structures: BLAS and TLAS objects, their builds and bindings.
 use super::*;
 
+/// wgpu has no destroy for acceleration structures: `destroy()` drops the handle, and the memory
+/// goes once nothing recorded or bound still holds it.
 pub(super) struct Blas {
-    pub raw: wgpu::Blas,
+    pub raw: Mutex<Option<wgpu::Blas>>,
     sizes: wgpu::BlasGeometrySizeDescriptors,
 }
 
 pub(super) struct Tlas {
-    pub raw: Mutex<wgpu::Tlas>,
+    pub raw: Mutex<Option<wgpu::Tlas>>,
     max_instances: u32,
+    /// Created above the device's limit: an invalid TLAS that keeps the requested size.
+    invalid: bool,
+}
+
+impl backend::Destroy for Blas {
+    fn destroy(&self) {
+        self.raw.lock().unwrap().take();
+    }
+}
+impl backend::Destroy for Tlas {
+    fn destroy(&self) {
+        self.raw.lock().unwrap().take();
+    }
+}
+impl Blas {
+    pub(super) fn destroyed(&self) -> bool {
+        self.raw.lock().unwrap().is_none()
+    }
+}
+impl Tlas {
+    pub(super) fn destroyed(&self) -> bool {
+        self.raw.lock().unwrap().is_none()
+    }
 }
 
 /// Every flag but compaction, which has no API here, and vertex return, which no DX12 device has.
@@ -159,11 +184,16 @@ unsafe fn create_blas(g: *mut c_void, cf: *mut c_void) -> u64 {
                 sizes.clone(),
             )
         });
+        let blas = Arc::new(Blas {
+            raw: Mutex::new(Some(raw)),
+            sizes,
+        });
+        c.track_destroyable(blas.clone());
         Ok(wrap_labeled(
             g,
             Kind::Blas,
             Some(c),
-            Resource::Blas(Arc::new(Blas { raw, sizes })),
+            Resource::Blas(blas),
             &label,
         ))
     })
@@ -180,25 +210,41 @@ unsafe fn create_tlas(g: *mut c_void, cf: *mut c_void) -> u64 {
         let max_instances = uint(g, compute::required(g, d.v, "maxInstances")?.v, 0)?;
         let flags = structure_flags(g, field(g, d.v, "flags")?.v)?;
         let update_mode = update_mode(g, field(g, d.v, "updateMode")?.v)?;
-        if max_instances > c.limits.max_tlas_instance_count {
+        let invalid = max_instances > c.limits.max_tlas_instance_count;
+        let raw = if invalid {
             validation(g, &c, "maxInstances exceeds maxTlasInstanceCount");
-        }
-        let raw = checked(g, &c, || {
-            c.context.device.create_tlas(&wgpu::CreateTlasDescriptor {
-                label: Some(&label),
-                max_instances: max_instances.min(c.limits.max_tlas_instance_count),
-                flags,
-                update_mode,
+            // wgpu-core refuses USE_TRANSFORM on a TLAS: an invalid one, without allocating
+            // wgpu's instance list for the requested size.
+            backend::scoped(&c.context.device, || {
+                c.context.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some(&label),
+                    max_instances: 0,
+                    flags: wgpu::AccelerationStructureFlags::USE_TRANSFORM,
+                    update_mode,
+                })
             })
+            .0
+        } else {
+            checked(g, &c, || {
+                c.context.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some(&label),
+                    max_instances,
+                    flags,
+                    update_mode,
+                })
+            })
+        };
+        let tlas = Arc::new(Tlas {
+            raw: Mutex::new(Some(raw)),
+            max_instances,
+            invalid,
         });
+        c.track_destroyable(tlas.clone());
         Ok(wrap_labeled(
             g,
             Kind::Tlas,
             Some(c),
-            Resource::Tlas(Arc::new(Tlas {
-                raw: Mutex::new(raw),
-                max_instances,
-            })),
+            Resource::Tlas(tlas),
             &label,
         ))
     })
@@ -230,7 +276,7 @@ unsafe fn instance(
     g: *mut c_void,
     v: u64,
     c: &Arc<Client>,
-) -> Result<(Arc<Blas>, wgpu::TlasInstance), ()> {
+) -> Result<Option<wgpu::TlasInstance>, ()> {
     let blas = owned(g, compute::required(g, v, "blas")?.v, Kind::Blas, c)?;
     let Resource::Blas(blas) = blas.resource else {
         unreachable!()
@@ -261,15 +307,11 @@ unsafe fn instance(
         wgpu::AccelerationStructureInstanceFlags::from_bits,
         "GPUAccelerationStructureInstanceFlags",
     )?;
-    let raw = wgpu::TlasInstance::new(
-        &blas.raw,
-        transform,
-        uint(g, field(g, v, "customData")?.v, 0)?,
-        mask,
-        0,
-        flags,
-    );
-    Ok((blas, raw))
+    let custom_data = uint(g, field(g, v, "customData")?.v, 0)?;
+    let raw = blas.raw.lock().unwrap();
+    Ok(raw
+        .as_ref()
+        .map(|raw| wgpu::TlasInstance::new(raw, transform, custom_data, mask, 0, flags)))
 }
 
 #[redjs::host_fn]
@@ -278,16 +320,29 @@ unsafe fn set_instance(g: *mut c_void, cf: *mut c_void) -> u64 {
         let (c, tlas) = tlas_this(g, cf)?;
         let index = uint(g, cf_arg(cf, 0), 0)?;
         let value = cf_arg(cf, 1);
+        if index >= tlas.max_instances {
+            return invalid(g, "Instance index is outside the TLAS").map(|_| UNDEF);
+        }
         let new = if value == NULL || value == UNDEF {
             None
         } else {
-            Some(instance(g, value, &c)?.1)
+            match instance(g, value, &c)? {
+                Some(raw) => Some(raw),
+                None => {
+                    validation(g, &c, "setInstance with a destroyed GPUBlas");
+                    return Ok(UNDEF);
+                }
+            }
         };
         let mut raw = tlas.raw.lock().unwrap();
-        // wgpu indexes its own instance list, which the device may have capped below maxInstances.
-        let Some(slot) = raw.get_mut_single(index as usize) else {
+        let slot = match raw.as_mut() {
+            Some(raw) if !tlas.invalid => raw.get_mut_single(index as usize),
+            _ => None,
+        };
+        let Some(slot) = slot else {
             drop(raw);
-            return invalid(g, "Instance index is outside the TLAS").map(|_| UNDEF);
+            validation(g, &c, "setInstance on a destroyed or invalid GPUTlas");
+            return Ok(UNDEF);
         };
         *slot = new;
         Ok(UNDEF)
@@ -452,10 +507,31 @@ unsafe fn build(g: *mut c_void, cf: *mut c_void) -> u64 {
                 tlases.push(t);
             }
         }
+        let mut blases: Vec<&Arc<Blas>> = Vec::new();
+        for (blas, _) in &plans {
+            if !blases.iter().any(|x| Arc::ptr_eq(x, blas)) {
+                blases.push(blas);
+            }
+        }
+        let blas_guards: Vec<_> = blases.iter().map(|b| b.raw.lock().unwrap()).collect();
+        let guards: Vec<_> = tlases.iter().map(|t| t.raw.lock().unwrap()).collect();
+        if blas_guards.iter().any(|b| b.is_none()) || guards.iter().any(|t| t.is_none()) {
+            drop((blas_guards, guards));
+            validation(
+                g,
+                &c,
+                "buildAccelerationStructures with a destroyed GPUBlas or GPUTlas",
+            );
+            return Ok(UNDEF);
+        }
+        let raw_blas = |blas: &Arc<Blas>| {
+            let i = blases.iter().position(|x| Arc::ptr_eq(x, blas)).unwrap();
+            blas_guards[i].as_ref().unwrap()
+        };
         let entries: Vec<_> = plans
             .iter()
             .map(|(blas, inputs)| wgpu::BlasBuildEntry {
-                blas: &blas.raw,
+                blas: raw_blas(blas),
                 geometry: match inputs {
                     Inputs::Triangles(list) => wgpu::BlasGeometries::TriangleGeometries(
                         list.iter()
@@ -487,22 +563,54 @@ unsafe fn build(g: *mut c_void, cf: *mut c_void) -> u64 {
                 },
             })
             .collect();
-        let guards: Vec<_> = tlases.iter().map(|t| t.raw.lock().unwrap()).collect();
         compute::retain_encoder(&encoder, &resources);
         compute::with_encoder(g, &c, &encoder, |e| {
-            e.build_acceleration_structures(&entries, guards.iter().map(|t| &**t))
+            e.build_acceleration_structures(&entries, guards.iter().flat_map(|t| t.as_ref()))
         })?;
         Ok(UNDEF)
     })
 }
 
+#[redjs::host_fn]
+unsafe fn destroy_blas(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let h = this(g, cf, Kind::Blas)?;
+        let Resource::Blas(b) = h.resource else {
+            unreachable!()
+        };
+        backend::Destroy::destroy(&*b);
+        Ok(UNDEF)
+    })
+}
+
+#[redjs::host_fn]
+unsafe fn destroy_tlas(g: *mut c_void, cf: *mut c_void) -> u64 {
+    run(g, || {
+        let h = this(g, cf, Kind::Tlas)?;
+        let Resource::Tlas(t) = h.resource else {
+            unreachable!()
+        };
+        backend::Destroy::destroy(&*t);
+        Ok(UNDEF)
+    })
+}
+
 pub(super) unsafe fn install(g: *mut c_void) {
-    class(g, Kind::Blas, "GPUBlas", &[], &[]);
+    class(
+        g,
+        Kind::Blas,
+        "GPUBlas",
+        &[("destroy", 0, destroy_blas)],
+        &[],
+    );
     class(
         g,
         Kind::Tlas,
         "GPUTlas",
-        &[("setInstance", 2, set_instance)],
+        &[
+            ("setInstance", 2, set_instance),
+            ("destroy", 0, destroy_tlas),
+        ],
         &[("maxInstances", max_instances)],
     );
     method(g, Kind::Device, "createBlas", 1, create_blas);

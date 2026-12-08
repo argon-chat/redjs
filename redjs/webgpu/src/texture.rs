@@ -149,12 +149,43 @@ fn format_features(c: &Client, format: wgpu::TextureFormat) -> wgpu::TextureForm
     }
 }
 
-pub(super) unsafe fn parse_format(g: *mut c_void, v: u64) -> Result<wgpu::TextureFormat, ()> {
-    named_format(g, &text(g, v, "")?)
+/// A format `c` may name: one that needs a feature the device lacks is a TypeError.
+unsafe fn device_format(g: *mut c_void, name: &str, c: &Client) -> Result<wgpu::TextureFormat, ()> {
+    let format = named_format(g, name)?;
+    if !c.features.contains(format.required_features()) {
+        invalid(
+            g,
+            &format!("GPUTextureFormat {name} needs a feature not enabled on this device"),
+        )?;
+    }
+    Ok(format)
+}
+pub(super) unsafe fn parse_format(
+    g: *mut c_void,
+    v: u64,
+    c: &Client,
+) -> Result<wgpu::TextureFormat, ()> {
+    device_format(g, &text(g, v, "")?, c)
 }
 enum_parser!(parse_dimension,wgpu::TextureDimension,"2d";"1d"=>wgpu::TextureDimension::D1,"2d"=>wgpu::TextureDimension::D2,"3d"=>wgpu::TextureDimension::D3);
 enum_parser!(parse_view_dimension,wgpu::TextureViewDimension,"2d";"1d"=>wgpu::TextureViewDimension::D1,"2d"=>wgpu::TextureViewDimension::D2,"2d-array"=>wgpu::TextureViewDimension::D2Array,"cube"=>wgpu::TextureViewDimension::Cube,"cube-array"=>wgpu::TextureViewDimension::CubeArray,"3d"=>wgpu::TextureViewDimension::D3);
-enum_parser!(parse_aspect,wgpu::TextureAspect,"all";"all"=>wgpu::TextureAspect::All,"depth-only"=>wgpu::TextureAspect::DepthOnly,"stencil-only"=>wgpu::TextureAspect::StencilOnly,"plane-0"=>wgpu::TextureAspect::Plane0,"plane-1"=>wgpu::TextureAspect::Plane1,"plane-2"=>wgpu::TextureAspect::Plane2);
+enum_parser!(parse_web_aspect,wgpu::TextureAspect,"all";"all"=>wgpu::TextureAspect::All,"depth-only"=>wgpu::TextureAspect::DepthOnly,"stencil-only"=>wgpu::TextureAspect::StencilOnly,"plane-0"=>wgpu::TextureAspect::Plane0,"plane-1"=>wgpu::TextureAspect::Plane1);
+const PLANAR_FORMATS: wgpu::Features =
+    wgpu::Features::TEXTURE_FORMAT_NV12.union(wgpu::Features::TEXTURE_FORMAT_P010);
+unsafe fn parse_aspect(g: *mut c_void, v: u64, c: &Client) -> Result<wgpu::TextureAspect, ()> {
+    let aspect = parse_web_aspect(g, v)?;
+    if matches!(
+        aspect,
+        wgpu::TextureAspect::Plane0 | wgpu::TextureAspect::Plane1
+    ) && !c.features.intersects(PLANAR_FORMATS)
+    {
+        invalid(
+            g,
+            "Plane aspects need 'wgpu-texture-format-nv12' or 'wgpu-texture-format-p010'",
+        )?;
+    }
+    Ok(aspect)
+}
 enum_parser!(parse_filter,wgpu::FilterMode,"nearest";"nearest"=>wgpu::FilterMode::Nearest,"linear"=>wgpu::FilterMode::Linear);
 enum_parser!(parse_mipmap,wgpu::MipmapFilterMode,"nearest";"nearest"=>wgpu::MipmapFilterMode::Nearest,"linear"=>wgpu::MipmapFilterMode::Linear);
 enum_parser!(parse_compare,wgpu::CompareFunction,"always";"never"=>wgpu::CompareFunction::Never,"less"=>wgpu::CompareFunction::Less,"equal"=>wgpu::CompareFunction::Equal,"less-equal"=>wgpu::CompareFunction::LessEqual,"greater"=>wgpu::CompareFunction::Greater,"not-equal"=>wgpu::CompareFunction::NotEqual,"greater-equal"=>wgpu::CompareFunction::GreaterEqual,"always"=>wgpu::CompareFunction::Always);
@@ -206,11 +237,15 @@ pub(super) unsafe fn optional_u32(g: *mut c_void, v: u64) -> Result<Option<u32>,
         Ok(Some(uint(g, v, 0)?))
     }
 }
-unsafe fn optional_format(g: *mut c_void, v: u64) -> Result<Option<wgpu::TextureFormat>, ()> {
+unsafe fn optional_format(
+    g: *mut c_void,
+    v: u64,
+    c: &Client,
+) -> Result<Option<wgpu::TextureFormat>, ()> {
     if v == UNDEF {
         Ok(None)
     } else {
-        Ok(Some(parse_format(g, v)?))
+        Ok(Some(parse_format(g, v, c)?))
     }
 }
 unsafe fn required(g: *mut c_void, obj: u64, name: &str) -> Result<Val, ()> {
@@ -326,7 +361,7 @@ unsafe fn create_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
         let dimension_name = text(g, dimension_value.v, "2d")?;
         let format_value = required(g, d.v, "format")?;
         let format_name = text(g, format_value.v, "")?;
-        let format = named_format(g, &format_name)?;
+        let format = device_format(g, &format_name, &c)?;
         let usage_value = uint(g, required(g, d.v, "usage")?.v, 0)?;
         let Some(usage) = wgpu::TextureUsages::from_bits(usage_value) else {
             invalid(g, "Invalid GPUTextureUsage flags")?;
@@ -334,7 +369,7 @@ unsafe fn create_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         let views = seq(g, field(g, d.v, "viewFormats")?.v)?
             .into_iter()
-            .map(|v| parse_format(g, v.v))
+            .map(|v| parse_format(g, v.v, &c))
             .collect::<Result<Vec<_>, _>>()?;
         let bv = field(g, d.v, "textureBindingViewDimension")?;
         let texture_binding_view_dimension = if bv.v == UNDEF {
@@ -358,11 +393,11 @@ unsafe fn create_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
         if !dimensional_limit {
             invalid(g, "GPUTexture exceeds logical device limits")?;
         }
-        if !c.features.contains(format.required_features()) {
-            invalid(
-                g,
-                "GPUTexture format requires a feature not enabled on this device",
-            )?;
+        // D3D12 loses the device on a planar texture with mips or a 3d one.
+        if format.is_multi_planar_format()
+            && (mip_levels != 1 || dimension != wgpu::TextureDimension::D2)
+        {
+            invalid(g, "nv12 and p010 textures are 2d with one mip level")?;
         }
         let guaranteed = format_features(&c, format);
         if !guaranteed.allowed_usages.contains(usage) {
@@ -421,7 +456,7 @@ unsafe fn create_view(g: *mut c_void, cf: *mut c_void) -> u64 {
         }
         let d = Val::new(g, cf_arg(cf, 0));
         let label = text(g, field(g, d.v, "label")?.v, "")?;
-        let format = optional_format(g, field(g, d.v, "format")?.v)?;
+        let format = optional_format(g, field(g, d.v, "format")?.v, &c)?;
         let dv = field(g, d.v, "dimension")?;
         let dimension = if dv.v == UNDEF {
             None
@@ -437,7 +472,7 @@ unsafe fn create_view(g: *mut c_void, cf: *mut c_void) -> u64 {
                 throw_type_error(g, "Invalid GPUTextureUsage flags");
             })?)
         };
-        let aspect = parse_aspect(g, field(g, d.v, "aspect")?.v)?;
+        let aspect = parse_aspect(g, field(g, d.v, "aspect")?.v, &c)?;
         let base_mip_level = uint(g, field(g, d.v, "baseMipLevel")?.v, 0)?;
         let mip_level_count = optional_u32(g, field(g, d.v, "mipLevelCount")?.v)?;
         let base_array_layer = uint(g, field(g, d.v, "baseArrayLayer")?.v, 0)?;
@@ -691,12 +726,16 @@ unsafe fn stencil_face(g: *mut c_void, v: u64) -> Result<wgpu::StencilFaceState,
         pass_op: parse_stencil_op(g, field(g, v.v, "passOp")?.v)?,
     })
 }
-unsafe fn depth_state(g: *mut c_void, v: u64) -> Result<Option<wgpu::DepthStencilState>, ()> {
+unsafe fn depth_state(
+    g: *mut c_void,
+    v: u64,
+    c: &Client,
+) -> Result<Option<wgpu::DepthStencilState>, ()> {
     if v == UNDEF {
         return Ok(None);
     }
     let v = Val::new(g, v);
-    let format = parse_format(g, required(g, v.v, "format")?.v)?;
+    let format = parse_format(g, required(g, v.v, "format")?.v, c)?;
     let dw = field(g, v.v, "depthWriteEnabled")?;
     let dc = field(g, v.v, "depthCompare")?;
     Ok(Some(wgpu::DepthStencilState {
@@ -756,11 +795,19 @@ struct RenderSpec {
     multiview_mask: Option<std::num::NonZeroU32>,
     plan: Option<passthrough::Plan>,
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Views {
+    Pipeline,
+    MeshPipeline,
+    /// A pass or bundle, which may draw with either kind of pipeline.
+    Pass,
+}
 /// `multiviewMask`: the views a pass, pipeline or bundle renders, one bit per array layer.
 pub(super) unsafe fn multiview_mask(
     g: *mut c_void,
     descriptor: u64,
     c: &Client,
+    of: Views,
 ) -> Result<Option<std::num::NonZeroU32>, ()> {
     let v = field(g, descriptor, "multiviewMask")?;
     if v.v == UNDEF {
@@ -769,10 +816,34 @@ pub(super) unsafe fn multiview_mask(
     if !c.features.contains(wgpu::Features::MULTIVIEW) {
         invalid(g, "multiviewMask requires wgpu-multiview")?;
     }
+    if of == Views::MeshPipeline
+        && !c
+            .features
+            .contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER_MULTIVIEW)
+    {
+        invalid(
+            g,
+            "multiviewMask on a mesh pipeline requires wgpu-mesh-shader-multiview",
+        )?;
+    }
     let Some(mask) = std::num::NonZeroU32::new(uint(g, v.v, 0)?) else {
         invalid(g, "multiviewMask must name at least one view")?;
         unreachable!()
     };
+    let views = match of {
+        Views::Pipeline => c.limits.max_multiview_view_count,
+        Views::MeshPipeline => c.limits.max_mesh_multiview_view_count,
+        Views::Pass => c
+            .limits
+            .max_multiview_view_count
+            .max(c.limits.max_mesh_multiview_view_count),
+    };
+    if 32 - mask.leading_zeros() > views {
+        invalid(
+            g,
+            &format!("multiviewMask names a view at or above the device's {views} views"),
+        )?;
+    }
     Ok(Some(mask))
 }
 impl RenderSpec {
@@ -1091,10 +1162,7 @@ unsafe fn render_spec(
                     targets.push(None);
                     continue;
                 }
-                let format = parse_format(g, required(g, t.v, "format")?.v)?;
-                if !c.features.contains(format.required_features()) {
-                    invalid(g, "Color target format requires an unrequested feature")?;
-                }
+                let format = parse_format(g, required(g, t.v, "format")?.v, &c)?;
                 let b = field(g, t.v, "blend")?;
                 let blend = if b.v == UNDEF {
                     None
@@ -1185,7 +1253,7 @@ unsafe fn render_spec(
         {
             invalid(g, "conservative requires wgpu-conservative-rasterization")?;
         }
-        let depth_stencil = depth_state(g, field(g, d.v, "depthStencil")?.v)?;
+        let depth_stencil = depth_state(g, field(g, d.v, "depthStencil")?.v, &c)?;
         if depth_stencil
             .as_ref()
             .is_some_and(|d| !c.features.contains(d.format.required_features()))
@@ -1233,7 +1301,16 @@ unsafe fn render_spec(
             primitive,
             depth_stencil,
             multisample,
-            multiview_mask: multiview_mask(g, d.v, &c)?,
+            multiview_mask: multiview_mask(
+                g,
+                d.v,
+                &c,
+                if mesh {
+                    Views::MeshPipeline
+                } else {
+                    Views::Pipeline
+                },
+            )?,
             plan: None,
         };
         spec.plan = spec.plan(&c);
@@ -1335,7 +1412,7 @@ unsafe fn begin_render_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
         let label = text(g, field(g, d.v, "label")?.v, "")?;
         let occlusion = query::occlusion_set(g, d.v, &c)?;
         let timestamps = query::timestamp_writes(g, d.v, &c)?;
-        let multiview = multiview_mask(g, d.v, &c)?;
+        let multiview = multiview_mask(g, d.v, &c, Views::Pass)?;
         let mut colors = Vec::new();
         for a in seq(g, required(g, d.v, "colorAttachments")?.v)? {
             if a.v == NULL {
@@ -1706,15 +1783,35 @@ unsafe fn pass_draw_indexed_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
         Ok(UNDEF)
     })
 }
+/// A count draw's `countOffset`. wgpu does not check its alignment and D3D12 loses the device on
+/// a misaligned one, so that is a validation error here, and `u64::MAX` past it makes wgpu-core
+/// fail the pass as it would for any other invalid draw.
+unsafe fn count_offset(g: *mut c_void, cf: *mut c_void, c: &Arc<Client>) -> Result<u64, ()> {
+    let offset = num(g, cf_arg(cf, 3), 0)?;
+    if offset % 4 != 0 {
+        validation(g, c, "countOffset must be a multiple of 4");
+        return Ok(u64::MAX);
+    }
+    Ok(offset)
+}
 /// `multiDrawIndirectCount(indirectBuffer, indirectOffset, countBuffer, countOffset, maxCount)`.
 unsafe fn multi_draw_count(g: *mut c_void, cf: *mut c_void, indexed: bool) -> Result<u64, ()> {
     let (c, pass) = pass_this(g, cf)?;
+    if !c
+        .features
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    {
+        invalid(
+            g,
+            "Count draws need the 'wgpu-multi-draw-indirect-count' feature",
+        )?;
+    }
     let (b, offset) = indirect_buffer(g, cf, &c)?;
     let h = owned(g, cf_arg(cf, 2), Kind::Buffer, &c)?;
     let Resource::Buffer(count) = h.resource else {
         unreachable!()
     };
-    let count_offset = num(g, cf_arg(cf, 3), 0)?;
+    let count_offset = count_offset(g, cf, &c)?;
     let max = uint(g, cf_arg(cf, 4), 0)?;
     retain_pass(
         g,
@@ -1791,12 +1888,21 @@ unsafe fn pass_multi_draw_mesh_tasks_indirect(g: *mut c_void, cf: *mut c_void) -
 unsafe fn pass_multi_draw_mesh_tasks_indirect_count(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = mesh_pass(g, cf)?;
+        if !c
+            .features
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        {
+            invalid(
+                g,
+                "Count draws need the 'wgpu-multi-draw-indirect-count' feature",
+            )?;
+        }
         let (b, offset) = indirect_buffer(g, cf, &c)?;
         let h = owned(g, cf_arg(cf, 2), Kind::Buffer, &c)?;
         let Resource::Buffer(count) = h.resource else {
             unreachable!()
         };
-        let count_offset = num(g, cf_arg(cf, 3), 0)?;
+        let count_offset = count_offset(g, cf, &c)?;
         let max = uint(g, cf_arg(cf, 4), 0)?;
         retain_pass(
             g,
@@ -1813,7 +1919,7 @@ unsafe fn pass_multi_draw_mesh_tasks_indirect_count(g: *mut c_void, cf: *mut c_v
 unsafe fn pass_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
-        let (set, index) = query::timestamp_target(g, cf, &c)?;
+        let (set, index) = query::timestamp_target(g, cf, &c, true)?;
         retain_pass(g, &pass, &[Resource::QuerySet(set.clone())])?;
         with_pass(g, &c, &pass, |raw| raw.write_timestamp(&set.raw, index))?;
         Ok(UNDEF)
@@ -1916,7 +2022,7 @@ unsafe fn copy_texture(g: *mut c_void, v: u64, c: &Arc<Client>) -> Result<CopyTe
         texture,
         mip: uint(g, field(g, v.v, "mipLevel")?.v, 0)?,
         origin: origin(g, field(g, v.v, "origin")?.v)?,
-        aspect: parse_aspect(g, field(g, v.v, "aspect")?.v)?,
+        aspect: parse_aspect(g, field(g, v.v, "aspect")?.v, c)?,
     })
 }
 unsafe fn copy_layout(g: *mut c_void, v: u64) -> Result<wgpu::TexelCopyBufferLayout, ()> {
@@ -2058,13 +2164,16 @@ unsafe fn clear_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
         let Resource::Encoder(encoder) = h.resource else {
             unreachable!()
         };
+        if !c.features.contains(wgpu::Features::CLEAR_TEXTURE) {
+            invalid(g, "clearTexture needs the 'wgpu-clear-texture' feature")?;
+        }
         let h = owned(g, cf_arg(cf, 0), Kind::Texture, &c)?;
         let Resource::Texture(texture) = h.resource else {
             unreachable!()
         };
         let r = Val::new(g, cf_arg(cf, 1));
         let range = wgpu::ImageSubresourceRange {
-            aspect: parse_aspect(g, field(g, r.v, "aspect")?.v)?,
+            aspect: parse_aspect(g, field(g, r.v, "aspect")?.v, &c)?,
             base_mip_level: uint(g, field(g, r.v, "baseMipLevel")?.v, 0)?,
             mip_level_count: optional_u32(g, field(g, r.v, "mipLevelCount")?.v)?,
             base_array_layer: uint(g, field(g, r.v, "baseArrayLayer")?.v, 0)?,
@@ -2072,6 +2181,24 @@ unsafe fn clear_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         if texture.destroyed.load(Ordering::Acquire) {
             validation(g, &c, "clearTexture on a destroyed texture");
+            return Ok(UNDEF);
+        }
+        let within = |base: u32, count: Option<u32>, total: u32| {
+            base < total && count.is_none_or(|n| n > 0 && n <= total - base)
+        };
+        if !within(
+            range.base_mip_level,
+            range.mip_level_count,
+            texture.raw.mip_level_count(),
+        ) || !within(
+            range.base_array_layer,
+            range.array_layer_count,
+            match texture.raw.dimension() {
+                wgpu::TextureDimension::D3 => 1,
+                _ => texture.raw.size().depth_or_array_layers,
+            },
+        ) {
+            validation(g, &c, "clearTexture range is outside the texture");
             return Ok(UNDEF);
         }
         compute::retain_encoder(&encoder, &[Resource::Texture(texture.clone())]);
