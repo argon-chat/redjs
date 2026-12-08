@@ -1,6 +1,6 @@
 [package]
 name = "redjs-webgpu"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Native WebGPU for redjs over wgpu. A crate of its own so that redjs and wgpu compile in parallel."
@@ -9,7 +9,7 @@ homepage = "https://skathi.land"
 exclude = ["/examples", "/testdata", "src/tests.rs", "src/*_tests.rs"]
 
 [dependencies]
-redjs = { path = "..", version = "0.11.0", default-features = false, features = ["canvas"] }
+redjs = { path = "..", version = "0.12.0", default-features = false, features = ["canvas"] }
 # The wgpu gpui builds on; a host can inject its existing Device/Queue without a second GPU backend.
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan"] }
 # wgpu's own mapping of device features to the naga capabilities a shader set's blobs were validated with.
@@ -23,7 +23,7 @@ half = { version = "2", default-features = false }
 
 [dev-dependencies]
 # The tests run WebGPU inside workers too.
-redjs = { path = "..", version = "0.11.0", default-features = false, features = ["canvas", "workers"] }
+redjs = { path = "..", version = "0.12.0", default-features = false, features = ["canvas", "workers"] }
 
 # wgpu-hal's own D3D12 bindings, to ask the device for its shader model and look for a DXC.
 [target.'cfg(windows)'.dependencies]
