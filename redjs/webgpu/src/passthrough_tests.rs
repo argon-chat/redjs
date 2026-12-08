@@ -366,7 +366,15 @@ fn spirv_versions_and_capabilities_follow_the_device() {
     let flat = wgpu::DownlevelFlags::empty();
     assert!(spirv_fits(&facts("1.0", &["SampledCubeArray"]), none, flat).is_err());
     assert!(spirv_fits(&facts("1.0", &["GroupNonUniformBallot"]), none, all).is_err());
-    assert!(spirv_fits(&facts("1.0", &["RayQueryKHR"]), wgpu::Features::all(), all).is_err());
+    assert!(spirv_fits(&facts("1.0", &["RayQueryKHR"]), none, all).is_err());
+    let ray = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    assert!(spirv_fits(&facts("1.0", &["RayQueryKHR"]), ray, all).is_ok());
+    assert!(spirv_fits(
+        &facts("1.0", &["RayTracingKHR"]),
+        wgpu::Features::all(),
+        all
+    )
+    .is_err());
     let all_facts = facts("1.0", &[]);
     assert!(spirv_fits(&all_facts[..all_facts.len() - 1], none, all).is_err());
     let mut unchecked = facts("1.0", &["Shader"]);
@@ -498,6 +506,21 @@ fn naga_capabilities_need_the_device_to_have_them() {
     ));
     assert!(!capability_fits(
         "RAY_QUERY",
+        wgpu::Features::SUBGROUP,
+        none
+    ));
+    assert!(capability_fits(
+        "RAY_QUERY",
+        wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+        none
+    ));
+    assert!(capability_fits(
+        "TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING",
+        wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+        none
+    ));
+    assert!(!capability_fits(
+        "NOT_A_CAPABILITY",
         wgpu::Features::all(),
         wgpu::DownlevelFlags::all()
     ));

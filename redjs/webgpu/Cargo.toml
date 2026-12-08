@@ -12,6 +12,9 @@ exclude = ["/examples", "/testdata", "src/tests.rs", "src/*_tests.rs"]
 redjs = { path = "..", version = "0.11.0", default-features = false, features = ["canvas"] }
 # The wgpu gpui builds on; a host can inject its existing Device/Queue without a second GPU backend.
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan"] }
+# wgpu's own mapping of device features to the naga capabilities a shader set's blobs were validated with.
+naga = { version = "31.0.1", default-features = false }
+wgpu-naga-bridge = "31.0.1"
 pollster = "0.4"
 # Exact IEEE f16 encoding for external-image texture uploads.
 half = { version = "2", default-features = false }

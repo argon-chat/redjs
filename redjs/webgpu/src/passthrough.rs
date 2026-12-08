@@ -409,16 +409,10 @@ fn dx12_shader_model(_device: &wgpu::Device) -> Option<(u8, u8)> {
     None
 }
 
+/// Whether the device grants a naga capability, as wgpu grants it to WGSL from the features.
 fn capability_fits(name: &str, features: wgpu::Features, downlevel: wgpu::DownlevelFlags) -> bool {
-    match name {
-        "MULTISAMPLED_SHADING" => downlevel.contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
-        "CUBE_ARRAY_TEXTURES" => downlevel.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES),
-        "SUBGROUP" => features.contains(wgpu::Features::SUBGROUP),
-        "SUBGROUP_BARRIER" => features.contains(wgpu::Features::SUBGROUP_BARRIER),
-        "SHADER_FLOAT16" => features.contains(wgpu::Features::SHADER_F16),
-        "FLOAT64" => features.contains(wgpu::Features::SHADER_F64),
-        _ => false,
-    }
+    let granted = wgpu_naga_bridge::features_to_naga_capabilities(features, downlevel);
+    naga::valid::Capabilities::from_name(name).is_some_and(|c| granted.contains(c))
 }
 
 fn fact<'a>(facts: &'a [(String, Fact)], name: &str) -> Option<&'a Fact> {
@@ -470,6 +464,12 @@ fn spirv_fits(
             "SampledCubeArray" => downlevel.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES),
             "SampleRateShading" => downlevel.contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
             n if n.starts_with("GroupNonUniform") => features.contains(wgpu::Features::SUBGROUP),
+            "RayQueryKHR" => features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+            "ShaderNonUniform" => features.intersects(
+                wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+                    | wgpu::Features::STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING
+                    | wgpu::Features::UNIFORM_BUFFER_BINDING_ARRAYS,
+            ),
             _ => false,
         };
         if !fits {

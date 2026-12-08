@@ -1022,6 +1022,181 @@ fn webgpu_ray_queries_hit_the_instances_of_built_acceleration_structures() {
     );
 }
 
+fn set_entry(
+    name: &str,
+    binding: u32,
+    ty: wgpu::BindingType,
+    count: u32,
+) -> crate::shader_set::SetEntry {
+    let storage = matches!(ty, wgpu::BindingType::Buffer { .. });
+    crate::shader_set::SetEntry {
+        name: name.into(),
+        binding,
+        visibility: if storage {
+            wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE
+        } else {
+            wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE
+        },
+        ty,
+        count: std::num::NonZeroU32::new(count),
+    }
+}
+
+/// The sets sk builds from `testdata/rays.wgsl` and `testdata/atlas.wgsl`, as their reflection describes them.
+fn native_set(name: &str) -> crate::shader_set::SetSource {
+    let buffer = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: false },
+        has_dynamic_offset: false,
+        min_binding_size: std::num::NonZeroU64::new(4),
+    };
+    let (wgsl, group, entries, entry_point, size, features) = match name {
+        "rays" => (
+            include_str!("../testdata/rays.wgsl"),
+            "scene",
+            vec![
+                set_entry(
+                    "world",
+                    0,
+                    wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                    0,
+                ),
+                set_entry("hits", 1, buffer, 0),
+            ],
+            "trace",
+            1,
+            vec!["wgpu-ray-query"],
+        ),
+        _ => (
+            include_str!("../testdata/atlas.wgsl"),
+            "atlas",
+            vec![
+                set_entry(
+                    "pages",
+                    0,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    3,
+                ),
+                set_entry(
+                    "samplers",
+                    1,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    2,
+                ),
+                set_entry("red", 2, buffer, 0),
+            ],
+            "gather",
+            3,
+            vec![
+                "wgpu-sampled-texture-and-storage-buffer-array-non-uniform-indexing",
+                "wgpu-texture-binding-array",
+            ],
+        ),
+    };
+    crate::shader_set::SetSource {
+        label: name.into(),
+        wgsl: wgsl.into(),
+        groups: vec![crate::shader_set::SetGroup {
+            name: group.into(),
+            index: 0,
+            entries,
+        }],
+        blobs: None,
+        pass: Some(crate::shader_set::SetPass::Kernel {
+            entry_point: entry_point.into(),
+            workgroup_size: [size, 1, 1],
+        }),
+        features: features.into_iter().map(String::from).collect(),
+    }
+}
+
+#[redjs::host_fn]
+unsafe fn load_rays(g: *mut c_void, cf: *mut c_void) -> u64 {
+    crate::shader_set::load(g, redjs::webapi::util::cf_arg(cf, 0), native_set("rays"))
+}
+
+#[redjs::host_fn]
+unsafe fn load_atlas(g: *mut c_void, cf: *mut c_void) -> u64 {
+    crate::shader_set::load(g, redjs::webapi::util::cf_arg(cf, 0), native_set("atlas"))
+}
+
+#[test]
+fn webgpu_shader_sets_bind_acceleration_structures_and_texture_arrays_with_their_features() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    unsafe {
+        use redjs::webapi::util::{define, make_fn};
+        let global = redjs::glue::rjs_global(c.raw());
+        define(
+            c.raw(),
+            global,
+            "__loadRays",
+            make_fn(c.raw(), "__loadRays", 1, load_rays),
+            2,
+        );
+        define(
+            c.raw(),
+            global,
+            "__loadAtlas",
+            make_fn(c.raw(), "__loadAtlas", 1, load_atlas),
+            2,
+        );
+    }
+    let result = native(
+        &c,
+        r#"
+      const run = async (device, shader, resources, groups) => {
+        const pipeline = device.createComputePipeline({layout: shader.pipelineLayout, compute: shader.compute});
+        const e = device.createCommandEncoder();
+        const p = e.beginComputePass(); p.setPipeline(pipeline);
+        p.setBindGroup(0, shader.bindGroup(Object.keys(shader.bindGroupLayouts)[0], resources)); p.dispatchWorkgroups(groups); p.end();
+        device.queue.submit([e.finish()]);
+      };
+      const out = ['refused:' + [() => __loadRays(d), () => __loadAtlas(d)].every(typeError)];
+      const rd = await featured('wgpu-ray-query');
+      if (rd) {
+        const input = data => {
+          const b = rd.createBuffer({size: data.byteLength, usage: GPUBufferUsage.BLAS_INPUT | GPUBufferUsage.COPY_DST});
+          rd.queue.writeBuffer(b, 0, data); return b;
+        };
+        const blas = rd.createBlas({triangles: [{vertexFormat: 'float32x3', vertexCount: 3, indexFormat: 'uint16', indexCount: 3, flags: GPUAccelerationStructureGeometryFlags.OPAQUE}]});
+        const tlas = rd.createTlas({maxInstances: 2});
+        tlas.setInstance(0, {blas, customData: 7});
+        tlas.setInstance(1, {blas, customData: 9, transform: [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0]});
+        const e = rd.createCommandEncoder();
+        e.buildAccelerationStructures([{blas, triangles: [{vertexBuffer: input(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0])), indexBuffer: input(new Uint16Array([0, 1, 2, 0]))}]}], [tlas]);
+        rd.queue.submit([e.finish()]);
+        const hits = storage(rd, new Uint32Array(6));
+        const error = await scope(() => run(rd, __loadRays(rd), {world: tlas, hits}, 3), rd);
+        out.push('rays:' + (error ? error.message : (await words(rd, hits)).join()));
+        rd.destroy();
+      } else out.push('rays:unsupported');
+      const ad = await featured('wgpu-texture-binding-array', 'wgpu-sampled-texture-and-storage-buffer-array-non-uniform-indexing');
+      if (ad) {
+        const pages = [10, 20, 30].map(v => {
+          const t = ad.createTexture({size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+          ad.queue.writeTexture({texture: t}, new Uint8Array([v, 0, 0, 255]), {bytesPerRow: 4}, [1, 1]); return t.createView();
+        });
+        const red = storage(ad, new Float32Array(3));
+        const error = await scope(() => run(ad, __loadAtlas(ad), {pages, samplers: [ad.createSampler(), ad.createSampler()], red}, 1), ad);
+        out.push('atlas:' + (error ? error.message : (await words(ad, red, Float32Array)).map(v => Math.round(v * 255)).join()));
+        ad.destroy();
+      } else out.push('atlas:unsupported');
+      return out.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "shader sets",
+        &result,
+        &["refused:true", "rays:1,7,1,9,0,0", "atlas:30,20,10"],
+    );
+}
+
 /// `testdata/fill.dxil`: redslangc 0.2.0's shader model 6.0 DXIL of
 /// `output[id.x] = id.x * 7 + 3` over `@group(0) @binding(0) var<storage, read_write>`.
 #[cfg(windows)]

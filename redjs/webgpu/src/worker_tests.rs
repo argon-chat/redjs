@@ -176,6 +176,7 @@ unsafe fn load_test_shader(g: *mut c_void, cf: *mut c_void) -> u64 {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: storage,
+                    count: None,
                 }],
             }],
             blobs: None,
@@ -183,6 +184,7 @@ unsafe fn load_test_shader(g: *mut c_void, cf: *mut c_void) -> u64 {
                 entry_point: "main".into(),
                 workgroup_size: [4, 1, 1],
             }),
+            features: Vec::new(),
         },
     )
 }

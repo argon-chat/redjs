@@ -18,6 +18,8 @@ pub struct SetSource {
     pub blobs: Option<Blobs>,
     /// The entry points the build wrote for the set's pass struct.
     pub pass: Option<SetPass>,
+    /// The device features the set needs, as `requiredFeatures` names them.
+    pub features: Vec<String>,
 }
 
 /// A pass struct of a set, by the entry points written for it.
@@ -258,6 +260,8 @@ pub struct SetEntry {
     pub binding: u32,
     pub visibility: wgpu::ShaderStages,
     pub ty: wgpu::BindingType,
+    /// The elements of a binding array.
+    pub count: Option<std::num::NonZeroU32>,
 }
 
 pub(super) struct LoadedSet {
@@ -282,6 +286,27 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
     run(g, || {
         let h = handle(g, device, Kind::Device)?;
         let c = client(g, &h)?;
+        for name in &set.features {
+            match WEB_FEATURES.iter().find(|(n, _)| n == name) {
+                Some((_, feature)) if c.features.contains(*feature) => {}
+                Some(_) => invalid(
+                    g,
+                    &format!(
+                        "The shader {} needs the '{name}' feature, and this device was created without it: \
+                         check adapter.features.has('{name}') and pass it in requiredFeatures to requestDevice()",
+                        set.label
+                    ),
+                )?,
+                None => invalid(
+                    g,
+                    &format!(
+                        "The shader {} asks for '{name}', which is not a feature this host knows: check the name \
+                         its [SkFeature] gives",
+                        set.label
+                    ),
+                )?,
+            }
+        }
         let source: Arc<str> = Arc::from(set.wgsl);
         if let Some(s) = set
             .groups
@@ -308,7 +333,7 @@ pub unsafe fn load(g: *mut c_void, device: u64, set: SetSource) -> u64 {
                             binding: e.binding,
                             visibility: e.visibility,
                             ty: e.ty,
-                            count: None,
+                            count: e.count,
                         })
                         .collect()
                 })
