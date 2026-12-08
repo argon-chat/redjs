@@ -273,6 +273,24 @@ pub(crate) fn force_shader_model(
     FORCED_SHADER_MODEL.store(true, Ordering::Release);
 }
 
+/// For tests that force a shader model: puts back, when dropped, whether one was forced for the
+/// process before.
+#[doc(hidden)]
+pub struct ForcedShaderModelReset(bool);
+
+impl ForcedShaderModelReset {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(FORCED_SHADER_MODEL.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for ForcedShaderModelReset {
+    fn drop(&mut self) {
+        FORCED_SHADER_MODEL.store(self.0, Ordering::Release);
+    }
+}
+
 /// Whether wgpu's `Auto` compiler would find a `dxcompiler.dll`, as it looks for one.
 #[cfg(windows)]
 fn dxc_found() -> bool {

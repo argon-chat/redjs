@@ -1,13 +1,16 @@
 //! WGSL that redjs and its hosts compile at run time, with DXIL built ahead of time from it by
 //! `bun run runtime-shaders` in Skathi. D3D12 runs the DXIL when the device takes it, so the shader
 //! needs no compiler: a forced shader model without a DXC cannot compile WGSL. Any other device,
-//! and DXIL built from other WGSL than the one shipped, runs the WGSL.
+//! and DXIL built from other WGSL, by another naga or with other binding maps than this wgpu's,
+//! runs the WGSL.
 //!
 //! The `.dxil` file is a header of text lines, an empty line, then each entry point's blob:
 //!
 //! ```text
-//! sk-dxil 1
+//! sk-dxil 2
 //! wgsl-sha256 <hex of the WGSL it was built from, with LF line ends>
+//! naga <version>
+//! binding-scheme <number>
 //! shader-model 6.0
 //! entry <entry point> <HLSL function> <bytes>
 //! ```
@@ -18,18 +21,29 @@ pub struct Precompiled {
     pub label: &'static str,
     pub wgsl: &'static str,
     pub dxil: &'static [u8],
+    /// The entry points the shader's pipelines take: the DXIL runs only when it has every one.
+    pub entries: &'static [&'static str],
 }
 
 impl Precompiled {
-    /// Whether the DXIL file parses, holds signed DXIL, and was built from this WGSL.
+    /// Whether the DXIL file parses, holds signed DXIL of every entry point, and was built from
+    /// this WGSL by this wgpu's naga with its binding maps.
     pub fn is_current(&self) -> bool {
-        parse(self.dxil).is_some_and(|blobs| {
-            blobs.wgsl_sha256 == sha256_hex(self.wgsl)
-                && blobs
-                    .entries
-                    .iter()
-                    .all(|(.., code)| crate::passthrough::signed_dxil(code))
-        })
+        parse(self.dxil).is_some_and(|blobs| self.matches(&blobs))
+    }
+
+    fn matches(&self, blobs: &Blobs) -> bool {
+        blobs.wgsl_sha256 == sha256_hex(self.wgsl)
+            && blobs.naga == crate::shader_set::NAGA_VERSION
+            && blobs.binding_scheme == crate::shader_set::BINDING_SCHEME
+            && self
+                .entries
+                .iter()
+                .all(|e| blobs.entries.iter().any(|(name, ..)| name == e))
+            && blobs
+                .entries
+                .iter()
+                .all(|(.., code)| crate::passthrough::signed_dxil(code))
     }
 }
 
@@ -40,7 +54,7 @@ pub enum Modules {
 }
 
 impl Modules {
-    /// The module and function of `entry`, for a stage of a pipeline descriptor.
+    /// The module and function of `entry`, one of the shader's [`Precompiled::entries`].
     pub fn stage<'a>(&'a self, entry: &'a str) -> (&'a wgpu::ShaderModule, &'a str) {
         match self {
             Modules::Wgsl(module) => (module, entry),
@@ -48,7 +62,7 @@ impl Modules {
                 .iter()
                 .find(|(name, ..)| name == entry)
                 .map(|(_, function, module)| (module, function.as_str()))
-                .unwrap_or_else(|| panic!("the DXIL has no entry point {entry}")),
+                .unwrap_or_else(|| panic!("{entry} is not in the shader's `entries`")),
         }
     }
 
@@ -59,6 +73,8 @@ impl Modules {
 
 pub(crate) struct Blobs<'a> {
     pub wgsl_sha256: &'a str,
+    pub naga: &'a str,
+    pub binding_scheme: u32,
     pub shader_model: (u8, u8),
     pub entries: Vec<(&'a str, &'a str, &'a [u8])>,
 }
@@ -67,10 +83,12 @@ pub(crate) fn parse(file: &[u8]) -> Option<Blobs<'_>> {
     let end = file.windows(2).position(|w| w == b"\n\n")?;
     let header = std::str::from_utf8(&file[..end]).ok()?;
     let mut lines = header.lines();
-    if lines.next()? != "sk-dxil 1" {
+    if lines.next()? != "sk-dxil 2" {
         return None;
     }
     let mut wgsl_sha256 = None;
+    let mut naga = None;
+    let mut binding_scheme = None;
     let mut shader_model = None;
     let mut entries = Vec::new();
     let mut at = end + 2;
@@ -78,6 +96,8 @@ pub(crate) fn parse(file: &[u8]) -> Option<Blobs<'_>> {
         let words: Vec<&str> = line.split(' ').collect();
         match words.as_slice() {
             ["wgsl-sha256", hash] => wgsl_sha256 = Some(*hash),
+            ["naga", version] => naga = Some(*version),
+            ["binding-scheme", scheme] => binding_scheme = Some(scheme.parse().ok()?),
             ["shader-model", model] => {
                 let (major, minor) = model.split_once('.')?;
                 shader_model = Some((major.parse().ok()?, minor.parse().ok()?));
@@ -92,6 +112,8 @@ pub(crate) fn parse(file: &[u8]) -> Option<Blobs<'_>> {
     }
     (at == file.len() && !entries.is_empty()).then_some(Blobs {
         wgsl_sha256: wgsl_sha256?,
+        naga: naga?,
+        binding_scheme: binding_scheme?,
         shader_model: shader_model?,
         entries,
     })
@@ -106,7 +128,7 @@ fn sha256_hex(text: &str) -> String {
 }
 
 /// The DXIL modules of `shader`, when the device runs them: a D3D12 device that takes passthrough
-/// shaders at the shader model of the blobs, and blobs built from the WGSL shipped with them.
+/// shaders at the shader model of the blobs, and blobs [`Precompiled::is_current`] accepts.
 fn dxil(device: &wgpu::Device, shader: &Precompiled) -> Option<Modules> {
     if !device
         .features()
@@ -115,13 +137,16 @@ fn dxil(device: &wgpu::Device, shader: &Precompiled) -> Option<Modules> {
         return None;
     }
     let blobs = parse(shader.dxil)?;
-    if crate::passthrough::dx12_shader_model(device)? < blobs.shader_model || !shader.is_current() {
+    if crate::passthrough::dx12_shader_model(device)? < blobs.shader_model
+        || !shader.matches(&blobs)
+    {
         return None;
     }
     let mut modules = Vec::new();
     for (name, function, code) in blobs.entries {
-        // SAFETY: DXC built and signed each blob from `shader.wgsl`, which naga validated, with the
-        // runtime checks wgpu-hal writes and the binding map of the layout its pipelines use.
+        // SAFETY: the blob is signed, the device runs its shader model, and its file says it was
+        // built from `shader.wgsl` by this wgpu's naga with its binding scheme. The compile options
+        // and runtime checks are wgpu-hal's: `runtime-shaders` refuses to write the file otherwise.
         let (module, error) = crate::backend::scoped(device, || unsafe {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some(shader.label),
@@ -160,9 +185,41 @@ pub fn build<T>(device: &wgpu::Device, shader: &Precompiled, make: impl Fn(&Modu
 
 #[cfg(test)]
 mod tests {
+    use super::Precompiled;
+    use crate::texture::external::video_blit::VIDEO_COPY;
+
     #[test]
     fn the_shipped_dxil_was_built_from_the_shipped_wgsl() {
         // Otherwise: bun run runtime-shaders, in Skathi.
-        assert!(crate::texture::external::video_blit::VIDEO_COPY.is_current());
+        assert!(VIDEO_COPY.is_current());
+    }
+
+    #[test]
+    fn dxil_of_another_naga_binding_scheme_or_without_an_entry_point_is_not_run() {
+        let edited = |from: &str, to: &str| {
+            let end = VIDEO_COPY
+                .dxil
+                .windows(2)
+                .position(|w| w == b"\n\n")
+                .unwrap();
+            let header = std::str::from_utf8(&VIDEO_COPY.dxil[..end]).unwrap();
+            assert!(header.contains(from), "{from}");
+            let mut file = header.replace(from, to).into_bytes();
+            file.extend_from_slice(&VIDEO_COPY.dxil[end..]);
+            Precompiled {
+                dxil: Vec::leak(file),
+                ..VIDEO_COPY
+            }
+        };
+        let naga = format!("naga {}", crate::shader_set::NAGA_VERSION);
+        let scheme = format!("binding-scheme {}", crate::shader_set::BINDING_SCHEME);
+        assert!(edited(&naga, &naga).is_current());
+        assert!(!edited(&naga, "naga 30.0.0").is_current());
+        assert!(!edited(&scheme, "binding-scheme 0").is_current());
+        let more = Precompiled {
+            entries: &["vs", "fs", "other"],
+            ..VIDEO_COPY
+        };
+        assert!(!more.is_current());
     }
 }

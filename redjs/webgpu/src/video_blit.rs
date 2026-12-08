@@ -6,6 +6,7 @@ pub(crate) static VIDEO_COPY: precompiled::Precompiled = precompiled::Precompile
     label: "Video copy",
     wgsl: include_str!("../shaders/video-copy.wgsl"),
     dxil: include_bytes!("../shaders/video-copy.dxil"),
+    entries: &["vs", "fs"],
 };
 
 pub(crate) fn pipeline(

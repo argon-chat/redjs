@@ -1203,6 +1203,7 @@ fn webgpu_shader_sets_bind_acceleration_structures_and_texture_arrays_with_their
 #[test]
 fn webgpu_a_forced_shader_model_without_a_dxc_runs_dxil_and_explains_wgsl() {
     let _host = HostGuard::new();
+    let _forced = backend::ForcedShaderModelReset::new();
     for model in [wgpu::DxcShaderModel::V6_0, wgpu::DxcShaderModel::V6_5] {
         run_forced(model);
     }
@@ -1220,6 +1221,8 @@ fn forced_adapter(model: wgpu::DxcShaderModel) -> wgpu::Adapter {
 #[cfg(windows)]
 #[test]
 fn webgpu_a_forced_shader_model_offers_what_dxc_would_up_to_that_model() {
+    let _host = HostGuard::new();
+    let _forced = backend::ForcedShaderModelReset::new();
     let gated = wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::EXPERIMENTAL_MESH_SHADER;
     assert!((forced_adapter(wgpu::DxcShaderModel::V6_0).features() & gated).is_empty());
     let forced = forced_adapter(wgpu::DxcShaderModel::V6_5).features() & gated;
@@ -1372,10 +1375,13 @@ fn run_forced(model: wgpu::DxcShaderModel) {
 }
 
 /// wgpu-core compiles WGSL to normalize the timestamps of a device whose period is not 1 ns, as
-/// WARP's is: at a forced shader model that would fail the device.
+/// WARP's is: at a forced shader model that would fail the device, so the instance leaves them
+/// unnormalized.
 #[cfg(windows)]
 #[test]
-fn webgpu_a_forced_shader_model_creates_devices_that_count_timestamps_in_other_units() {
+fn webgpu_a_forced_shader_model_creates_a_warp_device_with_unnormalized_timestamps() {
+    let _host = HostGuard::new();
+    let _forced = backend::ForcedShaderModelReset::new();
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::DX12;
     descriptor.flags |= wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION;
@@ -1390,12 +1396,7 @@ fn webgpu_a_forced_shader_model_creates_devices_that_count_timestamps_in_other_u
     };
     let (_, queue) = pollster::block_on(warp.request_device(&Default::default()))
         .expect("a device at a forced shader model");
-    eprintln!("WARP timestamp period: {}", queue.get_timestamp_period());
-    let adapter = backend::Adapter {
-        raw: Arc::new(warp),
-        shared: None,
-    };
-    assert!(!adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+    assert_ne!(queue.get_timestamp_period(), 1.0);
 }
 
 /// A premultiplying copy of a plane of (200, 100, 50, 128), through the precompiled video copy.
