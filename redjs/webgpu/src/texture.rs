@@ -162,7 +162,7 @@ enum_parser!(parse_topology,wgpu::PrimitiveTopology,"triangle-list";"point-list"
 enum_parser!(parse_front,wgpu::FrontFace,"ccw";"ccw"=>wgpu::FrontFace::Ccw,"cw"=>wgpu::FrontFace::Cw);
 enum_parser!(pub(super) parse_index,wgpu::IndexFormat,"";"uint16"=>wgpu::IndexFormat::Uint16,"uint32"=>wgpu::IndexFormat::Uint32);
 enum_parser!(parse_step,wgpu::VertexStepMode,"vertex";"vertex"=>wgpu::VertexStepMode::Vertex,"instance"=>wgpu::VertexStepMode::Instance);
-enum_parser!(parse_vertex_format,wgpu::VertexFormat,"";
+enum_parser!(pub(super) parse_vertex_format,wgpu::VertexFormat,"";
 "uint8x2"=>wgpu::VertexFormat::Uint8x2,"uint8x4"=>wgpu::VertexFormat::Uint8x4,"sint8x2"=>wgpu::VertexFormat::Sint8x2,"sint8x4"=>wgpu::VertexFormat::Sint8x4,"unorm8x2"=>wgpu::VertexFormat::Unorm8x2,"unorm8x4"=>wgpu::VertexFormat::Unorm8x4,"snorm8x2"=>wgpu::VertexFormat::Snorm8x2,"snorm8x4"=>wgpu::VertexFormat::Snorm8x4,
 "uint16x2"=>wgpu::VertexFormat::Uint16x2,"uint16x4"=>wgpu::VertexFormat::Uint16x4,"sint16x2"=>wgpu::VertexFormat::Sint16x2,"sint16x4"=>wgpu::VertexFormat::Sint16x4,"unorm16x2"=>wgpu::VertexFormat::Unorm16x2,"unorm16x4"=>wgpu::VertexFormat::Unorm16x4,"snorm16x2"=>wgpu::VertexFormat::Snorm16x2,"snorm16x4"=>wgpu::VertexFormat::Snorm16x4,"float16x2"=>wgpu::VertexFormat::Float16x2,"float16x4"=>wgpu::VertexFormat::Float16x4,
 "float32"=>wgpu::VertexFormat::Float32,"float32x2"=>wgpu::VertexFormat::Float32x2,"float32x3"=>wgpu::VertexFormat::Float32x3,"float32x4"=>wgpu::VertexFormat::Float32x4,

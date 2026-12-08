@@ -774,3 +774,116 @@ fn webgpu_storage_texture_binding_arrays_take_non_uniform_writes() {
     );
     each_ran_or_skipped("storage binding arrays", &result, &["storage:1,11,21"]);
 }
+
+#[test]
+fn webgpu_ray_queries_hit_the_instances_of_built_acceleration_structures() {
+    let _host = HostGuard::new();
+    let c = ctx();
+    let result = native(
+        &c,
+        r#"
+      const sizes = format => ({triangles: [{vertexFormat: format, vertexCount: 3, indexFormat: 'uint16', indexCount: 3, flags: GPUAccelerationStructureGeometryFlags.OPAQUE}]});
+      const refused = [
+        () => d.createBlas(sizes('float32x3')), () => d.createTlas({maxInstances: 1}),
+        () => d.createBuffer({size: 16, usage: GPUBufferUsage.BLAS_INPUT}),
+        () => d.createBindGroupLayout({entries: [{binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {}}]}),
+      ].every(typeError);
+      const input = (device, data) => {
+        const b = device.createBuffer({size: data.byteLength, usage: GPUBufferUsage.BLAS_INPUT | GPUBufferUsage.COPY_DST});
+        device.queue.writeBuffer(b, 0, data); return b;
+      };
+      const scene = (device, format, vertices, instances) => {
+        const vertexBuffer = input(device, new Float32Array(vertices)), indexBuffer = input(device, new Uint16Array([0, 1, 2, 0]));
+        const blas = device.createBlas(sizes(format));
+        const tlas = device.createTlas({maxInstances: instances.length});
+        instances.forEach((instance, i) => tlas.setInstance(i, {blas, ...instance}));
+        const e = device.createCommandEncoder();
+        e.buildAccelerationStructures([{blas, triangles: [{vertexBuffer, indexBuffer}]}], [tlas]);
+        device.queue.submit([e.finish()]);
+        return {blas, tlas};
+      };
+      const cast = (acc, x, i) => `{ var rq: ray_query;
+        rayQueryInitialize(&rq, ${acc}, RayDesc(RAY_FLAG_NONE, 0xFFu, 0.0, 100.0, vec3f(${x}, 0.25, -1.0), vec3f(0.0, 0.0, 1.0)));
+        rayQueryProceed(&rq); let hit = rayQueryGetCommittedIntersection(&rq);
+        o[${i}] = hit.kind; o[${i} + 1u] = hit.instance_custom_data; o[${i} + 2u] = u32(round(hit.t * 1000.0)); }`;
+      const triangle = [0, 0, 0, 1, 0, 0, 0, 1, 0];
+      const parts = ['refused:' + refused];
+      const fd = await featured('wgpu-ray-query');
+      if (!fd) return parts.concat(['ray:unsupported', 'aabb:unsupported', 'extended:unsupported', 'array:unsupported']).join(';');
+      const {tlas} = scene(fd, 'float32x3', triangle, [{customData: 7}, {customData: 9, transform: [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0]}]);
+      const out = storage(fd, new Uint32Array(9));
+      await dispatch(fd, `enable wgpu_ray_query;
+        @group(0) @binding(0) var acc: acceleration_structure;
+        @group(0) @binding(1) var<storage, read_write> o: array<u32, 9>;
+        @compute @workgroup_size(1) fn main() { ${cast('acc', '0.25', 0)} ${cast('acc', '10.25', 3)} ${cast('acc', '5.0', 6)} }`,
+        [tlas, {buffer: out}]);
+      const w = await words(fd, out);
+      const outside = typeError(() => tlas.setInstance(2, null));
+      const narrow = await scope(() => fd.createBlas(sizes('float32x2')), fd);
+      parts.push('ray:' + w.slice(0, 7).join() + ',' + outside);
+      const box = fd.createBlas({aabbs: [{primitiveCount: 1}]});
+      const boxes = fd.createTlas({maxInstances: 1});
+      boxes.setInstance(0, {blas: box, customData: 5});
+      const be = fd.createCommandEncoder();
+      be.buildAccelerationStructures([{blas: box, aabbs: [{aabbBuffer: input(fd, new Float32Array([0, 0, 0, 1, 1, 1]))}]}], [boxes]);
+      fd.queue.submit([be.finish()]);
+      const hits = storage(fd, new Uint32Array(3));
+      await dispatch(fd, `enable wgpu_ray_query;
+        @group(0) @binding(0) var acc: acceleration_structure;
+        @group(0) @binding(1) var<storage, read_write> o: array<u32, 3>;
+        @compute @workgroup_size(1) fn main() {
+          var rq: ray_query;
+          rayQueryInitialize(&rq, acc, RayDesc(RAY_FLAG_NONE, 0xFFu, 0.0, 100.0, vec3f(0.5, 0.5, -1.0), vec3f(0.0, 0.0, 1.0)));
+          while (rayQueryProceed(&rq)) {
+            if (rayQueryGetCandidateIntersection(&rq).kind == RAY_QUERY_INTERSECTION_AABB) { rayQueryGenerateIntersection(&rq, 1.5); }
+          }
+          let hit = rayQueryGetCommittedIntersection(&rq);
+          o[0] = hit.kind; o[1] = hit.instance_custom_data; o[2] = u32(round(hit.t * 1000.0));
+        }`, [boxes, {buffer: hits}]);
+      parts.push('aabb:' + (await words(fd, hits)).join());
+      fd.destroy();
+      const ed = await featured('wgpu-extended-acceleration-structure-vertex-formats');
+      if (ed) {
+        const {tlas} = scene(ed, 'float32x2', [0, 0, 1, 0, 0, 1], [{customData: 3}]);
+        const out = storage(ed, new Uint32Array(3));
+        await dispatch(ed, `enable wgpu_ray_query;
+          @group(0) @binding(0) var acc: acceleration_structure;
+          @group(0) @binding(1) var<storage, read_write> o: array<u32, 3>;
+          @compute @workgroup_size(1) fn main() ${cast('acc', '0.25', 0)}`, [tlas, {buffer: out}]);
+        parts.push('extended:' + (narrow !== null) + ',' + (await words(ed, out)).slice(0, 2).join());
+        ed.destroy();
+      } else parts.push('extended:unsupported');
+      const ad = await featured('wgpu-acceleration-structure-binding-array');
+      if (ad) {
+        const {blas, tlas} = scene(ad, 'float32x3', triangle, [{customData: 7}]);
+        const second = ad.createTlas({maxInstances: 1});
+        second.setInstance(0, {blas, customData: 9});
+        const e = ad.createCommandEncoder(); e.buildAccelerationStructures([], [second]); ad.queue.submit([e.finish()]);
+        const layout = ad.createBindGroupLayout({entries: [
+          {binding: 0, visibility: GPUShaderStage.COMPUTE, accelerationStructure: {}, count: 2},
+          {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: 'storage'}}]});
+        const out = storage(ad, new Uint32Array(6));
+        await dispatch(ad, `enable wgpu_ray_query; enable wgpu_binding_array;
+          @group(0) @binding(0) var accs: binding_array<acceleration_structure, 2>;
+          @group(0) @binding(1) var<storage, read_write> o: array<u32, 6>;
+          @compute @workgroup_size(1) fn main() { ${cast('accs[0]', '0.25', 0)} ${cast('accs[1]', '0.25', 3)} }`,
+          [[tlas, second], {buffer: out}], layout);
+        const w = await words(ad, out);
+        parts.push('array:' + [w[1], w[4]].join());
+        ad.destroy();
+      } else parts.push('array:unsupported');
+      return parts.join(';');
+    "#,
+    );
+    each_ran_or_skipped(
+        "ray query",
+        &result,
+        &[
+            "refused:true",
+            "ray:1,7,1000,1,9,1000,0,true",
+            "aabb:2,5,1500",
+            "extended:true,1,3",
+            "array:7,9",
+        ],
+    );
+}

@@ -62,6 +62,34 @@ unsafe fn ranges_slot(g: *mut c_void) -> *mut c_void {
         .unwrap()
         .s_ranges as *mut c_void
 }
+/// `GPUBufferUsage` bits of wgpu's native usages, clear of the WebGPU range.
+const BLAS_INPUT: u32 = 1 << 16;
+const TLAS_INPUT: u32 = 1 << 17;
+
+fn native_usage(bits: u32) -> wgpu::wgt::BufferUsagesWGPU {
+    let mut native = wgpu::wgt::BufferUsagesWGPU::empty();
+    native.set(
+        wgpu::wgt::BufferUsagesWGPU::BLAS_INPUT,
+        bits & BLAS_INPUT != 0,
+    );
+    native.set(
+        wgpu::wgt::BufferUsagesWGPU::TLAS_INPUT,
+        bits & TLAS_INPUT != 0,
+    );
+    native
+}
+
+fn usage_bits(usage: wgpu::BufferUsages) -> u32 {
+    let mut bits = usage.buffer_usages_webgpu.bits();
+    if usage.contains(wgpu::BufferUsages::BLAS_INPUT) {
+        bits |= BLAS_INPUT;
+    }
+    if usage.contains(wgpu::BufferUsages::TLAS_INPUT) {
+        bits |= TLAS_INPUT;
+    }
+    bits
+}
+
 #[redjs::host_fn]
 unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
@@ -70,9 +98,17 @@ unsafe fn create(g: *mut c_void, cf: *mut c_void) -> u64 {
         let d = Val::new(g, cf_arg(cf, 0));
         let size = num(g, field(g, d.v, "size")?.v, 0)?;
         let bits = uint(g, field(g, d.v, "usage")?.v, 0)?;
-        let Some(usage) =
-            wgpu::wgt::BufferUsagesWebGPU::from_bits(bits).map(wgpu::BufferUsages::from)
-        else {
+        let native = native_usage(bits);
+        if !native.is_empty() {
+            ray::require(g, &c)?;
+        }
+        let Some(usage) = wgpu::wgt::BufferUsagesWebGPU::from_bits(
+            bits & !(BLAS_INPUT | TLAS_INPUT),
+        )
+        .map(|webgpu| wgpu::BufferUsages {
+            buffer_usages_webgpu: webgpu,
+            buffer_usages_wgpu: native,
+        }) else {
             invalid(g, "Invalid GPUBufferUsage flags")?;
             unreachable!()
         };
@@ -135,9 +171,7 @@ unsafe fn size(g: *mut c_void, cf: *mut c_void) -> u64 {
 #[redjs::host_fn]
 unsafe fn usage(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
-        Ok(enc_f64(
-            get_buffer(g, cf)?.1.usage.buffer_usages_webgpu.bits() as f64,
-        ))
+        Ok(enc_f64(usage_bits(get_buffer(g, cf)?.1.usage) as f64))
     })
 }
 #[redjs::host_fn]
@@ -542,6 +576,8 @@ pub(super) unsafe fn install(g: *mut c_void) {
             ("STORAGE", 128),
             ("INDIRECT", 256),
             ("QUERY_RESOLVE", 512),
+            ("BLAS_INPUT", BLAS_INPUT),
+            ("TLAS_INPUT", TLAS_INPUT),
         ],
     );
     constants(g, "GPUMapMode", &[("READ", 1), ("WRITE", 2)]);

@@ -397,7 +397,7 @@ unsafe fn view_dimension(g: *mut c_void, value: u64) -> Result<wgpu::TextureView
     })
 }
 
-unsafe fn required(g: *mut c_void, object: u64, name: &str) -> Result<Val, ()> {
+pub(super) unsafe fn required(g: *mut c_void, object: u64, name: &str) -> Result<Val, ()> {
     let value = field(g, object, name)?;
     if value.v == UNDEF {
         invalid(
@@ -414,10 +414,18 @@ unsafe fn binding_type(g: *mut c_void, entry: u64, c: &Client) -> Result<wgpu::B
     let texture = field(g, entry, "texture")?;
     let storage = field(g, entry, "storageTexture")?;
     let external = field(g, entry, "externalTexture")?;
-    let count = [buffer.v, sampler.v, texture.v, storage.v, external.v]
-        .into_iter()
-        .filter(|&v| v != UNDEF)
-        .count();
+    let structure = field(g, entry, "accelerationStructure")?;
+    let count = [
+        buffer.v,
+        sampler.v,
+        texture.v,
+        storage.v,
+        external.v,
+        structure.v,
+    ]
+    .into_iter()
+    .filter(|&v| v != UNDEF)
+    .count();
     if count != 1 {
         invalid(
             g,
@@ -426,6 +434,12 @@ unsafe fn binding_type(g: *mut c_void, entry: u64, c: &Client) -> Result<wgpu::B
     }
     if external.v != UNDEF {
         return Ok(wgpu::BindingType::ExternalTexture);
+    }
+    if structure.v != UNDEF {
+        ray::require(g, c)?;
+        return Ok(wgpu::BindingType::AccelerationStructure {
+            vertex_return: false,
+        });
     }
     if buffer.v != UNDEF {
         let ty = match text(g, field(g, buffer.v, "type")?.v, "uniform")?.as_str() {
@@ -612,6 +626,8 @@ pub(super) enum Binding {
     Sampler(wgpu::Sampler),
     Textures(Vec<texture::TextureView>),
     Samplers(Vec<wgpu::Sampler>),
+    Tlas(Arc<ray::Tlas>),
+    Tlases(Vec<Arc<ray::Tlas>>),
 }
 impl Binding {
     fn retain(&self, out: &mut Vec<Resource>) {
@@ -622,6 +638,16 @@ impl Binding {
             Self::Sampler(sampler) => out.push(Resource::Sampler(sampler.clone())),
             Self::Textures(views) => out.extend(views.iter().cloned().map(Resource::TextureView)),
             Self::Samplers(samplers) => out.extend(samplers.iter().cloned().map(Resource::Sampler)),
+            Self::Tlas(t) => out.push(Resource::Tlas(t.clone())),
+            Self::Tlases(list) => out.extend(list.iter().cloned().map(Resource::Tlas)),
+        }
+    }
+    /// Copies of the TLASes it binds: a TLAS's instance list stays writable while bound.
+    fn tlases(&self) -> Vec<wgpu::Tlas> {
+        match self {
+            Self::Tlas(t) => vec![t.raw.lock().unwrap().clone()],
+            Self::Tlases(list) => list.iter().map(|t| t.raw.lock().unwrap().clone()).collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -631,9 +657,10 @@ enum Refs<'a> {
     One(wgpu::BindingResource<'a>),
     Views(Vec<&'a wgpu::TextureView>),
     Samplers(Vec<&'a wgpu::Sampler>),
+    Tlases(&'a [&'a wgpu::Tlas]),
 }
 impl<'a> Refs<'a> {
-    fn of(binding: &'a Binding) -> Self {
+    fn of(binding: &'a Binding, tlases: &'a [&'a wgpu::Tlas]) -> Self {
         match binding {
             Binding::External(t) => Self::One(wgpu::BindingResource::ExternalTexture(&t.raw)),
             Binding::Buffer(b, offset, size) => {
@@ -647,6 +674,8 @@ impl<'a> Refs<'a> {
             Binding::Sampler(s) => Self::One(wgpu::BindingResource::Sampler(s)),
             Binding::Textures(views) => Self::Views(views.iter().map(|v| &v.raw).collect()),
             Binding::Samplers(samplers) => Self::Samplers(samplers.iter().collect()),
+            Binding::Tlas(_) => Self::One(wgpu::BindingResource::AccelerationStructure(tlases[0])),
+            Binding::Tlases(_) => Self::Tlases(tlases),
         }
     }
     fn resource(&self) -> wgpu::BindingResource<'_> {
@@ -654,6 +683,7 @@ impl<'a> Refs<'a> {
             Self::One(r) => r.clone(),
             Self::Views(views) => wgpu::BindingResource::TextureViewArray(views),
             Self::Samplers(samplers) => wgpu::BindingResource::SamplerArray(samplers),
+            Self::Tlases(tlases) => wgpu::BindingResource::AccelerationStructureArray(tlases),
         }
     }
 }
@@ -666,7 +696,13 @@ pub(super) unsafe fn bind_group(
     layout: &wgpu::BindGroupLayout,
     values: &[(u32, Binding)],
 ) -> BindGroup {
-    let refs: Vec<_> = values.iter().map(|(_, b)| Refs::of(b)).collect();
+    let tlases: Vec<_> = values.iter().map(|(_, b)| b.tlases()).collect();
+    let tlas_refs: Vec<Vec<&wgpu::Tlas>> = tlases.iter().map(|t| t.iter().collect()).collect();
+    let refs: Vec<_> = values
+        .iter()
+        .zip(&tlas_refs)
+        .map(|((_, b), t)| Refs::of(b, t))
+        .collect();
     let entries: Vec<_> = values
         .iter()
         .zip(&refs)
@@ -706,10 +742,15 @@ unsafe fn resource_object(
         let s = states().lock().unwrap();
         let c = s[&(g as usize)].classes.as_ref().unwrap();
         // A worker has no GPUExternalTexture class.
-        [Kind::TextureView, Kind::Sampler, Kind::ExternalTexture]
-            .iter()
-            .filter_map(|k| c.hosts.get(k).map(|&h| h as capi::JSClassRef))
-            .collect()
+        [
+            Kind::TextureView,
+            Kind::Sampler,
+            Kind::ExternalTexture,
+            Kind::Tlas,
+        ]
+        .iter()
+        .filter_map(|k| c.hosts.get(k).map(|&h| h as capi::JSClassRef))
+        .collect()
     };
     let resource = hosts
         .into_iter()
@@ -724,6 +765,7 @@ unsafe fn resource_object(
         Resource::ExternalTexture(t) => Binding::External(t),
         Resource::TextureView(v) => Binding::Texture(v),
         Resource::Sampler(s) => Binding::Sampler(s),
+        Resource::Tlas(t) => Binding::Tlas(t),
         _ => {
             invalid(g, "Unsupported bind group resource interface")?;
             unreachable!()
@@ -738,25 +780,30 @@ unsafe fn binding_array(g: *mut c_void, value: u64, c: &Arc<Client>) -> Result<B
     }
     let mut views = Vec::new();
     let mut samplers = Vec::new();
+    let mut tlases = Vec::new();
     for item in seq(g, value)? {
+        let one_kind = |n: usize| views.len() + samplers.len() + tlases.len() == n;
         match resource_object(g, item.v, c)? {
-            Some(Binding::Texture(v)) if samplers.is_empty() => views.push(v),
-            Some(Binding::Sampler(s)) if views.is_empty() => samplers.push(s),
+            Some(Binding::Texture(v)) if one_kind(views.len()) => views.push(v),
+            Some(Binding::Sampler(s)) if one_kind(samplers.len()) => samplers.push(s),
+            Some(Binding::Tlas(t)) if one_kind(tlases.len()) => tlases.push(t),
             _ => {
                 invalid(
                     g,
-                    "A binding array holds only texture views or only samplers",
+                    "A binding array holds texture views, samplers or TLASes, one kind only",
                 )?;
             }
         }
     }
-    Ok(match (views.is_empty(), samplers.is_empty()) {
-        (false, _) => Binding::Textures(views),
-        (_, false) => Binding::Samplers(samplers),
-        _ => {
-            invalid(g, "A binding array needs at least one resource")?;
-            unreachable!()
-        }
+    Ok(if !views.is_empty() {
+        Binding::Textures(views)
+    } else if !samplers.is_empty() {
+        Binding::Samplers(samplers)
+    } else if !tlases.is_empty() {
+        Binding::Tlases(tlases)
+    } else {
+        invalid(g, "A binding array needs at least one resource")?;
+        unreachable!()
     })
 }
 

@@ -14,6 +14,7 @@ mod compute;
 mod passthrough;
 pub mod pipeline_cache;
 mod query;
+mod ray;
 mod readback;
 pub mod shader_set;
 #[cfg(test)]
@@ -102,6 +103,8 @@ enum Kind {
     Bundle,
     LanguageFeatures,
     ShaderSet,
+    Blas,
+    Tlas,
 }
 #[derive(Clone)]
 enum Resource {
@@ -131,6 +134,8 @@ enum Resource {
     BundleEncoder(Arc<Mutex<bundle::Encoder>>),
     Bundle(Arc<bundle::Bundle>),
     ShaderSet(Arc<shader_set::LoadedSet>),
+    Blas(Arc<ray::Blas>),
+    Tlas(Arc<ray::Tlas>),
 }
 #[derive(Clone)]
 struct Handle {
@@ -1057,6 +1062,15 @@ const WEB_FEATURES: &[(&str, Features)] = &[
         "wgpu-partially-bound-binding-array",
         Features::PARTIALLY_BOUND_BINDING_ARRAY,
     ),
+    ("wgpu-ray-query", Features::EXPERIMENTAL_RAY_QUERY),
+    (
+        "wgpu-extended-acceleration-structure-vertex-formats",
+        Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS,
+    ),
+    (
+        "wgpu-acceleration-structure-binding-array",
+        Features::ACCELERATION_STRUCTURE_BINDING_ARRAY,
+    ),
 ];
 /// Any of these lets a bind group layout entry have a `count` and a bind group entry an array.
 const BINDING_ARRAYS: Features = Features::TEXTURE_BINDING_ARRAY
@@ -1096,6 +1110,14 @@ const IMPLIED_FEATURES: &[(Features, Features)] = &[
     (
         Features::ADDRESS_MODE_CLAMP_TO_ZERO,
         Features::ADDRESS_MODE_CLAMP_TO_BORDER,
+    ),
+    (
+        Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS,
+        Features::EXPERIMENTAL_RAY_QUERY,
+    ),
+    (
+        Features::ACCELERATION_STRUCTURE_BINDING_ARRAY,
+        Features::EXPERIMENTAL_RAY_QUERY,
     ),
 ];
 /// The native limits a feature is useless without: a device with the feature gets the adapter's.
@@ -1954,6 +1976,7 @@ pub(crate) unsafe fn install(g: *mut c_void, worker: bool) {
     shader_set::install(g);
     texture::install(g);
     query::install(g);
+    ray::install(g);
     bundle::install(g);
     if !worker {
         canvas::install(g);

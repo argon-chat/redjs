@@ -345,6 +345,15 @@ impl Adapter {
                 required_features: native_features,
                 required_limits: limits,
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
+                // Ray query and mesh shaders are behind wgpu's experimental opt-in; only a device
+                // that asked for one of them gets it.
+                experimental_features: if native_features
+                    .intersects(wgpu::Features::all_experimental_mask())
+                {
+                    unsafe { wgpu::ExperimentalFeatures::enabled() }
+                } else {
+                    wgpu::ExperimentalFeatures::disabled()
+                },
                 ..Default::default()
             })
             .await
