@@ -1,5 +1,12 @@
 use super::*;
 
+fn any_model(backend: Backend) -> Fit {
+    Fit {
+        backend,
+        shader_model: None,
+    }
+}
+
 fn loc(location: u32, ty: &str) -> Io {
     Io::Location {
         location,
@@ -402,14 +409,27 @@ fn dxil_facts() -> Vec<(String, Fact)> {
 #[test]
 fn dxil_blobs_need_the_shader_model_and_the_runtime_checks_of_the_wgsl_path() {
     let facts = dxil_facts();
-    assert!(dxil_fits(&facts, &[], Some((6, 0))).is_ok());
-    assert!(dxil_fits(&facts, &[], Some((6, 9))).is_ok());
-    assert!(dxil_fits(&facts, &[], Some((5, 1))).is_err());
-    assert!(dxil_fits(&facts, &[], None).is_err());
-    let mut newer = dxil_facts();
-    newer[0].1 = Fact::Text("6.6".into());
-    assert!(dxil_fits(&newer, &[], Some((6, 5))).is_err());
-    assert!(dxil_fits(&newer, &[], Some((6, 6))).is_ok());
+    let six = [Some((6, 0))];
+    assert!(dxil_fits(&facts, &[], &six, Some((6, 0))).is_ok());
+    assert!(dxil_fits(&facts, &[], &six, Some((6, 9))).is_ok());
+    assert!(dxil_fits(&facts, &[], &six, Some((5, 1))).is_err());
+    assert!(dxil_fits(&facts, &[], &six, None).is_err());
+    assert!(dxil_fits(&facts, &[], &[Some((6, 6))], Some((6, 5))).is_err());
+    assert!(dxil_fits(&facts, &[], &[Some((6, 6))], Some((6, 6))).is_ok());
+    assert!(dxil_fits(&facts, &[], &[Some((6, 0)), None], Some((6, 9))).is_err());
+
+    // DXBC for 5.1 runs on every D3D12 device, compiled with wgpu-hal's FXC flags.
+    let variants = [Some((5, 1)), Some((6, 0)), Some((6, 5))];
+    assert!(dxil_fits(&facts, &[], &variants, Some((5, 1))).is_err());
+    let mut fxc = dxil_facts();
+    fxc.push((
+        "fxc-flags".into(),
+        Fact::List(FXC_FLAGS.iter().map(|a| a.to_string()).collect()),
+    ));
+    assert!(dxil_fits(&fxc, &[], &variants, Some((5, 1))).is_ok());
+    fxc.retain(|(n, _)| n != "arguments");
+    assert!(dxil_fits(&fxc, &[], &[Some((5, 1))], Some((6, 9))).is_ok());
+    assert!(dxil_fits(&fxc, &[], &variants, Some((6, 9))).is_err());
 
     let with = |k: &str, f: Option<Fact>| {
         let mut facts = dxil_facts();
@@ -417,7 +437,7 @@ fn dxil_blobs_need_the_shader_model_and_the_runtime_checks_of_the_wgsl_path() {
             Some(f) => facts.iter_mut().find(|(n, _)| n == k).unwrap().1 = f,
             None => facts.retain(|(n, _)| n != k),
         }
-        dxil_fits(&facts, &[], Some((6, 9)))
+        dxil_fits(&facts, &[], &six, Some((6, 9)))
     };
     for check in [
         "restrict-indexing",
@@ -428,11 +448,93 @@ fn dxil_blobs_need_the_shader_model_and_the_runtime_checks_of_the_wgsl_path() {
         assert!(with(check, None).is_err(), "{check}");
     }
     assert!(with("16-bit-types", Some(Fact::Flag(true))).is_err());
-    assert!(with("shader-model", Some(Fact::Text("six".into()))).is_err());
     let mut debug: Vec<String> = DXC_ARGUMENTS.iter().map(|a| a.to_string()).collect();
     debug.push("-Zi".into());
     assert!(with("arguments", Some(Fact::List(debug))).is_err());
-    assert!(dxil_fits(&facts, &["SHADER_FLOAT16".into()], Some((6, 9))).is_err());
+    assert!(dxil_fits(&facts, &["SHADER_FLOAT16".into()], &six, Some((6, 9))).is_err());
+}
+
+#[test]
+fn a_dx12_pipeline_runs_the_highest_shader_model_every_stage_has_a_blob_of() {
+    let named = |name: &str, e: EntryInterface| EntryInterface {
+        name: name.into(),
+        ..e
+    };
+    let render = |models: &[(&str, (u8, u8))], device: (u8, u8)| {
+        let blobs = models
+            .iter()
+            .map(|&(entry, model)| shader_set::Blob {
+                entry_point: entry.into(),
+                backend: Backend::Dxil,
+                key: BlobKey::Any,
+                function: entry.into(),
+                file: format!("set.{entry}.sm{}{}.dxil", model.0, model.1),
+                shader_model: Some(model),
+            })
+            .collect();
+        let layout = Arc::new(LayoutShape {
+            groups: vec![],
+            immediate_size: 0,
+        });
+        let set = SetBlobs::new(
+            "set",
+            Blobs {
+                header: compute_blobs(Backend::Dxil, vec![]).header,
+                entry_points: vec![
+                    named("vs", entry(Stage::Vertex, vec![], vec![])),
+                    named("fs", entry(Stage::Fragment, vec![], vec![])),
+                ],
+                blobs,
+                read: Arc::new(|_| None),
+            },
+            layout.clone(),
+        )
+        .unwrap();
+        let shader = compute::Shader::deferred(
+            "set",
+            Arc::from(RENDER_WGSL),
+            wgpu::Features::empty(),
+            Some(Arc::new(set)),
+        );
+        let facts = Facts {
+            fragment_inputs: Some(vec![]),
+            multisampled: false,
+            buffers: &[],
+            points: false,
+        };
+        let stage = |entry| StageRef {
+            shader: &shader,
+            entry: Some(entry),
+            constants: false,
+        };
+        let fit = Fit {
+            backend: Backend::Dxil,
+            shader_model: Some(device),
+        };
+        let plan = plan(
+            Some(&*layout),
+            |_| Ok(fit),
+            &[(stage("vs"), Stage::Vertex), (stage("fs"), Stage::Fragment)],
+            &facts,
+            |_| Ok(()),
+        );
+        plan.ok().map(|p| p.key())
+    };
+    let all = [
+        ("vs", (5, 1)),
+        ("vs", (6, 0)),
+        ("vs", (6, 5)),
+        ("fs", (5, 1)),
+        ("fs", (6, 0)),
+        ("fs", (6, 5)),
+    ];
+    let key = |m: &str| Some(format!("set.vs.{m}.dxil\nset.fs.{m}.dxil"));
+    assert_eq!(render(&all, (6, 8)), key("sm65"));
+    assert_eq!(render(&all, (6, 4)), key("sm60"));
+    assert_eq!(render(&all, (5, 1)), key("sm51"));
+    assert_eq!(render(&all[..5], (6, 8)), key("sm60"));
+    // FXC's DXBC and DXIL never meet in one pipeline.
+    assert_eq!(render(&[("vs", (5, 1)), ("fs", (6, 0))], (6, 8)), None);
 }
 
 /// A set whose vertex stage writes locations 0, 1 and 2, with DXIL blobs for a fragment stage
@@ -447,6 +549,7 @@ fn vertex_blobs() -> SetBlobs {
         backend: Backend::Dxil,
         key,
         function: "vs".into(),
+        shader_model: Some((6, 0)),
     };
     let blobs = Blobs {
         header: BlobHeader::default(),
@@ -481,7 +584,7 @@ fn a_dx12_vertex_blob_is_chosen_by_what_the_fragment_stage_reads() {
             buffers: &[],
             points: false,
         };
-        set.blob(Backend::Dxil, "vs", &facts)
+        set.blob(Backend::Dxil, "vs", &facts, Some((6, 0)))
             .map(|i| set.blobs.blobs[i].key.clone())
     };
     let inputs = |l: &[u32]| Some(BlobKey::FragmentInputs(Some(l.to_vec())));
@@ -603,6 +706,7 @@ fn compute_blobs(backend: Backend, code: Vec<u8>) -> Blobs {
             key: BlobKey::Any,
             function: "main".into(),
             file: "set.main.blob".into(),
+            shader_model: None,
         }],
         read: Arc::new(move |_| Some(code.clone())),
     }
@@ -645,7 +749,7 @@ fn plan_compute(
     };
     plan(
         layout,
-        |_| Ok(Backend::Spirv),
+        |_| Ok(any_model(Backend::Spirv)),
         &[(stage, Stage::Compute)],
         &facts,
         |e| check_compute(e[0], &wgpu::Limits::default()),
@@ -907,7 +1011,7 @@ fn a_metal_plan_refuses_a_stage_that_uses_a_storage_buffer() {
         };
         plan(
             Some(&layout()),
-            |_| Ok(Backend::Metallib),
+            |_| Ok(any_model(Backend::Metallib)),
             &[(stage, Stage::Compute)],
             &facts,
             |e| check_compute(e[0], &wgpu::Limits::default()),
@@ -1137,6 +1241,7 @@ fn a_vertex_blob_that_failed_sends_every_pipeline_with_it_to_wgsl_once_warned() 
         key: BlobKey::Any,
         function: name.into(),
         file: format!("set.{name}.spv"),
+        shader_model: None,
     };
     let layout = Arc::new(LayoutShape {
         groups: vec![],
@@ -1216,7 +1321,7 @@ fn a_vertex_blob_that_failed_sends_every_pipeline_with_it_to_wgsl_once_warned() 
         ];
         let plan = plan(
             Some(&*layout),
-            |_| Ok(Backend::Spirv),
+            |_| Ok(any_model(Backend::Spirv)),
             &stages,
             &facts,
             |_| Ok(()),
@@ -1273,6 +1378,28 @@ fn an_unsigned_dxil_blob_runs_from_wgsl_and_is_not_tried_again() {
         "the WGSL pipeline is not valid: {:?}",
         a.invalid
     );
+}
+
+/// `testdata/store.sm51.dxbc`: FXC's shader model 5.1 DXBC of [`WGSL`], from redslangc's codegen.
+#[test]
+fn a_dx12_device_runs_fxc_dxbc_from_a_set() {
+    let host = crate::tests::HostGuard::new();
+    let device = host.gpu.device.clone();
+    if host.gpu.adapter.get_info().backend != wgpu::Backend::Dx12
+        || !device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        return;
+    }
+    let a = attempt(
+        &device,
+        Backend::Dxil,
+        include_bytes!("../testdata/store.sm51.dxbc").to_vec(),
+    );
+    assert!(a.outer.is_none(), "{:?}", a.outer);
+    assert!(a.fallback.is_none(), "{}", a.fallback.unwrap().line);
+    assert!(a.invalid.is_none(), "{:?}", a.invalid);
 }
 
 #[test]

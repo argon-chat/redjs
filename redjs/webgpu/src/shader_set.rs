@@ -150,6 +150,8 @@ pub struct Blob {
     /// The entry point's name inside the blob.
     pub function: String,
     pub file: String,
+    /// A DXIL blob's shader model when the set has blobs of several; otherwise the header's.
+    pub shader_model: Option<(u8, u8)>,
 }
 
 /// Reads a blob's bytes; `None` when it cannot be read or is not the blob the set lists.

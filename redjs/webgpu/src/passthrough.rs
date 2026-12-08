@@ -42,7 +42,7 @@ pub(super) struct SetBlobs {
     label: String,
     blobs: Blobs,
     layout: Arc<LayoutShape>,
-    fit: OnceLock<Result<Backend, String>>,
+    fit: OnceLock<Result<Fit, String>>,
     /// The blob combinations the device refused: their pipelines go straight to WGSL.
     refused: Mutex<HashSet<String>>,
     /// The blob files the device made no module of: every pipeline with one goes to WGSL.
@@ -97,10 +97,29 @@ impl SetBlobs {
         })
     }
 
-    fn backend(&self, c: &Client) -> Result<Backend, String> {
+    fn backend(&self, c: &Client) -> Result<Fit, String> {
         self.fit
-            .get_or_init(|| fit(&self.blobs.header, &c.context, c.features))
+            .get_or_init(|| fit(&self.blobs, &c.context, c.features))
             .clone()
+    }
+
+    fn shader_model(&self, b: &shader_set::Blob) -> Option<(u8, u8)> {
+        blob_shader_model(&self.blobs.header, b)
+    }
+
+    /// The shader models of the set's DXIL blobs that the device runs, highest first.
+    fn shader_models(&self, fit: Fit) -> Vec<(u8, u8)> {
+        let mut models: Vec<_> = self
+            .blobs
+            .blobs
+            .iter()
+            .filter(|b| b.backend == Backend::Dxil)
+            .filter_map(|b| self.shader_model(b))
+            .filter(|m| fit.shader_model.is_some_and(|device| *m <= device))
+            .collect();
+        models.sort_unstable_by(|a, b| b.cmp(a));
+        models.dedup();
+        models
     }
 
     /// The entry point a stage names, or the set's only one of that stage when it names none.
@@ -115,22 +134,46 @@ impl SetBlobs {
         }
     }
 
-    /// The blob of `entry` built for exactly this pipeline's facts. A DX12 vertex stage's is keyed
-    /// by the locations the fragment stage reads, the set wgpu-hal trims its HLSL to.
-    fn blob(&self, backend: Backend, entry: &str, facts: &Facts) -> Option<usize> {
+    /// The blob of `entry` built for exactly this pipeline's facts, and for DX12 at `shader_model`.
+    /// A DX12 vertex stage's is keyed by the locations the fragment stage reads, the set wgpu-hal
+    /// trims its HLSL to.
+    fn blob(
+        &self,
+        backend: Backend,
+        entry: &str,
+        facts: &Facts,
+        shader_model: Option<(u8, u8)>,
+    ) -> Option<usize> {
         self.blobs.blobs.iter().position(|b| {
-            b.backend == backend && b.entry_point == entry && key_matches(&b.key, facts)
+            b.backend == backend
+                && b.entry_point == entry
+                && key_matches(&b.key, facts)
+                && (backend != Backend::Dxil || self.shader_model(b) == shader_model)
         })
     }
 }
 
+/// The backend a set's blobs run on for a client, and the device's shader model on DX12.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fit {
+    pub backend: Backend,
+    pub shader_model: Option<(u8, u8)>,
+}
+
+fn blob_shader_model(header: &BlobHeader, b: &shader_set::Blob) -> Option<(u8, u8)> {
+    b.shader_model.or_else(|| {
+        let (_, facts) = header.facts.iter().find(|(b, _)| *b == Backend::Dxil)?;
+        match fact(facts, "shader-model") {
+            Some(Fact::Text(v)) => shader_model(v),
+            _ => None,
+        }
+    })
+}
+
 /// Whether a client can run the set's blobs, and on which backend: the physical device must take
 /// passthrough modules, and the client must have asked for what the blobs may use.
-fn fit(
-    header: &BlobHeader,
-    context: &backend::Context,
-    features: wgpu::Features,
-) -> Result<Backend, String> {
+fn fit(blobs: &Blobs, context: &backend::Context, features: wgpu::Features) -> Result<Fit, String> {
+    let header = &blobs.header;
     if !context
         .device
         .features()
@@ -153,16 +196,26 @@ fn fit(
             return Err(format!("the device lacks the naga capability {name}"));
         }
     }
+    let mut shader_model = None;
     match backend {
         Backend::Spirv => spirv_fits(facts, features, downlevel)?,
-        Backend::Dxil => dxil_fits(
-            facts,
-            &header.capabilities,
-            dx12_shader_model(&context.device),
-        )?,
+        Backend::Dxil => {
+            let models: Vec<_> = blobs
+                .blobs
+                .iter()
+                .filter(|b| b.backend == Backend::Dxil)
+                .map(|b| blob_shader_model(header, b))
+                .collect();
+            let device = dx12_shader_model(&context.device);
+            dxil_fits(facts, &header.capabilities, &models, device)?;
+            shader_model = device;
+        }
         Backend::Metallib => metallib_fits(facts, macos_version())?,
     }
-    Ok(backend)
+    Ok(Fit {
+        backend,
+        shader_model,
+    })
 }
 
 /// A metallib for a macOS no newer than this one, built with the compile options and the runtime
@@ -314,24 +367,30 @@ fn metal_blocker(set: &SetBlobs, entry: &EntryInterface, facts: &Facts) -> Optio
 
 /// wgpu-hal's DXC arguments, without debug information.
 const DXC_ARGUMENTS: [&str; 4] = ["-HV", "2018", "-no-warnings", "-Ges"];
+/// wgpu-hal's FXC flags, for shader model 5.1.
+const FXC_FLAGS: [&str; 1] = ["D3DCOMPILE_ENABLE_STRICTNESS"];
 
-/// DXIL of a shader model the device runs, compiled the way wgpu-hal compiles naga's HLSL and with
-/// the runtime checks it writes into it. naga's HLSL checks integer division on its own.
+/// DXIL (or FXC's DXBC below shader model 6) of `models`, the lowest of which the device runs,
+/// compiled the way wgpu-hal compiles naga's HLSL and with the runtime checks it writes into it.
+/// naga's HLSL checks integer division on its own.
 fn dxil_fits(
     facts: &[(String, Fact)],
     capabilities: &[String],
+    models: &[Option<(u8, u8)>],
     device: Option<(u8, u8)>,
 ) -> Result<(), String> {
-    let blob = match fact(facts, "shader-model") {
-        Some(Fact::Text(v)) => shader_model(v),
-        _ => None,
-    }
-    .ok_or("the shader model of the blobs is not known")?;
+    let models: Vec<(u8, u8)> = models
+        .iter()
+        .copied()
+        .collect::<Option<_>>()
+        .filter(|m: &Vec<_>| !m.is_empty())
+        .ok_or("the shader model of the blobs is not known")?;
+    let lowest = *models.iter().min().unwrap();
     let device = device.ok_or("the shader model of the device is not known")?;
-    if device < blob {
+    if device < lowest {
         return Err(format!(
             "the device runs shader model {}.{}, below the blobs' {}.{}",
-            device.0, device.1, blob.0, blob.1
+            device.0, device.1, lowest.0, lowest.1
         ));
     }
     // wgpu-hal compiles with 16-bit types on a device with SHADER_F16, which a shader with
@@ -343,9 +402,15 @@ fn dxil_fits(
     {
         return Err("the shader has 16-bit values".into());
     }
-    if !matches!(fact(facts, "arguments"), Some(Fact::List(a)) if a.iter().map(String::as_str).eq(DXC_ARGUMENTS))
-    {
+    let compiled_with = |name, expected: &[&str]| match fact(facts, name) {
+        Some(Fact::List(a)) => a.iter().map(String::as_str).eq(expected.iter().copied()),
+        _ => false,
+    };
+    if models.iter().any(|m| m.0 >= 6) && !compiled_with("arguments", &DXC_ARGUMENTS) {
         return Err("the blobs were compiled with other DXC arguments".into());
+    }
+    if models.iter().any(|m| m.0 < 6) && !compiled_with("fxc-flags", &FXC_FLAGS) {
+        return Err("the blobs were compiled with other FXC flags".into());
     }
     for check in [
         "restrict-indexing",
@@ -946,7 +1011,7 @@ pub(super) struct StageRef<'a> {
 /// no stage has blobs; `Err(Some(why))` when they have and the pipeline cannot run them.
 fn plan(
     shape: Option<&LayoutShape>,
-    backend: impl Fn(&SetBlobs) -> Result<Backend, String>,
+    backend: impl Fn(&SetBlobs) -> Result<Fit, String>,
     stages: &[(StageRef, Stage)],
     facts: &Facts,
     check: impl FnOnce(&[&EntryInterface]) -> Result<(), String>,
@@ -958,8 +1023,7 @@ fn plan(
     let shape = shape.ok_or_else(|| {
         no("its layout is \"auto\", or has a group that was not described from JS or a set")
     })?;
-    let mut planned = Vec::with_capacity(stages.len());
-    let mut interfaces = Vec::with_capacity(stages.len());
+    let mut chosen = Vec::with_capacity(stages.len());
     for (stage, kind) in stages {
         let set = stage
             .shader
@@ -972,34 +1036,60 @@ fn plan(
         if *shape != *set.layout {
             return Err(no("its layout is not the set's own"));
         }
-        let backend = backend(set).map_err(Some)?;
+        let fit = backend(set).map_err(Some)?;
         let entry = set
             .entry(stage.entry, *kind)
             .ok_or_else(|| no("it names an entry point the set has no blobs of"))?;
-        let blob = set
-            .blob(backend, &entry.name, facts)
-            .ok_or_else(|| Some(format!("{} has no blob for this pipeline", entry.name)))?;
-        let file = &set.blobs.blobs[blob].file;
-        if set.refused_files.lock().unwrap().contains(file) {
-            return Err(Some(format!("the device refused the blob {file} before")));
-        }
-        if backend == Backend::Metallib {
+        if fit.backend == Backend::Metallib {
             if let Some(why) = metal_blocker(set, entry, facts) {
                 return Err(Some(format!("{} runs no metallib: {why}", entry.name)));
             }
         }
-        interfaces.push(entry);
-        planned.push(Planned {
-            shader: stage.shader.clone(),
-            blob,
-        });
+        chosen.push((stage, set, fit, entry));
     }
+    let interfaces: Vec<_> = chosen.iter().map(|c| c.3).collect();
     check(&interfaces).map_err(Some)?;
-    let plan = Plan { stages: planned };
-    if plan.set().refused.lock().unwrap().contains(&plan.key()) {
-        return Err(Some("the device refused these blobs before".into()));
+    // On DX12 the highest shader model every stage has a blob of: a pipeline never mixes FXC's
+    // DXBC with DXIL.
+    let models: Vec<Option<(u8, u8)>> = if chosen[0].2.backend == Backend::Dxil {
+        let mut models: Vec<_> = chosen
+            .iter()
+            .flat_map(|(_, set, fit, _)| set.shader_models(*fit))
+            .collect();
+        models.sort_unstable_by(|a, b| b.cmp(a));
+        models.dedup();
+        models.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let mut why = None;
+    'models: for model in models {
+        let mut planned = Vec::with_capacity(chosen.len());
+        for (stage, set, fit, entry) in &chosen {
+            let Some(blob) = set.blob(fit.backend, &entry.name, facts, model) else {
+                why.get_or_insert_with(|| format!("{} has no blob for this pipeline", entry.name));
+                continue 'models;
+            };
+            let file = &set.blobs.blobs[blob].file;
+            if set.refused_files.lock().unwrap().contains(file) {
+                why.get_or_insert_with(|| format!("the device refused the blob {file} before"));
+                continue 'models;
+            }
+            planned.push(Planned {
+                shader: stage.shader.clone(),
+                blob,
+            });
+        }
+        let plan = Plan { stages: planned };
+        if plan.set().refused.lock().unwrap().contains(&plan.key()) {
+            why.get_or_insert_with(|| "the device refused these blobs before".into());
+            continue;
+        }
+        return Ok(plan);
     }
-    Ok(plan)
+    Err(Some(why.unwrap_or_else(|| {
+        "it has no blob of a shader model the device runs".into()
+    })))
 }
 
 /// `plan`'s result, a debug line saying why a pipeline of a set with blobs does not run them.
