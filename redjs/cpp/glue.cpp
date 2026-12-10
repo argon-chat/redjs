@@ -1441,6 +1441,13 @@ extern "C" int32_t rjs_function_create(void* g, const char16_t* name, size_t nam
     return RJS_OK;
 }
 
+extern "C" void rjs_on_collect(void* g, uint64_t object, size_t index, void (*done)(size_t))
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    vm.heap.addFinalizer(JSValue::decode(object).asCell(), [index, done](JSCell*) { done(index); });
+}
+
 struct RjsProfileFunctionInfo {
     uint32_t line;
     uint32_t column;

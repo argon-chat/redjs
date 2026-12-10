@@ -4,7 +4,7 @@ use core::cell::RefCell;
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 include!(concat!(env!("OUT_DIR"), "/trampolines.rs"));
@@ -30,48 +30,61 @@ pub(crate) enum Callback {
 }
 
 struct Published {
-    callee: AtomicU64,
     kind: AtomicU32,
     function: AtomicUsize,
     data: AtomicUsize,
 }
 
-const UNBOUND: u64 = 1;
-const RUST: u32 = 3;
-const SHARED: u32 = 4;
+#[derive(Clone, Copy)]
+enum Owner {
+    Process,
+    Context { global: usize, collected: bool },
+    Retired,
+}
 static DISPATCH: [Published; TRAMPOLINE_COUNT] = [const {
     Published {
-        callee: AtomicU64::new(0),
         kind: AtomicU32::new(0),
         function: AtomicUsize::new(0),
         data: AtomicUsize::new(0),
     }
 }; TRAMPOLINE_COUNT];
-static OWNERS: Mutex<[Option<usize>; TRAMPOLINE_COUNT]> = Mutex::new([None; TRAMPOLINE_COUNT]);
+static OWNERS: Mutex<[Option<Owner>; TRAMPOLINE_COUNT]> = Mutex::new([None; TRAMPOLINE_COUNT]);
 thread_local! {
     static CLOSING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static CLOSURES: RefCell<HashMap<usize, Rc<RefCell<HostClosure>>>> = RefCell::new(HashMap::new());
 }
 
-fn reserve(owner: usize) -> Option<usize> {
+fn reserve(owner: Owner) -> Option<usize> {
     let mut owners = OWNERS.lock().unwrap();
     let index = owners.iter().position(Option::is_none)?;
     owners[index] = Some(owner);
     Some(index)
 }
 
-fn publish(index: usize, callee: u64, callback: Callback) {
+fn publish(index: usize, callback: Callback) {
     let (kind, function, data) = match callback {
         Callback::Bare(call) => (KIND_BARE, call as usize, 0),
         Callback::Data(call, data) => (KIND_DATA, call as usize, data),
-        Callback::Rust => (RUST, 0, 0),
-        Callback::Shared(closure) => (SHARED, 0, closure as *const _ as usize),
+        Callback::Rust => (KIND_DATA, local_closure as DataFn as usize, index),
+        Callback::Shared(closure) => (
+            KIND_DATA,
+            shared_closure as DataFn as usize,
+            closure as *const _ as usize,
+        ),
     };
     let slot = &DISPATCH[index];
-    slot.kind.store(kind, SeqCst);
-    slot.function.store(function, SeqCst);
-    slot.data.store(data, SeqCst);
-    slot.callee.store(callee, SeqCst);
+    slot.function.store(function, Ordering::Relaxed);
+    slot.data.store(data, Ordering::Relaxed);
+    slot.kind.store(kind, Ordering::Release);
+}
+
+unsafe extern "C" fn collected(index: usize) {
+    let mut owners = OWNERS.lock().unwrap();
+    match &mut owners[index] {
+        Some(Owner::Context { collected, .. }) => *collected = true,
+        Some(Owner::Retired) => owners[index] = None,
+        _ => unreachable!(),
+    }
 }
 
 fn set_closure(index: usize, callback: HostClosure) {
@@ -86,11 +99,10 @@ fn set_closure(index: usize, callback: HostClosure) {
 pub fn acquire_closure(
     callback: impl FnMut(*mut c_void, *mut c_void) -> u64 + Send + 'static,
 ) -> Option<*const c_void> {
-    let index = reserve(0)?;
+    let index = reserve(Owner::Process)?;
     let callback: SharedClosure = Box::new(callback);
     publish(
         index,
-        UNBOUND,
         Callback::Shared(Box::leak(Box::new(Mutex::new(callback)))),
     );
     Some(TRAMPOLINES[index] as *const c_void)
@@ -109,7 +121,10 @@ pub(crate) unsafe fn create(
         return crate::ffi::REDJS_EXHAUSTED;
     }
     crate::context::ensure(g);
-    let Some(index) = reserve(g as usize) else {
+    let Some(index) = reserve(Owner::Context {
+        global: g as usize,
+        collected: false,
+    }) else {
         return crate::ffi::REDJS_EXHAUSTED;
     };
     let status = crate::glue::rjs_function_create(
@@ -127,7 +142,8 @@ pub(crate) unsafe fn create(
     if let Some(closure) = closure {
         set_closure(index, closure);
     }
-    publish(index, *out, callback);
+    crate::glue::rjs_on_collect(g, *out, index, collected);
+    publish(index, callback);
     0
 }
 
@@ -148,10 +164,15 @@ pub(crate) fn release_context(g: *mut c_void) -> Closing {
     {
         let mut owners = OWNERS.lock().unwrap();
         for (index, owner) in owners.iter_mut().enumerate() {
-            if *owner == Some(g as usize) && !g.is_null() {
-                DISPATCH[index].callee.store(0, SeqCst);
-                *owner = None;
-                if DISPATCH[index].kind.load(SeqCst) == RUST {
+            if let Some(Owner::Context { global, collected }) = *owner {
+                if global == g as usize {
+                    DISPATCH[index].kind.store(KIND_VACANT, Ordering::Release);
+                    // A retained global or another realm may still hold this function.
+                    *owner = if collected {
+                        None
+                    } else {
+                        Some(Owner::Retired)
+                    };
                     removed.push(CLOSURES.with(|closures| closures.borrow_mut().remove(&index)));
                 }
             }
@@ -170,44 +191,43 @@ pub fn slots_total() -> u32 {
     TRAMPOLINE_COUNT as u32
 }
 
+#[inline(always)]
 pub(crate) unsafe fn dispatch(i: usize, g: *mut c_void, cf: *mut c_void) -> u64 {
     let slot = &DISPATCH[i];
-    let callee = slot.callee.load(SeqCst);
-    if callee == 0 || (callee != UNBOUND && callee != crate::api::HostArgs::new(cf).callee().0) {
-        return ENC_UNDEFINED;
-    }
-    let kind = slot.kind.load(SeqCst);
-    let function = slot.function.load(SeqCst);
-    let data = slot.data.load(SeqCst);
-    // A stale function can race slot reuse. Its live callee cannot be recycled at the same address.
-    if callee != slot.callee.load(SeqCst) {
-        return ENC_UNDEFINED;
-    }
-    match kind {
-        KIND_BARE => core::mem::transmute::<usize, BareFn>(function)(g, cf),
-        KIND_DATA => core::mem::transmute::<usize, DataFn>(function)(g, cf, data as *mut c_void),
-        SHARED => {
-            // SAFETY: unbound functions publish a process-lifetime mutex.
-            let closure = &*(data as *const Mutex<SharedClosure>);
-            let Ok(mut call) = closure.try_lock() else {
-                return busy(g);
-            };
+    match slot.kind.load(Ordering::Acquire) {
+        KIND_BARE => {
+            let call: BareFn = core::mem::transmute(slot.function.load(Ordering::Relaxed));
             call(g, cf)
         }
-        RUST => {
-            let Some(closure) = CLOSURES.with(|closures| closures.borrow().get(&i).cloned()) else {
-                return throw(
-                    g,
-                    "A context-bound native callback must run on its registering thread",
-                );
-            };
-            let Ok(mut call) = closure.try_borrow_mut() else {
-                return busy(g);
-            };
-            call(g, cf)
+        KIND_DATA => {
+            let call: DataFn = core::mem::transmute(slot.function.load(Ordering::Relaxed));
+            call(g, cf, slot.data.load(Ordering::Relaxed) as _)
         }
         _ => ENC_UNDEFINED,
     }
+}
+
+unsafe extern "C" fn shared_closure(g: *mut c_void, cf: *mut c_void, data: *mut c_void) -> u64 {
+    // SAFETY: unbound functions publish a process-lifetime mutex.
+    let closure = &*data.cast::<Mutex<SharedClosure>>();
+    let Ok(mut call) = closure.try_lock() else {
+        return busy(g);
+    };
+    call(g, cf)
+}
+
+unsafe extern "C" fn local_closure(g: *mut c_void, cf: *mut c_void, data: *mut c_void) -> u64 {
+    let Some(closure) = CLOSURES.with(|closures| closures.borrow().get(&(data as usize)).cloned())
+    else {
+        return throw(
+            g,
+            "A context-bound native callback must run on its registering thread",
+        );
+    };
+    let Ok(mut call) = closure.try_borrow_mut() else {
+        return busy(g);
+    };
+    call(g, cf)
 }
 
 unsafe fn busy(g: *mut c_void) -> u64 {
