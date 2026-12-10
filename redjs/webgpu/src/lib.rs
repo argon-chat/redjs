@@ -563,7 +563,7 @@ unsafe fn error_event_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             ordinary_create(
                 g,
                 cf_new_target(cf),
-                redjs::webapi::util::state(g).event.proto,
+                redjs::webapi::util::with_state(g, |s| s.event.proto),
             ),
         );
         redjs::webapi::events::init_event(g, o.v, cf_arg(cf, 0), init.v, false);
@@ -1826,25 +1826,25 @@ pub(crate) unsafe fn install(g: *mut c_void, worker: bool) {
     redjs::ffi::redjs_protect(g, array_values.v);
     let classes = Classes {
         array_values: array_values.v,
-        s_features: atom_priv(g, "webgpu.features") as usize,
-        s_limits: atom_priv(g, "webgpu.limits") as usize,
-        s_info: atom_priv(g, "webgpu.info") as usize,
+        s_features: context_private_key(g, "webgpu.features") as usize,
+        s_limits: context_private_key(g, "webgpu.limits") as usize,
+        s_info: context_private_key(g, "webgpu.info") as usize,
         weak_ctor: weak_ctor.v,
         weak_deref: weak_deref.v,
         error_protos: HashMap::new(),
         hosts: HashMap::new(),
         types: HashMap::new(),
         array_from: from.v,
-        s_gpu_canvas: atom_priv(g, "webgpu.canvas") as usize,
-        s_gpu_device: atom_priv(g, "webgpu.canvasDevice") as usize,
-        s_gpu_texture: atom_priv(g, "webgpu.canvasTexture") as usize,
-        s_ranges: atom_priv(g, "webgpu.ranges") as usize,
-        s_lost: atom_priv(g, "webgpu.lost") as usize,
-        s_resolve_lost: atom_priv(g, "webgpu.resolveLost") as usize,
-        s_label: atom_priv(g, "webgpu.label") as usize,
-        s_handlers: atom_priv(g, "webgpu.onuncapturederror") as usize,
-        s_language: atom_priv(g, "webgpu.wgslLanguageFeatures") as usize,
-        s_reason: atom_priv(g, "webgpu.pipelineErrorReason") as usize,
+        s_gpu_canvas: context_private_key(g, "webgpu.canvas") as usize,
+        s_gpu_device: context_private_key(g, "webgpu.canvasDevice") as usize,
+        s_gpu_texture: context_private_key(g, "webgpu.canvasTexture") as usize,
+        s_ranges: context_private_key(g, "webgpu.ranges") as usize,
+        s_lost: context_private_key(g, "webgpu.lost") as usize,
+        s_resolve_lost: context_private_key(g, "webgpu.resolveLost") as usize,
+        s_label: context_private_key(g, "webgpu.label") as usize,
+        s_handlers: context_private_key(g, "webgpu.onuncapturederror") as usize,
+        s_language: context_private_key(g, "webgpu.wgslLanguageFeatures") as usize,
+        s_reason: context_private_key(g, "webgpu.pipelineErrorReason") as usize,
         pipeline_error_proto: 0,
     };
     states()
@@ -1980,7 +1980,7 @@ pub(crate) unsafe fn install(g: *mut c_void, worker: bool) {
             name: "GPUUncapturedErrorEvent",
             arity: 2,
             construct: Some(error_event_construct),
-            parent_proto: redjs::webapi::util::state(g).event.proto,
+            parent_proto: redjs::webapi::util::with_state(g, |s| s.event.proto),
             methods: &[],
             getters: &[],
             accessors: &[],
@@ -2047,7 +2047,7 @@ unsafe fn class(
 ) {
     let host = make_gpu_host_class(name) as usize;
     let parent = if kind == Kind::Device {
-        redjs::webapi::util::state(g).event_target.proto
+        redjs::webapi::util::with_state(g, |s| s.event_target.proto)
     } else {
         0
     };

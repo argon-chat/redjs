@@ -729,7 +729,7 @@ pub(crate) unsafe fn is_object(g: *mut c_void, v: u64) -> bool {
 /// (copied now — it is mutable) or a USVString. Elements are converted as
 /// they come, so no JS value is held where the collector cannot see it.
 pub(crate) unsafe fn convert_parts(g: *mut c_void, parts: u64, who: &str) -> Result<Vec<Part>, ()> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let mut out = Vec::new();
     if parts == UNDEF {
         return Ok(out);
@@ -935,13 +935,13 @@ pub(crate) fn assemble(parts: Vec<Part>, native: bool, consumer: &str) -> Range 
 // ---------------------------------------------------------------------------
 
 unsafe fn this_blob<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut BlobData> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     host_data::<BlobData>(g, st.blob_class, cf_this(cf))
 }
 
 /// A memory Blob over `bytes` (fetch/Response internals, IndexedDB reads).
 pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let proto = if is_cell(proto) { proto } else { st.blob.proto };
     let len = bytes.len() as u64;
     host_create(
@@ -960,7 +960,7 @@ pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -
 
 #[crate::host_fn]
 unsafe fn construct(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let Ok(parts) = convert_parts(g, cf_arg(cf, 0), "Blob") else {
         return UNDEF;
     };
@@ -1131,7 +1131,7 @@ unsafe fn text(g: *mut c_void, cf: *mut c_void) -> u64 {
 /// read, whichever source it is.
 #[crate::host_fn]
 unsafe fn slice(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let Some(b) = this_blob(g, cf) else {
         return throw_type_error(g, "Blob.prototype.slice called on a non-Blob");
     };
@@ -1387,7 +1387,7 @@ unsafe fn stream(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
-    let cls = make_host_class::<BlobData>("Blob");
+    let cls = context_host_class::<BlobData>(g, "Blob");
     let class = define_class(
         g,
         &ClassSpec {
@@ -1428,14 +1428,14 @@ pub(crate) unsafe fn install_stream(g: *mut c_void) {
 
 /// The Blob (or File) behind `v`, if it is one.
 pub(crate) unsafe fn data_of<'a>(g: *mut c_void, v: u64) -> Option<&'a BlobData> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     host_data::<BlobData>(g, st.blob_class, v).map(|b| &*b)
 }
 
 /// A Blob (or File, when `data.file` is set) over existing data — shared, not
 /// copied (the serializer's attachments land here).
 pub(crate) unsafe fn from_data(g: *mut c_void, data: BlobData) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     host_create(g, st.blob_class, st.blob.proto, data)
 }
 
@@ -1447,7 +1447,7 @@ pub unsafe fn bytes_of(
     v: u64,
     consumer: &str,
 ) -> Option<Result<Vec<u8>, ReadError>> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let b = host_data::<BlobData>(g, st.blob_class, v)?;
     let r = b.range();
     if matches!(r.source, Source::Disk(_)) && r.len > SYNC_READ_ADVISORY_BYTES {
@@ -1464,7 +1464,7 @@ pub unsafe fn bytes_of(
 /// # Safety
 /// `g` must be a live context with the web API installed, on its thread.
 pub unsafe fn range_of(g: *mut c_void, v: u64) -> Option<Range> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     host_data::<BlobData>(g, st.blob_class, v).map(|b| b.range())
 }
 

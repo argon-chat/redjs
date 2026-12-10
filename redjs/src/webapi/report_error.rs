@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::events;
 use super::util::*;
@@ -18,17 +18,17 @@ struct Classes {
 unsafe impl Send for Classes {}
 unsafe impl Sync for Classes {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static Classes>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Classes>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Classes>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<Classes>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static Classes {
+fn classes(g: *mut c_void) -> Arc<Classes> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::report_error not installed")
 }
 
@@ -37,7 +37,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
 }
 
 unsafe fn slots(g: *mut c_void, obj: u64) -> Option<u64> {
-    let s = get_a(g, obj, state(g).s_event);
+    let s = get_a(g, obj, with_state(g, |s| s.s_event));
     is_cell(s).then_some(s)
 }
 
@@ -205,16 +205,16 @@ pub unsafe fn error_event(
     colno: u32,
     error: u64,
 ) -> Option<u64> {
-    let own = registry().lock().unwrap().get(&(g as usize)).copied()?;
+    let own = registry().lock().unwrap().get(&(g as usize)).cloned()?;
     Some(new_error_event(
-        g, own, message, filename, lineno, colno, error,
+        g, &own, message, filename, lineno, colno, error,
     ))
 }
 
 /// Fires a cancelable `error` at the global (`onerror` called with HTML's five arguments, `true`
 /// cancels) and hands the exception to the host unless something canceled it.
 pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
-    let installed = registry().lock().unwrap().get(&(g as usize)).copied();
+    let installed = registry().lock().unwrap().get(&(g as usize)).cloned();
     let (Some(own), Some(guard)) = (installed, Dispatching::enter()) else {
         return crate::errors::funnel(g, exc, kind);
     };
@@ -230,7 +230,7 @@ pub(crate) unsafe fn report_exception(g: *mut c_void, exc: u64, kind: ErrKind) {
     } else {
         (String::new(), 0, 0)
     };
-    let ev = new_error_event(g, own, &message, &filename, lineno, colno, exc);
+    let ev = new_error_event(g, &own, &message, &filename, lineno, colno, exc);
 
     let global = glue::rjs_global(g);
     let handler = get(g, global, "onerror");
@@ -337,7 +337,7 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
     registry()
         .lock()
         .unwrap()
-        .insert(g as usize, Box::leak(Box::new(Classes { error_event })));
+        .insert(g as usize, Arc::new(Classes { error_event }));
 }
 
 #[cfg(test)]

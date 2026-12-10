@@ -147,7 +147,8 @@ pub struct NetInfo {
 /// `g` is a live context's global object and `response` a value of its heap;
 /// call on that context's thread.
 pub unsafe fn net_info(g: *mut c_void, response: u64) -> Option<NetInfo> {
-    host_data::<RespData>(g, state(g).response_class, response).and_then(|d| d.net.clone())
+    host_data::<RespData>(g, with_state(g, |s| s.response_class), response)
+        .and_then(|d| d.net.clone())
 }
 
 impl RespData {
@@ -159,11 +160,11 @@ impl RespData {
 }
 
 unsafe fn this_resp<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut RespData> {
-    host_data::<RespData>(g, state(g).response_class, cf_this(cf))
+    host_data::<RespData>(g, with_state(g, |s| s.response_class), cf_this(cf))
 }
 
 pub unsafe fn create_response(g: *mut c_void, data: RespData) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     host_create(g, st.response_class, st.response.proto, data)
 }
 
@@ -294,7 +295,7 @@ unsafe fn resp_body(g: *mut c_void, cf: *mut c_void) -> u64 {
         return throw_type_error(g, "Response.body on a non-Response");
     };
     let (bytes, has_body) = (Arc::clone(&data.bytes), data.has_body);
-    let slot = state(g).s_response_body;
+    let slot = with_state(g, |s| s.s_response_body);
     let cached = get_a(g, this, slot);
     if is_cell(cached) {
         return cached;
@@ -316,7 +317,7 @@ unsafe fn resp_body(g: *mut c_void, cf: *mut c_void) -> u64 {
 #[crate::host_fn]
 unsafe fn start_body(g: *mut c_void, cf: *mut c_void) -> u64 {
     let callee = crate::api::HostArgs::new(cf).callee().0;
-    let bytes = get_a(g, callee, state(g).s_response_body);
+    let bytes = get_a(g, callee, with_state(g, |s| s.s_response_body));
     let controller = cf_arg(cf, 0);
     for (name, args) in [("enqueue", &[bytes][..]), ("close", &[][..])] {
         let Ok(method) = try_get(g, controller, name) else {
@@ -334,7 +335,13 @@ unsafe fn make_body_stream(g: *mut c_void, bytes: &[u8]) -> u64 {
     let start = make_fn(g, "start", 1, start_body);
     // The function owns the bytes through a JSC-traced property, even if a
     // custom stream saves just the callback and later invokes it unbound.
-    glue::rjs_define(g, start, state(g).s_response_body, make_u8(g, bytes), 0);
+    glue::rjs_define(
+        g,
+        start,
+        with_state(g, |s| s.s_response_body),
+        make_u8(g, bytes),
+        0,
+    );
     let source = new_object(g, UNDEF);
     define(g, source, "start", start, 0);
     let ctor = get(g, glue::rjs_global(g), "ReadableStream");
@@ -379,7 +386,7 @@ unsafe fn resp_text(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn resp_json(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let bytes = match take_body(g, cf, "json") {
         Ok(b) => b,
         Err(p) => return p,
@@ -1137,7 +1144,7 @@ pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
     headers::install(g);
     request::install(g);
 
-    let resp_cls = make_host_class::<RespData>("Response");
+    let resp_cls = context_host_class::<RespData>(g, "Response");
     let response = define_class(
         g,
         &ClassSpec {

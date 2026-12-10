@@ -496,13 +496,13 @@ struct Intrinsics {
 unsafe impl Send for Intrinsics {}
 unsafe impl Sync for Intrinsics {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static Intrinsics>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Intrinsics>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Intrinsics>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<Intrinsics>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn intrinsics(g: *mut c_void) -> Option<&'static Intrinsics> {
-    registry().lock().unwrap().get(&(g as usize)).copied()
+fn intrinsics(g: *mut c_void) -> Option<Arc<Intrinsics>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 pub(crate) fn forget(gone: crate::context::Gone) {
@@ -675,20 +675,17 @@ pub unsafe fn install(g: *mut c_void) {
         bigint: ctor("BigInt"),
         object: ctor("Object"),
         streams,
-        a_name: atom(g, "name"),
-        a_message: atom(g, "message"),
-        a_stack: atom(g, "stack"),
-        a_cause: atom(g, "cause"),
-        a_done: atom(g, "done"),
-        a_value: atom(g, "value"),
-        a_next: atom(g, "next"),
-        a_transfer: atom(g, "transfer"),
+        a_name: key(g, "name"),
+        a_message: key(g, "message"),
+        a_stack: key(g, "stack"),
+        a_cause: key(g, "cause"),
+        a_done: key(g, "done"),
+        a_value: key(g, "value"),
+        a_next: key(g, "next"),
+        a_transfer: key(g, "transfer"),
         a_iterator: glue::rjs_atom_wellknown(g, 0),
     };
-    registry()
-        .lock()
-        .unwrap()
-        .insert(g as usize, Box::leak(Box::new(it)));
+    registry().lock().unwrap().insert(g as usize, Arc::new(it));
 
     let n16: Vec<u16> = "structuredClone".encode_utf16().collect();
     let mut f = UNDEF;
@@ -722,7 +719,7 @@ unsafe fn structured_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
     let mut keep = KeepAlive::new(g);
     let transfer = match transfer_option(
         g,
-        it,
+        &it,
         cf_arg(cf, 1),
         &mut keep,
         "Failed to execute 'structuredClone'",
@@ -773,9 +770,9 @@ pub(crate) unsafe fn transfer_argument(
         let method = get_x(g, arg, it.a_iterator)?;
         method != UNDEF && method != NULL
     } {
-        objects_of(g, it, arg, &mut keep, what, "")?
+        objects_of(g, &it, arg, &mut keep, what, "")?
     } else {
-        transfer_option(g, it, arg, &mut keep, what)?
+        transfer_option(g, &it, arg, &mut keep, what)?
     };
     Ok((list, keep))
 }
@@ -1054,7 +1051,7 @@ unsafe fn js_str<'a>(g: *mut c_void, s: u64) -> Option<JsStr<'a>> {
 
 struct Enc<'a> {
     g: *mut c_void,
-    it: &'static Intrinsics,
+    it: Arc<Intrinsics>,
     out: Vec<u8>,
     /// HTML's memory: object → id.
     ids: HashMap<u64, u32>,
@@ -1596,7 +1593,7 @@ impl Enc<'_> {
     }
 
     unsafe fn map(&mut self, v: u64, depth: u32) -> R {
-        let (g, it) = (self.g, self.it);
+        let (g, it) = (self.g, self.it.clone());
         self.memo(v);
         self.put(tag::MAP);
         // copiedList first: what the walk below does to the map is not seen.
@@ -1622,7 +1619,7 @@ impl Enc<'_> {
     }
 
     unsafe fn set(&mut self, v: u64, depth: u32) -> R {
-        let (g, it) = (self.g, self.it);
+        let (g, it) = (self.g, self.it.clone());
         self.memo(v);
         self.put(tag::SET);
         let iter = call(g, it.set_values, v, &[])?;
@@ -1644,7 +1641,7 @@ impl Enc<'_> {
     }
 
     unsafe fn error(&mut self, v: u64, depth: u32) -> R {
-        let (g, it) = (self.g, self.it);
+        let (g, it) = (self.g, self.it.clone());
         // name = ? Get(value, "name"), outside HTML's list → "Error".
         let name = get_x(g, v, it.a_name)?;
         let name_ix = match js_str(g, name) {
@@ -1907,7 +1904,7 @@ const PLACEHOLDER: u64 = 0;
 
 struct Dec<'a> {
     g: *mut c_void,
-    it: &'static Intrinsics,
+    it: Arc<Intrinsics>,
     buf: &'a [u8],
     pos: usize,
     ids: Vec<u64>,
@@ -2162,7 +2159,7 @@ impl<'a> Dec<'a> {
     }
 
     unsafe fn object(&mut self, t: u8, depth: u32) -> R<u64> {
-        let (g, it) = (self.g, self.it);
+        let (g, it) = (self.g, self.it.clone());
         match t {
             tag::OBJECT => {
                 let o = new_object(g, UNDEF);
@@ -2268,7 +2265,7 @@ impl<'a> Dec<'a> {
                     return self.bad();
                 }
                 let bytes = self.bytes(n)?;
-                let ab = new_buffer(g, it, bytes, max).or_else(|_| self.bad())?;
+                let ab = new_buffer(g, &it, bytes, max).or_else(|_| self.bad())?;
                 self.memo(ab);
                 Ok(ab)
             }
@@ -2495,7 +2492,7 @@ impl<'a> Dec<'a> {
                     bytes,
                     max_byte_length,
                 }),
-            ) => new_buffer(g, self.it, &bytes, max_byte_length).or_else(|_| self.bad())?,
+            ) => new_buffer(g, &self.it, &bytes, max_byte_length).or_else(|_| self.bad())?,
             (tag::TRANSFERRED_BUFFER, Some(Attachment::MovedBuffer(contents))) => contents.adopt(g),
             #[cfg(feature = "workers")]
             (tag::MESSAGE_PORT, Some(Attachment::Port(core))) => {

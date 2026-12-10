@@ -16,7 +16,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::origin::Origin;
 use super::util::*;
@@ -35,11 +35,11 @@ pub struct UspData {
 }
 
 unsafe fn this_url<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut UrlData> {
-    host_data::<UrlData>(g, state(g).url_class, cf_this(cf))
+    host_data::<UrlData>(g, with_state(g, |s| s.url_class), cf_this(cf))
 }
 
 unsafe fn this_usp<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut UspData> {
-    host_data::<UspData>(g, state(g).usp_class, cf_this(cf))
+    host_data::<UspData>(g, with_state(g, |s| s.usp_class), cf_this(cf))
 }
 
 // ---------------------------------------------------------------------------
@@ -48,7 +48,7 @@ unsafe fn this_usp<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut UspDat
 
 #[crate::host_fn]
 unsafe fn url_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let input = read_string(g, cf_arg(cf, 0)).unwrap_or_default();
     let base_v = cf_arg(cf, 1);
 
@@ -137,7 +137,7 @@ unsafe fn arg_str(g: *mut c_void, cf: *mut c_void) -> String {
 /// Keeps the cached searchParams list in sync after URL-side mutations (spec).
 unsafe fn resync_usp(g: *mut c_void, d: &mut UrlData) {
     if d.usp != 0 {
-        if let Some(usp) = host_data::<UspData>(g, state(g).usp_class, d.usp) {
+        if let Some(usp) = host_data::<UspData>(g, with_state(g, |s| s.usp_class), d.usp) {
             usp.list = d
                 .url
                 .query_pairs()
@@ -240,7 +240,7 @@ unsafe fn url_to_string(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn get_search_params(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let Some(d) = this_url(g, cf) else {
         return throw_type_error(g, "URL.searchParams called on a non-URL");
     };
@@ -455,7 +455,7 @@ pub enum BlobTarget {
     },
     /// Bytes in memory: the shared `Arc` and the window onto it.
     Bytes {
-        bytes: std::sync::Arc<Vec<u8>>,
+        bytes: Arc<Vec<u8>>,
         offset: usize,
         len: usize,
         mime: String,
@@ -664,7 +664,7 @@ unsafe fn usp_init(g: *mut c_void, init: u64) -> Result<Vec<(String, String)>, (
 
 #[crate::host_fn]
 unsafe fn usp_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let Ok(list) = usp_init(g, cf_arg(cf, 0)) else {
         return UNDEF;
     };
@@ -685,7 +685,7 @@ unsafe fn sync_parent(g: *mut c_void, d: &UspData) {
     if d.parent == 0 {
         return;
     }
-    if let Some(pu) = host_data::<UrlData>(g, state(g).url_class, d.parent) {
+    if let Some(pu) = host_data::<UrlData>(g, with_state(g, |s| s.url_class), d.parent) {
         let q = serialize_query(&d.list);
         pu.url.set_query(if q.is_empty() { None } else { Some(&q) });
     }
@@ -842,7 +842,7 @@ pub struct UspIterData {
 }
 
 unsafe fn make_iter(g: *mut c_void, cf: *mut c_void, kind: u8) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let this_v = cf_this(cf);
     if host_data::<UspData>(g, st.usp_class, this_v).is_none() {
         return throw_type_error(g, "URLSearchParams iterator called on wrong this");
@@ -874,7 +874,7 @@ unsafe fn usp_values(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn usp_iter_next(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let this_v = cf_this(cf);
     let Some(it) = host_data::<UspIterData>(g, st.usp_iter_class, this_v) else {
         return throw_type_error(g, "next called on a non-URLSearchParams-iterator");
@@ -943,7 +943,7 @@ pub(super) unsafe fn install_profile(
     crate::capi::JSClassRef,
     u64,
 ) {
-    let usp_cls = make_host_class::<UspData>("URLSearchParams");
+    let usp_cls = context_host_class::<UspData>(g, "URLSearchParams");
     let usp = define_class(
         g,
         &ClassSpec {
@@ -972,7 +972,7 @@ pub(super) unsafe fn install_profile(
 
     // %URLSearchParamsIteratorPrototype%: next() + self-returning
     // [Symbol.iterator]; USP's own [Symbol.iterator] is `entries` (spec).
-    let usp_iter_cls = make_host_class::<UspIterData>("URLSearchParams Iterator");
+    let usp_iter_cls = context_host_class::<UspIterData>(g, "URLSearchParams Iterator");
     let usp_iter_proto = new_object(g, UNDEF);
     crate::ffi::redjs_protect(g, usp_iter_proto);
     define(
@@ -993,7 +993,7 @@ pub(super) unsafe fn install_profile(
     glue::rjs_define(g, usp.proto, it_atom, get(g, usp.proto, "entries"), 2);
     glue::rjs_atom_free(g, it_atom);
 
-    let url_cls = make_host_class::<UrlData>("URL");
+    let url_cls = context_host_class::<UrlData>(g, "URL");
     let url = define_class(
         g,
         &ClassSpec {

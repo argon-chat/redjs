@@ -396,7 +396,7 @@ unsafe fn install(g: *mut c_void, replies: Arc<Mutex<Vec<Reply>>>, sample_rate: 
             fresh: Vec::new(),
             pending_port: 0,
             processor_proto: processor.proto,
-            port_class: make_host_class::<ScopePort>("MessagePort"),
+            port_class: context_host_class::<ScopePort>(g, "MessagePort"),
             port_proto: port.proto,
         })
     });
@@ -678,7 +678,7 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
     // A module whose entry awaits, and its promise. Modules evaluate one at a time: later ones are
     // held until it settles, so what is registered meanwhile is its own. Other commands run.
     let mut awaited: Option<(u64, u64)> = None;
-    loop {
+    'commands: loop {
         loop {
             let next = match held.pop_front() {
                 Some(command) if awaited.is_none() => Ok(command),
@@ -738,8 +738,7 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                // The context is closed. The VM is left as it is: tearing one down is not safe.
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => break 'commands,
             }
         }
         let mut worked = false;
@@ -767,4 +766,8 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
             std::thread::park_timeout(Duration::from_millis(20));
         }
     }
+    drop(instances);
+    STATE.with(|state| state.borrow_mut().take());
+    // SAFETY: the command receiver is disconnected and this thread owns the idle VM.
+    crate::agent::destroy(g, None).expect("audio worklet still executing");
 }

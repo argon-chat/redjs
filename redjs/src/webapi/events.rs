@@ -128,7 +128,7 @@ unsafe fn event_state(g: *mut c_void, this: u64) -> Option<u64> {
     if !is_cell(this) {
         return None;
     }
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let s = get_a(g, this, st.s_event);
     if is_cell(s) {
         Some(s)
@@ -146,7 +146,7 @@ macro_rules! event_getter {
     ($fn_name:ident, $field:literal) => {
         #[crate::host_fn]
         pub unsafe fn $fn_name(g: *mut c_void, cf: *mut c_void) -> u64 {
-            match get_in(g, cf_this(cf), state(g).s_event, $field) {
+            match get_in(g, cf_this(cf), with_state(g, |s| s.s_event), $field) {
                 Some(v) => v,
                 None => throw_type_error(
                     g,
@@ -369,7 +369,7 @@ pub(crate) unsafe fn init_event_slots(
     detail_from_init: bool,
 ) -> u64 {
     let mut roots = EventInitRoots::new(g, this_obj, ty, init);
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let s = new_object(g, UNDEF);
     roots.state(s);
     let ty = if glue::rjs_kind(g, ty) == 5 {
@@ -435,7 +435,7 @@ unsafe fn event_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     if cf_argc(cf) < 1 {
         return throw_type_error(g, "Event constructor requires a type argument");
     }
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let obj = ordinary_create(g, cf_new_target(cf), st.event.proto);
     init_event(g, obj, cf_arg(cf, 0), cf_arg(cf, 1), false);
     obj
@@ -446,7 +446,7 @@ unsafe fn custom_event_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     if cf_argc(cf) < 1 {
         return throw_type_error(g, "CustomEvent constructor requires a type argument");
     }
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let obj = ordinary_create(g, cf_new_target(cf), st.custom_event.proto);
     init_event(g, obj, cf_arg(cf, 0), cf_arg(cf, 1), true);
     obj
@@ -466,7 +466,7 @@ pub unsafe fn new_trusted_event_with(
     bubbles: bool,
     cancelable: bool,
 ) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let obj = new_object(g, st.event.proto);
     init_event(g, obj, js_string(g, ty), UNDEF, false);
     let s = get_a(g, obj, st.s_event);
@@ -489,7 +489,7 @@ unsafe fn target_this(g: *mut c_void, cf: *mut c_void) -> u64 {
     }
     // window/globalThis is a proxy over the JSGlobalObject; normalize so
     // window.addEventListener and bare addEventListener share one slot.
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     if t == st.global_proxy {
         glue::rjs_global(g)
     } else {
@@ -501,14 +501,14 @@ unsafe fn target_this(g: *mut c_void, cf: *mut c_void) -> u64 {
 /// never the raw JSGlobalObject the slots are kept on.
 unsafe fn expose(g: *mut c_void, t: u64) -> u64 {
     if t == glue::rjs_global(g) {
-        state(g).global_proxy
+        with_state(g, |s| s.global_proxy)
     } else {
         t
     }
 }
 
 unsafe fn listeners_of(g: *mut c_void, target: u64, create: bool) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let l = get_a(g, target, st.s_listeners);
     if is_cell(l) {
         return l;
@@ -522,13 +522,13 @@ unsafe fn listeners_of(g: *mut c_void, target: u64, create: bool) -> u64 {
 }
 
 unsafe fn entry_flags(g: *mut c_void, e: u64) -> i32 {
-    dec_f64(get_a(g, e, state(g).a_flags)).unwrap_or(0.0) as i32
+    dec_f64(get_a(g, e, with_state(g, |s| s.a_flags))).unwrap_or(0.0) as i32
 }
 
 /// Is anything (a listener or the `on<type>` handler) listening for `ty` on
 /// `target`? For modules that only do work when somebody is.
 pub unsafe fn has_listener(g: *mut c_void, target: u64, ty: &str) -> bool {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let list = listeners_of(g, target, false);
     if is_cell(list) {
         for i in 0..array_len(g, list) {
@@ -545,7 +545,7 @@ pub unsafe fn has_listener(g: *mut c_void, target: u64, ty: &str) -> bool {
 /// cloned the list skips it) and drop it from the list. The list is replaced,
 /// never mutated, so a clone in flight keeps its entries alive.
 pub unsafe fn remove_entry(g: *mut c_void, target: u64, entry: u64) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     glue::rjs_define(
         g,
         entry,
@@ -642,11 +642,11 @@ unsafe fn callback_arg(g: *mut c_void, cb: u64, method: &str) -> Result<Option<u
 /// or the document, false otherwise.
 unsafe fn default_passive(g: *mut c_void, target: u64, ty: &str) -> bool {
     matches!(ty, "touchstart" | "touchmove" | "wheel" | "mousewheel")
-        && (target == glue::rjs_global(g) || target == state(g).document)
+        && (target == glue::rjs_global(g) || target == with_state(g, |s| s.document))
 }
 
 unsafe fn find_entry(g: *mut c_void, list: u64, ty: u64, cb: u64, capture: bool) -> Option<u64> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     for i in 0..array_len(g, list) {
         let e = get_i(g, list, i);
         if entry_flags(g, e) & L_ATTRIBUTE == 0
@@ -661,7 +661,7 @@ unsafe fn find_entry(g: *mut c_void, list: u64, ty: u64, cb: u64, capture: bool)
 }
 
 unsafe fn handler_entry(g: *mut c_void, target: u64, ty: &str) -> u64 {
-    let bag = glue::rjs_private_slot(g, target, state(g).s_handler_entries);
+    let bag = glue::rjs_private_slot(g, target, with_state(g, |s| s.s_handler_entries));
     if bag == UNDEF {
         UNDEF
     } else {
@@ -675,13 +675,13 @@ pub(super) unsafe fn ordered_handler(g: *mut c_void, target: u64, ty: &str) -> u
     if entry == UNDEF {
         NULL
     } else {
-        get_a(g, entry, state(g).a_cb)
+        get_a(g, entry, with_state(g, |s| s.a_cb))
     }
 }
 
 #[cfg(feature = "audio")]
 pub(super) unsafe fn set_ordered_handler(g: *mut c_void, target: u64, ty: &str, cb: u64) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let mut bag = glue::rjs_private_slot(g, target, st.s_handler_entries);
     let entry = if bag == UNDEF { UNDEF } else { get(g, bag, ty) };
     if !is_callable(g, cb) {
@@ -732,7 +732,7 @@ pub unsafe fn add_event_listener(g: *mut c_void, cf: *mut c_void) -> u64 {
         }
     }
     let Some(cb) = cb else { return UNDEF };
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let type_str = read_string(g, ty).unwrap_or_default();
     note_listener_added(&type_str);
     let list = listeners_of(g, target, true);
@@ -803,7 +803,7 @@ pub struct DispatchOutcome {
 /// DOM's "get the parent" for the one target that has one — the document's
 /// parent is the global, except for `load`.
 unsafe fn path_for(g: *mut c_void, target: u64, ty: u64) -> Vec<u64> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let mut path = vec![target];
     if target == st.document
         && is_cell(st.document)
@@ -929,7 +929,7 @@ unsafe fn invoke(
     pass: Pass,
     out: &mut DispatchOutcome,
 ) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let this = expose(g, node);
     define_many(
         g,
@@ -1018,7 +1018,7 @@ unsafe fn call_listener(g: *mut c_void, cb: u64, this: u64, event: u64) -> Resul
         let _profile = crate::profiling::js_span(g, cb, "Event listener callback");
         return call(g, cb, this, &[event]);
     }
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let mut he = UNDEF;
     if glue::rjs_get(g, cb, st.a_handle_event, &mut he) != 0 {
         return Err(he);
@@ -1065,7 +1065,7 @@ pub unsafe fn dispatch_event(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn event_target_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let obj = ordinary_create(g, cf_new_target(cf), st.event_target.proto);
     // The listener list up front: it is also what makes `new EventTarget()`
     // (and every subclass instance) a platform object to the structured

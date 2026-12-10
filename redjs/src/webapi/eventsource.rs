@@ -169,17 +169,17 @@ struct Classes {
 unsafe impl Send for Classes {}
 unsafe impl Sync for Classes {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static Classes>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Classes>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Classes>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<Classes>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static Classes {
+fn classes(g: *mut c_void) -> Arc<Classes> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::eventsource not installed")
 }
 
@@ -656,7 +656,7 @@ handler_accessor!(get_onmessage, set_onmessage, "onmessage");
 handler_accessor!(get_onerror, set_onerror, "onerror");
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let host = make_host_class::<EsData>("EventSource");
+    let host = context_host_class::<EsData>(g, "EventSource");
     let source = define_class(
         g,
         &ClassSpec {
@@ -688,12 +688,9 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
     let c = Classes {
         host,
         source,
-        s_handlers: atom_priv(g, "redjs#esHandlers"),
+        s_handlers: context_private_key(g, "redjs#esHandlers"),
     };
-    registry()
-        .lock()
-        .unwrap()
-        .insert(g as usize, Box::leak(Box::new(c)));
+    registry().lock().unwrap().insert(g as usize, Arc::new(c));
 }
 
 #[cfg(test)]

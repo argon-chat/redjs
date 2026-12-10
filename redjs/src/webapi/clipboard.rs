@@ -722,9 +722,9 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         g as usize,
         Slots {
             proto: item_class.proto,
-            items: atom_priv(g, "redjs#clipboardItems"),
-            types: atom_priv(g, "redjs#clipboardTypes"),
-            style: atom_priv(g, "redjs#clipboardStyle"),
+            items: context_private_key(g, "redjs#clipboardItems"),
+            types: context_private_key(g, "redjs#clipboardTypes"),
+            style: context_private_key(g, "redjs#clipboardStyle"),
         },
     );
 
@@ -743,7 +743,7 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
 
     // `document` exists by now (webapi::install runs `dom::install` first); on
     // a context where it somehow does not, skip rather than invent one.
-    let document = state(g).document;
+    let document = with_state(g, |s| s.document);
     if is_cell(document) {
         define(
             g,

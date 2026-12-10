@@ -28,16 +28,16 @@ struct Classes {
 }
 unsafe impl Send for Classes {}
 unsafe impl Sync for Classes {}
-fn registry() -> &'static Mutex<HashMap<usize, &'static Classes>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Classes>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, std::sync::Arc<Classes>>> {
+    static R: OnceLock<Mutex<HashMap<usize, std::sync::Arc<Classes>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn classes(g: *mut c_void) -> &'static Classes {
+fn classes(g: *mut c_void) -> std::sync::Arc<Classes> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("FileReader not installed")
 }
 fn flights() -> &'static Mutex<HashMap<(usize, u64), u64>> {
@@ -413,7 +413,7 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
     let buffer_getter = get(g, descriptor, "get");
     crate::ffi::redjs_protect(g, buffer_getter);
     crate::ffi::redjs_unprotect(g, descriptor);
-    let class = make_host_class::<Reader>("FileReader");
+    let class = context_host_class::<Reader>(g, "FileReader");
     let reader = define_class(
         g,
         &ClassSpec {
@@ -448,12 +448,12 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         define(g, reader.proto, name, enc_i32(value as i32), 1 | 4);
     }
     serialize::refuse_platform_prototype(g, reader.proto, "FileReader");
-    let state = Box::leak(Box::new(Classes {
+    let state = std::sync::Arc::new(Classes {
         class,
         reader,
-        slots: atom_priv(g, "redjs#fileReader"),
+        slots: context_private_key(g, "redjs#fileReader"),
         buffer_getter,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, state);
 }
 #[cfg(test)]

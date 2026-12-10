@@ -1601,6 +1601,7 @@ struct BufData {
 // ---------------------------------------------------------------------------
 
 pub struct AudioClasses {
+    node_subclasses: Mutex<HashMap<String, usize>>,
     node_cls: crate::capi::JSClassRef,
     ctx_cls: crate::capi::JSClassRef,
     param_cls: crate::capi::JSClassRef,
@@ -1639,17 +1640,17 @@ pub struct AudioClasses {
 unsafe impl Send for AudioClasses {}
 unsafe impl Sync for AudioClasses {}
 
-fn class_registry() -> &'static Mutex<HashMap<usize, &'static AudioClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static AudioClasses>>> = OnceLock::new();
+fn class_registry() -> &'static Mutex<HashMap<usize, Arc<AudioClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<AudioClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static AudioClasses {
+fn classes(g: *mut c_void) -> Arc<AudioClasses> {
     class_registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::audio not installed")
 }
 
@@ -2174,7 +2175,8 @@ unsafe fn this_engine_handle(g: *mut c_void, cf: *mut c_void) -> Option<u64> {
 /// and has no finalizer of its own: JSC runs every class's in the chain, and
 /// the parent's frees the handle.
 unsafe fn node_class_for(g: *mut c_void, proto: u64) -> crate::capi::JSClassRef {
-    let base = classes(g).node_cls;
+    let classes = classes(g);
+    let base = classes.node_cls;
     if !is_cell(proto) {
         return base;
     }
@@ -2187,23 +2189,18 @@ unsafe fn node_class_for(g: *mut c_void, proto: u64) -> crate::capi::JSClassRef 
     let Some(name) = tag.filter(|t| !t.is_empty() && t != "AudioNode") else {
         return base;
     };
-    static SUBCLASSES: OnceLock<Mutex<HashMap<(usize, String), usize>>> = OnceLock::new();
-    let mut map = SUBCLASSES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap();
-    let key = (base as usize, name);
-    if let Some(&cls) = map.get(&key) {
-        return cls as crate::capi::JSClassRef;
+    let mut map = classes.node_subclasses.lock().unwrap();
+    if let Some(&class) = map.get(&name) {
+        return class as _;
     }
-    let Ok(cname) = std::ffi::CString::new(key.1.as_str()) else {
+    let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
         return base;
     };
     let mut def = crate::capi::JSClassDefinition::empty();
     def.class_name = cname.as_ptr();
     def.parent_class = base;
-    let cls = crate::capi::JSClassCreate(&def);
-    map.insert(key, cls as usize);
+    let cls = own_host_class(g, crate::capi::JSClassCreate(&def));
+    map.insert(name, cls as usize);
     cls
 }
 
@@ -5726,13 +5723,13 @@ pub unsafe fn pump(g: *mut c_void) {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let s_audio = atom_priv(g, "redjs#audio");
+    let s_audio = context_private_key(g, "redjs#audio");
 
-    let node_cls = make_host_class::<NodeHandle>("AudioNode");
-    let ctx_cls = make_host_class::<CtxHandle>("AudioContext");
-    let param_cls = make_host_class::<ParamRef>("AudioParam");
-    let buffer_cls = make_host_class::<BufData>("AudioBuffer");
-    let listener_cls = make_host_class::<ListenerHandle>("AudioListener");
+    let node_cls = context_host_class::<NodeHandle>(g, "AudioNode");
+    let ctx_cls = context_host_class::<CtxHandle>(g, "AudioContext");
+    let param_cls = context_host_class::<ParamRef>(g, "AudioParam");
+    let buffer_cls = context_host_class::<BufData>(g, "AudioBuffer");
+    let listener_cls = context_host_class::<ListenerHandle>(g, "AudioListener");
 
     let node_base = define_class(
         g,
@@ -6139,7 +6136,8 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
     let ctor = ctx.ctor;
     define(g, glue::rjs_global(g), "webkitAudioContext", ctor, 2);
 
-    let boxed: &'static AudioClasses = Box::leak(Box::new(AudioClasses {
+    let boxed: Arc<AudioClasses> = Arc::new(AudioClasses {
+        node_subclasses: Mutex::default(),
         node_cls,
         ctx_cls,
         param_cls,
@@ -6157,7 +6155,7 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         stream_src,
         element_src,
         element_host: OnceLock::new(),
-        s_element_source: atom_priv(g, "redjs#mediaElementSource"),
+        s_element_source: context_private_key(g, "redjs#mediaElementSource"),
         worklet,
         worklet_port,
         worklet_port_cls,
@@ -6171,7 +6169,7 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         more,
         offline,
         js_worklet,
-    }));
+    });
     class_registry().lock().unwrap().insert(g as usize, boxed);
 }
 

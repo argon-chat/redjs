@@ -22,7 +22,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::util::*;
 use crate::capi;
@@ -42,17 +42,17 @@ struct HeadersClass {
 unsafe impl Send for HeadersClass {}
 unsafe impl Sync for HeadersClass {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static HeadersClass>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static HeadersClass>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<HeadersClass>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<HeadersClass>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static HeadersClass {
+fn classes(g: *mut c_void) -> Arc<HeadersClass> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::headers not installed")
 }
 
@@ -384,7 +384,7 @@ unsafe fn h_values(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let cls = make_host_class::<HeadersData>("Headers");
+    let cls = context_host_class::<HeadersData>(g, "Headers");
     let class = define_class(
         g,
         &ClassSpec {
@@ -414,7 +414,7 @@ pub unsafe fn install(g: *mut c_void) {
     let f = make_fn(g, "[Symbol.iterator]", 0, h_entries);
     glue::rjs_define(g, class.proto, a, f, 2);
 
-    let boxed: &'static HeadersClass = Box::leak(Box::new(HeadersClass { cls, class }));
+    let boxed: Arc<HeadersClass> = Arc::new(HeadersClass { cls, class });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

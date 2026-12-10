@@ -54,22 +54,22 @@ struct Classes {
 unsafe impl Send for Classes {}
 unsafe impl Sync for Classes {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static Classes>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Classes>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Classes>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<Classes>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static Classes {
+fn classes(g: *mut c_void) -> Arc<Classes> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::canvas2d not installed")
 }
 
-fn classes_opt(g: *mut c_void) -> Option<&'static Classes> {
-    registry().lock().unwrap().get(&(g as usize)).copied()
+fn classes_opt(g: *mut c_void) -> Option<Arc<Classes>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 /// The embedder's source hook, per context (protected function).
@@ -408,7 +408,7 @@ pub(crate) enum Source {
 /// HTML "check the usability of the image argument", and the pixels.
 /// `Err(())` = an exception is pending.
 pub(crate) unsafe fn image_source(g: *mut c_void, v: u64) -> Result<Source, ()> {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     if let Some(b) = super::super::image::bitmap_of(g, v) {
         if b.width == 0 || b.height == 0 {
             domexception_throw(
@@ -2588,7 +2588,7 @@ unsafe fn off_convert_to_blob(g: *mut c_void, cf: *mut c_void) -> u64 {
     }
     let px = off_pixels(g, this, w, h);
     let (mime, bytes) = super::encode::encode(&px, w, h, &ty, q);
-    let blob = super::super::blob::create(g, state(g).blob.proto, bytes, mime);
+    let blob = super::super::blob::create(g, with_state(g, |s| s.blob.proto), bytes, mime);
     resolved_promise(g, blob)
 }
 
@@ -2696,7 +2696,7 @@ unsafe fn h_blob(g: *mut c_void, cf: *mut c_void) -> u64 {
         return NULL;
     }
     let (mime, bytes) = super::encode::encode(&px, w, h, &ty, q);
-    super::super::blob::create(g, state(g).blob.proto, bytes, mime)
+    super::super::blob::create(g, with_state(g, |s| s.blob.proto), bytes, mime)
 }
 
 /// `__rjs_canvas_source_hook(fn)`: how the embedder maps its own elements to
@@ -2744,10 +2744,10 @@ unsafe fn h_info(g: *mut c_void, cf: *mut c_void) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let ctx_cls = make_host_class::<Ctx>("CanvasRenderingContext2D");
-    let grad_cls = make_host_class::<Arc<Mutex<Gradient>>>("CanvasGradient");
-    let pat_cls = make_host_class::<Arc<Mutex<Pattern>>>("CanvasPattern");
-    let off_cls = make_host_class::<Off>("OffscreenCanvas");
+    let ctx_cls = context_host_class::<Ctx>(g, "CanvasRenderingContext2D");
+    let grad_cls = context_host_class::<Arc<Mutex<Gradient>>>(g, "CanvasGradient");
+    let pat_cls = context_host_class::<Arc<Mutex<Pattern>>>(g, "CanvasPattern");
+    let off_cls = context_host_class::<Off>(g, "OffscreenCanvas");
 
     let accessors: &[(&str, HostFn, HostFn)] = &[
         ("globalAlpha", get_global_alpha, set_global_alpha),
@@ -2912,7 +2912,7 @@ pub(crate) unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         },
     );
 
-    let leaked: &'static Classes = Box::leak(Box::new(Classes {
+    let leaked: Arc<Classes> = Arc::new(Classes {
         ctx_cls,
         ctx2d,
         offctx,
@@ -2923,10 +2923,10 @@ pub(crate) unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         off_cls,
         off,
         metrics,
-        s_canvas: atom_priv(g, "redjs#canvas"),
-        s_styles: atom_priv(g, "redjs#canvasStyles"),
-        s_ctx: atom_priv(g, "redjs#offscreenContext"),
-    }));
+        s_canvas: context_private_key(g, "redjs#canvas"),
+        s_styles: context_private_key(g, "redjs#canvasStyles"),
+        s_ctx: context_private_key(g, "redjs#offscreenContext"),
+    });
     registry().lock().unwrap().insert(g as usize, leaked);
 
     let global = glue::rjs_global(g);

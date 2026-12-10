@@ -508,8 +508,8 @@ pub(super) unsafe fn install(g: *mut c_void, event_target_proto: u64) {
     let id = crate::context::ensure(g);
     let navigator = get(g, glue::rjs_global(g), "navigator");
     crate::ffi::redjs_protect(g, navigator);
-    let s_battery = atom_priv(g, "redjs#battery") as usize;
-    let s_handlers = atom_priv(g, "redjs#batteryHandlers") as usize;
+    let s_battery = context_private_key(g, "redjs#battery") as usize;
+    let s_handlers = context_private_key(g, "redjs#batteryHandlers") as usize;
     registry().lock().unwrap().insert(
         id.0,
         BatteryContext {

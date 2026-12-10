@@ -28,7 +28,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::blob;
 use super::util::*;
@@ -243,17 +243,17 @@ struct FdIter {
     kind: u8, // 0 entries, 1 keys, 2 values
 }
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static FdClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static FdClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<FdClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<FdClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static FdClasses {
+fn classes(g: *mut c_void) -> Arc<FdClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::formdata not installed")
 }
 
@@ -609,10 +609,10 @@ pub unsafe fn encode_body(g: *mut c_void, v: u64) -> Option<Result<(Vec<u8>, Str
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let cls = make_host_class::<FormDataData>("FormData");
-    let iter_cls = make_host_class::<FdIter>("FormData Iterator");
-    let s_values = atom_priv(g, "redjs#formDataValues");
-    let s_target = atom_priv(g, "redjs#formDataIterTarget");
+    let cls = context_host_class::<FormDataData>(g, "FormData");
+    let iter_cls = context_host_class::<FdIter>(g, "FormData Iterator");
+    let s_values = context_private_key(g, "redjs#formDataValues");
+    let s_target = context_private_key(g, "redjs#formDataIterTarget");
 
     let iter_proto = new_object(g, UNDEF);
     crate::ffi::redjs_protect(g, iter_proto);
@@ -653,14 +653,14 @@ pub unsafe fn install(g: *mut c_void) {
     glue::rjs_define(g, class.proto, it_atom, get(g, class.proto, "entries"), 2);
     glue::rjs_atom_free(g, it_atom);
 
-    let boxed: &'static FdClasses = Box::leak(Box::new(FdClasses {
+    let boxed: Arc<FdClasses> = Arc::new(FdClasses {
         cls,
         class,
         iter_cls,
         iter_proto,
         s_values,
         s_target,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

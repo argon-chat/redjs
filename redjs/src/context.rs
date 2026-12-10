@@ -183,6 +183,15 @@ pub fn is_live(id: ContextId) -> bool {
     table().lock().unwrap().values().any(|e| e.id == id.0)
 }
 
+/// Releases embedding handles while the VM can still release its atoms.
+pub(crate) unsafe fn release_live(g: *mut c_void) {
+    crate::webapi::util::release_handles(g);
+    if let Some(entry) = table().lock().unwrap().get(&(g as usize)).copied() {
+        glue::rjs_atom_free(g, entry.mark as _);
+    }
+    forget(g);
+}
+
 /// `g` is going away (`redjs_context_release`): forget everything keyed by it.
 pub fn forget(g: *mut c_void) {
     let e = table().lock().unwrap().remove(&(g as usize));

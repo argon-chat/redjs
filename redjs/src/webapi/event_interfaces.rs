@@ -5,7 +5,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::events;
 use super::util::*;
@@ -52,17 +52,17 @@ struct State {
 unsafe impl Send for State {}
 unsafe impl Sync for State {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static State>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static State>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<State>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<State>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn st(g: *mut c_void) -> &'static State {
+fn st(g: *mut c_void) -> Arc<State> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::event_interfaces not installed")
 }
 
@@ -466,7 +466,7 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void, id: usize) -> u64 {
 
 /// A trusted, cancelable `unhandledrejection`; `None` where this module is not installed.
 pub(crate) unsafe fn unhandled_rejection(g: *mut c_void, promise: u64, reason: u64) -> Option<u64> {
-    let s = registry().lock().unwrap().get(&(g as usize)).copied()?;
+    let s = registry().lock().unwrap().get(&(g as usize)).cloned()?;
     let obj = new_object(g, s.protos[PROMISE_REJECTION]);
     let slots = events::init_event_slots(g, obj, js_string(g, "unhandledrejection"), UNDEF, false);
     define(g, slots, "isTrusted", TRUE, 0);
@@ -539,12 +539,12 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
         protos.push(c.proto);
     }
 
-    let state: &'static State = Box::leak(Box::new(State {
-        members: atom_priv(g, "redjs#eventMembers") as usize,
-        items: atom_priv(g, "redjs#touchListItems") as usize,
+    let state: Arc<State> = Arc::new(State {
+        members: context_private_key(g, "redjs#eventMembers") as usize,
+        items: context_private_key(g, "redjs#touchListItems") as usize,
         protos,
         touch_list: touch_list.proto,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, state);
 }
 

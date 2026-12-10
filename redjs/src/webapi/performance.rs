@@ -8,7 +8,7 @@ unsafe fn data(g: *mut c_void, receiver: u64) -> Option<u64> {
     if !is_cell(receiver) {
         return None;
     }
-    let bag = get_a(g, receiver, state(g).s_performance);
+    let bag = get_a(g, receiver, with_state(g, |s| s.s_performance));
     (is_cell(bag) && get(g, bag, "receiver") == receiver).then_some(bag)
 }
 
@@ -95,7 +95,7 @@ pub unsafe fn install(g: *mut c_void, event_target_prototype: u64) {
     let bag = new_object(g, UNDEF);
     define(g, bag, "receiver", performance, 0);
     define(g, bag, "timeOrigin", origin, 0);
-    glue::rjs_define(g, performance, state(g).s_performance, bag, 0);
+    glue::rjs_define(g, performance, with_state(g, |s| s.s_performance), bag, 0);
     for name in ["now", "timeOrigin"] {
         let key = atom(g, name);
         glue::rjs_delete(g, performance, key);

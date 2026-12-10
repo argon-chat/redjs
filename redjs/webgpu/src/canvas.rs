@@ -975,7 +975,7 @@ unsafe fn h_blob(g: *mut c_void, cf: *mut c_void) -> u64 {
             redjs::webapi::canvas2d::encode::encode(&straight(&f), f.width, f.height, &ty, q);
         Ok(redjs::webapi::blob::create(
             g,
-            redjs::webapi::util::state(g).blob.proto,
+            redjs::webapi::util::with_state(g, |s| s.blob.proto),
             data,
             mime,
         ))
@@ -1024,7 +1024,7 @@ pub(crate) unsafe fn convert_to_blob(g: *mut c_void, ctx: u64, options: u64) -> 
             |g, (mime, bytes)| {
                 redjs::webapi::blob::create(
                     g,
-                    redjs::webapi::util::state(g).blob.proto,
+                    redjs::webapi::util::with_state(g, |s| s.blob.proto),
                     bytes,
                     mime,
                 )

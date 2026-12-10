@@ -530,13 +530,13 @@ struct Classes {
 unsafe impl Send for Classes {}
 unsafe impl Sync for Classes {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static Classes>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Classes>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Classes>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<Classes>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> Option<&'static Classes> {
-    registry().lock().unwrap().get(&(g as usize)).copied()
+fn classes(g: *mut c_void) -> Option<Arc<Classes>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 /// The context is gone: its tasks are dropped unrun and its ports disentangled.
@@ -584,7 +584,7 @@ pub(crate) unsafe fn take_port(g: *mut c_void, v: u64) -> Option<Arc<PortCore>> 
 pub(crate) unsafe fn adopt_port(g: *mut c_void, core: Arc<PortCore>) -> u64 {
     let Some(c) = classes(g) else { return UNDEF };
     core.set_owner(crate::context::id_of(g));
-    new_port(g, c, core)
+    new_port(g, &c, core)
 }
 
 unsafe fn new_port(g: *mut c_void, c: &Classes, core: Arc<PortCore>) -> u64 {
@@ -706,11 +706,11 @@ unsafe fn channel_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     a.set_owner(id);
     b.set_owner(id);
     let ports = new_array(g);
-    set_i(g, ports, 0, new_port(g, c, a));
-    set_i(g, ports, 1, new_port(g, c, b));
+    set_i(g, ports, 0, new_port(g, &c, a));
+    set_i(g, ports, 1, new_port(g, &c, b));
     let proto = get(
         g,
-        get(g, state(g).global_proxy, "MessageChannel"),
+        get(g, with_state(g, |s| s.global_proxy), "MessageChannel"),
         "prototype",
     );
     let obj = ordinary_create(g, cf_new_target(cf), proto);
@@ -760,7 +760,7 @@ pub(super) unsafe fn install_inbox(g: *mut c_void) {
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
     install_inbox(g);
-    let port_class = make_host_class::<PortHandle>("MessagePort");
+    let port_class = context_host_class::<PortHandle>(g, "MessagePort");
     let port = define_class(
         g,
         &ClassSpec {
@@ -796,12 +796,12 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
             accessors: &[],
         },
     );
-    let classes: &'static Classes = Box::leak(Box::new(Classes {
+    let classes: Arc<Classes> = Arc::new(Classes {
         port_class,
         port,
-        s_ports: atom_priv(g, "redjs#channelPorts"),
-        s_handlers: atom_priv(g, "redjs#messagingHandlers"),
-    }));
+        s_ports: context_private_key(g, "redjs#channelPorts"),
+        s_handlers: context_private_key(g, "redjs#messagingHandlers"),
+    });
     registry().lock().unwrap().insert(g as usize, classes);
 }
 

@@ -122,7 +122,7 @@ unsafe fn live_upgrade(g: *mut c_void, db: u64) -> Option<u64> {
     if up == 0 {
         return None;
     }
-    let o = cl(g).borrow().txs.get(&up).copied()?;
+    let o = cl(g).lock().unwrap().txs.get(&up).copied()?;
     Some(o)
 }
 
@@ -257,7 +257,8 @@ unsafe fn db_transaction(g: *mut c_void, cf: *mut c_void) -> u64 {
     };
     let tx = new_transaction(g, data, this);
     let ctx = {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.fresh.push(id);
         c.ctx
     };
@@ -449,7 +450,7 @@ unsafe fn db_close(g: *mut c_void, cf: *mut c_void) -> u64 {
         dd.close_pending = true;
         let conn = dd.conn;
         server::send(ToServer::Close { conn });
-        let o = cl(g).borrow_mut().conns.remove(&conn);
+        let o = cl(g).lock().unwrap().conns.remove(&conn);
         if let Some(o) = o {
             unprotect(g, o);
         }

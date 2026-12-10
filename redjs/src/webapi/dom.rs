@@ -39,7 +39,7 @@ unsafe fn document_cookie_set(_g: *mut c_void, _cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn get_element_by_id(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let id = read_string(g, cf_arg(cf, 0)).unwrap_or_default();
     let v = get(g, st.elements, &id);
     if is_cell(v) {
@@ -51,7 +51,7 @@ unsafe fn get_element_by_id(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn query_selector(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let sel = read_string(g, cf_arg(cf, 0)).unwrap_or_default();
     if let Some(id) = sel.strip_prefix('#') {
         let v = get(g, st.elements, id);
@@ -67,7 +67,7 @@ unsafe fn query_selector(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn create_element(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let tag = read_string(g, cf_arg(cf, 0))
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -126,7 +126,7 @@ unsafe fn dom_noop(_g: *mut c_void, _cf: *mut c_void) -> u64 {
 /// matches (this runtime evaluates no media features).
 #[crate::host_fn]
 unsafe fn match_media(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let query = read_string(g, cf_arg(cf, 0)).unwrap_or_default();
     let mql = new_object(g, st.event_target.proto);
     define(g, mql, "matches", FALSE, 0);
@@ -506,7 +506,7 @@ pub fn set_viewport(inner: (i32, i32), outer: (i32, i32), dpr: f64) {
 }
 
 pub unsafe fn set_visibility(g: *mut c_void, hidden: bool) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     define(g, st.document, "hidden", enc_bool(hidden), 0);
     define(
         g,
@@ -520,7 +520,7 @@ pub unsafe fn set_visibility(g: *mut c_void, hidden: bool) {
 }
 
 pub unsafe fn dom_content_loaded(g: *mut c_void) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     define(g, st.document, "readyState", js_string(g, "interactive"), 0);
     // HTML fires DOMContentLoaded with bubbles: true, so it reaches window.
     let ev = events::new_trusted_event_with(g, "DOMContentLoaded", true, false);
@@ -531,7 +531,7 @@ pub unsafe fn dom_content_loaded(g: *mut c_void) {
 }
 
 pub unsafe fn register_element(g: *mut c_void, id: &str, value: u64) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     define(g, st.elements, id, value, 0);
 }
 

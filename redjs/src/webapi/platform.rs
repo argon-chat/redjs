@@ -30,17 +30,17 @@ struct PlatformClasses {
 unsafe impl Send for PlatformClasses {}
 unsafe impl Sync for PlatformClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static PlatformClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static PlatformClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<PlatformClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<PlatformClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static PlatformClasses {
+fn classes(g: *mut c_void) -> Arc<PlatformClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::platform not installed")
 }
 
@@ -196,7 +196,7 @@ unsafe fn imagedata_get_colorspace(g: *mut c_void, _cf: *mut c_void) -> u64 {
 /// `(data, width, height)` of an ImageData — `None` for anything else,
 /// including a BroadcastChannel (same slot atom, `{name, closed}` bag).
 pub(crate) unsafe fn image_data_parts(g: *mut c_void, v: u64) -> Option<(u64, u32, u32)> {
-    let c = registry().lock().unwrap().get(&(g as usize)).copied()?;
+    let c = registry().lock().unwrap().get(&(g as usize)).cloned()?;
     let slots = get_a(g, v, c.s_plat);
     if !is_cell(slots) {
         return None;
@@ -209,7 +209,7 @@ pub(crate) unsafe fn image_data_parts(g: *mut c_void, v: u64) -> Option<(u64, u3
 /// An ImageData over an existing Uint8ClampedArray of exactly `w*h*4`
 /// elements; `None` if `data` is not that.
 pub(crate) unsafe fn create_image_data(g: *mut c_void, data: u64, w: u32, h: u32) -> Option<u64> {
-    let c = registry().lock().unwrap().get(&(g as usize)).copied()?;
+    let c = registry().lock().unwrap().get(&(g as usize)).cloned()?;
     let mut info = crate::ffi::RjsTaInfo::default();
     if w == 0 || h == 0 || glue::rjs_typedarray_info(g, data, &mut info) != 0 || info.kind != 3 {
         return None;
@@ -416,7 +416,7 @@ pub(super) unsafe fn install_base64(g: *mut c_void) {
 }
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let s_plat = atom_priv(g, "redjs#platform");
+    let s_plat = context_private_key(g, "redjs#platform");
 
     install_base64(g);
     let imagedata = define_class(
@@ -450,11 +450,11 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         },
     );
 
-    let boxed: &'static PlatformClasses = Box::leak(Box::new(PlatformClasses {
+    let boxed: Arc<PlatformClasses> = Arc::new(PlatformClasses {
         imagedata,
         bc,
         s_plat,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

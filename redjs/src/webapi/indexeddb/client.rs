@@ -20,11 +20,10 @@
 //! # Borrow discipline
 //!
 //! A host object's box is reached through a raw pointer (`host_data`), and
-//! the client through a `RefCell`. Neither borrow is ever held across a call
+//! the client through its mutex. Neither guard is ever held across a call
 //! that can run JavaScript (a dispatch, a key conversion, a clone): every such
 //! call is followed by a fresh lookup.
 
-use core::cell::RefCell;
 use core::ffi::c_void;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -200,41 +199,35 @@ pub(super) struct Client {
     pub opaque: bool,
 }
 
-struct Ptr(*const RefCell<Client>);
-unsafe impl Send for Ptr {}
+// SAFETY: JS handles are opaque and used on the VM thread. The mutex serializes Rust access.
+unsafe impl Send for Client {}
 
-fn registry() -> &'static Mutex<HashMap<usize, Ptr>> {
-    static R: OnceLock<Mutex<HashMap<usize, Ptr>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Mutex<Client>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<Mutex<Client>>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
 }
 
-pub(super) fn put(g: *mut c_void, c: Client) {
-    let p = Box::into_raw(Box::new(RefCell::new(c)));
-    registry().lock().unwrap().insert(g as usize, Ptr(p));
-}
-
-pub(super) fn try_cl(g: *mut c_void) -> Option<&'static RefCell<Client>> {
+pub(super) fn put(g: *mut c_void, client: Client) {
     registry()
         .lock()
         .unwrap()
-        .get(&(g as usize))
-        .map(|p| unsafe { &*p.0 })
+        .insert(g as usize, Arc::new(Mutex::new(client)));
 }
 
-pub(super) fn cl(g: *mut c_void) -> &'static RefCell<Client> {
+pub(super) fn try_cl(g: *mut c_void) -> Option<Arc<Mutex<Client>>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
+}
+
+pub(super) fn cl(g: *mut c_void) -> Arc<Mutex<Client>> {
     try_cl(g).expect("IndexedDB is not installed in this context")
 }
 
-/// Drops the client of a context that is gone (no JS: its heap is gone).
 pub(super) fn remove(key: usize) {
-    let p = registry().lock().unwrap().remove(&key);
-    if let Some(p) = p {
-        drop(unsafe { Box::from_raw(p.0 as *mut RefCell<Client>) });
-    }
+    registry().lock().unwrap().remove(&key);
 }
 
 pub(super) fn cls(g: *mut c_void) -> Classes {
-    cl(g).borrow().cls
+    cl(g).lock().unwrap().cls
 }
 
 // ---- host data -------------------------------------------------------------
@@ -243,7 +236,7 @@ macro_rules! data_of {
     ($name:ident, $field:ident, $t:ty) => {
         pub(super) unsafe fn $name<'a>(g: *mut c_void, v: u64) -> Option<&'a mut $t> {
             let c = try_cl(g)?;
-            let class = c.borrow().cls.$field;
+            let class = c.lock().unwrap().cls.$field;
             host_data::<$t>(g, class, v)
         }
     };
@@ -262,7 +255,7 @@ data_of!(list_of, string_list, ListData);
 
 pub(super) unsafe fn new_bag(g: *mut c_void, obj: u64) -> u64 {
     let b = new_object(g, NULL);
-    let s = cl(g).borrow().s_bag;
+    let s = cl(g).lock().unwrap().s_bag;
     glue::rjs_define(g, obj, s, b, 1 | 2 | 4);
     b
 }
@@ -271,7 +264,7 @@ pub(super) unsafe fn bag(g: *mut c_void, obj: u64) -> u64 {
     if !is_cell(obj) {
         return UNDEF;
     }
-    let s = cl(g).borrow().s_bag;
+    let s = cl(g).lock().unwrap().s_bag;
     get_a(g, obj, s)
 }
 
@@ -341,7 +334,7 @@ pub(super) unsafe fn new_database(g: *mut c_void, conn: ConnId, meta: DbMeta) ->
         bset(g, db, h, NULL);
     }
     protect(g, db);
-    cl(g).borrow_mut().conns.insert(conn, db);
+    cl(g).lock().unwrap().conns.insert(conn, db);
     db
 }
 
@@ -358,7 +351,7 @@ pub(super) unsafe fn new_transaction(g: *mut c_void, data: TxData, db: u64) -> u
         bset(g, tx, h, NULL);
     }
     protect(g, tx);
-    cl(g).borrow_mut().txs.insert(id, tx);
+    cl(g).lock().unwrap().txs.insert(id, tx);
     tx
 }
 
@@ -526,7 +519,8 @@ pub(super) unsafe fn rearm(g: *mut c_void, tx: u64, req: u64, id: ReqId, op: Op)
     }
     protect(g, req);
     {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.reqs.insert(id, req);
         c.inflight += 1;
     }
@@ -566,7 +560,7 @@ pub(super) unsafe fn commit(g: *mut c_void, tx: u64) {
     td.state = TxState::Committing;
     td.commit_sent = true;
     let id = td.id;
-    cl(g).borrow_mut().inflight += 1;
+    cl(g).lock().unwrap().inflight += 1;
     server::send(ToServer::Commit { tx: id });
 }
 
@@ -587,12 +581,13 @@ pub(super) unsafe fn abort_tx(g: *mut c_void, tx: u64, err: u64, tell_server: bo
     td.aborted_reqs = reqs.clone();
     let upgrade = td.upgrade;
     {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.inflight = c.inflight.saturating_sub(owed);
         c.fresh.retain(|t| *t != id);
     }
     for r in &reqs {
-        let o = cl(g).borrow().reqs.get(r).copied();
+        let o = cl(g).lock().unwrap().reqs.get(r).copied();
         if let Some(rd) = o.and_then(|o| req_of(g, o)) {
             rd.aborted = true;
         }
@@ -601,7 +596,7 @@ pub(super) unsafe fn abort_tx(g: *mut c_void, tx: u64, err: u64, tell_server: bo
     if upgrade {
         revert_upgrade(g, tx);
     }
-    let inbox = cl(g).borrow().inbox.clone();
+    let inbox = cl(g).lock().unwrap().inbox.clone();
     inbox.push(ToClient::AbortEvents { tx: id });
     if tell_server {
         server::send(ToServer::Abort { tx: id });
@@ -624,7 +619,7 @@ unsafe fn revert_upgrade(g: *mut c_void, tx: u64) {
         }
         None => 0,
     };
-    let o = cl(g).borrow_mut().conns.remove(&conn);
+    let o = cl(g).lock().unwrap().conns.remove(&conn);
     if let Some(o) = o {
         unprotect(g, o);
     }
@@ -743,18 +738,22 @@ unsafe fn fire_request_event(
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn src_inflight(g: *mut c_void) -> bool {
-    try_cl(g).map(|c| c.borrow().inflight > 0).unwrap_or(false)
+    try_cl(g)
+        .map(|c| c.lock().unwrap().inflight > 0)
+        .unwrap_or(false)
 }
 
 pub(super) unsafe fn src_ready(g: *mut c_void) -> bool {
-    try_cl(g).map(|c| c.borrow().inbox.ready()).unwrap_or(false)
+    try_cl(g)
+        .map(|c| c.lock().unwrap().inbox.ready())
+        .unwrap_or(false)
 }
 
 /// Delivers what is queued, one task each, within the pump budget (0 = what
 /// was queued when we started, never waiting for more).
 pub(super) unsafe fn src_drain(g: *mut c_void) -> usize {
     let Some(c) = try_cl(g) else { return 0 };
-    let inbox = c.borrow().inbox.clone();
+    let inbox = c.lock().unwrap().inbox.clone();
     if !inbox.ready() {
         return 0;
     }
@@ -788,14 +787,14 @@ pub(super) unsafe fn src_drain(g: *mut c_void) -> usize {
 pub(super) unsafe fn on_checkpoint(g: *mut c_void) {
     let Some(c) = try_cl(g) else { return };
     let fresh = {
-        let mut cb = c.borrow_mut();
+        let mut cb = c.lock().unwrap();
         if cb.fresh.is_empty() {
             return;
         }
         core::mem::take(&mut cb.fresh)
     };
     for t in fresh {
-        let o = c.borrow().txs.get(&t).copied();
+        let o = c.lock().unwrap().txs.get(&t).copied();
         let Some(o) = o else { continue };
         if let Some(td) = tx_of(g, o) {
             if td.state == TxState::Active {
@@ -816,7 +815,7 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
         ToClient::RequestFailed { req, err } => on_result(g, req, Err(err)),
         ToClient::Completed { tx } => on_completed(g, tx),
         ToClient::Aborted { tx, err } => {
-            let o = cl(g).borrow().txs.get(&tx).copied();
+            let o = cl(g).lock().unwrap().txs.get(&tx).copied();
             if let Some(o) = o {
                 let e = match err {
                     Some(f) => dom(g, &f),
@@ -851,7 +850,8 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
         }
         ToClient::Blocked { req, old, new } => {
             let open = {
-                let mut c = cl(g).borrow_mut();
+                let client = cl(g);
+                let mut c = client.lock().unwrap();
                 if c.blocked.insert(req) {
                     c.inflight = c.inflight.saturating_sub(1);
                 }
@@ -862,7 +862,7 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
             }
         }
         ToClient::VersionChange { conn, old, new } => {
-            let db = cl(g).borrow().conns.get(&conn).copied();
+            let db = cl(g).lock().unwrap().conns.get(&conn).copied();
             if let Some(db) = db {
                 if db_of(g, db).map(|d| !d.close_pending).unwrap_or(false) {
                     fire_plain(g, &[db], "versionchange", || {
@@ -919,7 +919,7 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
             }
         }
         ToClient::ForcedClose { conn } => {
-            let db = cl(g).borrow_mut().conns.remove(&conn);
+            let db = cl(g).lock().unwrap().conns.remove(&conn);
             if let Some(db) = db {
                 if let Some(dd) = db_of(g, db) {
                     dd.close_pending = true;
@@ -932,7 +932,8 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
 }
 
 unsafe fn take_promise(g: *mut c_void, req: ReqId) -> Option<(u64, u64)> {
-    let mut c = cl(g).borrow_mut();
+    let client = cl(g);
+    let mut c = client.lock().unwrap();
     let p = c.promises.remove(&req)?;
     c.inflight = c.inflight.saturating_sub(1);
     Some((p.0, p.1))
@@ -941,7 +942,8 @@ unsafe fn take_promise(g: *mut c_void, req: ReqId) -> Option<(u64, u64)> {
 /// The open/delete request `req`, its in-flight count settled. `keep` leaves
 /// it registered (the upgrade path finishes it later).
 unsafe fn take_open(g: *mut c_void, req: ReqId, _keep: bool) -> Option<u64> {
-    let mut c = cl(g).borrow_mut();
+    let client = cl(g);
+    let mut c = client.lock().unwrap();
     if !c.blocked.remove(&req) {
         c.inflight = c.inflight.saturating_sub(1);
     }
@@ -952,7 +954,7 @@ unsafe fn take_open(g: *mut c_void, req: ReqId, _keep: bool) -> Option<u64> {
 unsafe fn finish_open(g: *mut c_void, open: u64) {
     if let Some(rd) = req_of(g, open) {
         let id = rd.id;
-        cl(g).borrow_mut().reqs.remove(&id);
+        cl(g).lock().unwrap().reqs.remove(&id);
     }
     unprotect(g, open);
 }
@@ -1024,7 +1026,7 @@ unsafe fn on_upgrade(g: *mut c_void, req: ReqId, conn: ConnId, tx: TxId, old: u6
 }
 
 unsafe fn on_completed(g: *mut c_void, tx: TxId) {
-    let o = cl(g).borrow().txs.get(&tx).copied();
+    let o = cl(g).lock().unwrap().txs.get(&tx).copied();
     let Some(txo) = o else { return };
     let Some(td) = tx_of(g, txo) else { return };
     if td.state == TxState::Finished {
@@ -1032,7 +1034,8 @@ unsafe fn on_completed(g: *mut c_void, tx: TxId) {
     }
     if td.commit_sent {
         td.commit_sent = false;
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.inflight = c.inflight.saturating_sub(1);
     }
     td.state = TxState::Finished;
@@ -1066,19 +1069,19 @@ unsafe fn on_completed(g: *mut c_void, tx: TxId) {
             succeed_open(g, open);
         }
     }
-    cl(g).borrow_mut().txs.remove(&tx);
+    cl(g).lock().unwrap().txs.remove(&tx);
     unprotect(g, txo);
 }
 
 unsafe fn on_abort_events(g: *mut c_void, tx: TxId) {
-    let o = cl(g).borrow().txs.get(&tx).copied();
+    let o = cl(g).lock().unwrap().txs.get(&tx).copied();
     let Some(txo) = o else { return };
     let Some(td) = tx_of(g, txo) else { return };
     let reqs = core::mem::take(&mut td.aborted_reqs);
     let upgrade = td.upgrade;
     let db = bget(g, txo, "db");
     for r in reqs {
-        let o = cl(g).borrow_mut().reqs.remove(&r);
+        let o = cl(g).lock().unwrap().reqs.remove(&r);
         let Some(o) = o else { continue };
         if let Some(rd) = req_of(g, o) {
             rd.done = true;
@@ -1119,12 +1122,12 @@ unsafe fn on_abort_events(g: *mut c_void, tx: TxId) {
             );
         }
     }
-    cl(g).borrow_mut().txs.remove(&tx);
+    cl(g).lock().unwrap().txs.remove(&tx);
     unprotect(g, txo);
 }
 
 unsafe fn on_result(g: *mut c_void, req: ReqId, r: Result<Payload, Fail>) {
-    let o = cl(g).borrow().reqs.get(&req).copied();
+    let o = cl(g).lock().unwrap().reqs.get(&req).copied();
     let Some(ro) = o else { return };
     let Some(rd) = req_of(g, ro) else { return };
     if rd.aborted || rd.done {
@@ -1140,7 +1143,8 @@ unsafe fn on_result(g: *mut c_void, req: ReqId, r: Result<Payload, Fail>) {
         td.pending.remove(p);
     }
     {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.inflight = c.inflight.saturating_sub(1);
         c.reqs.remove(&req);
     }

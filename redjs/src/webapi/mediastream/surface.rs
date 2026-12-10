@@ -206,16 +206,16 @@ unsafe extern "C" fn weak_map_destroyed(_: *mut c_void, _: *mut c_void) {}
 
 pub(super) unsafe fn install(g: *mut c_void) {
     let interfaces = new_object(g, NULL);
-    let slot = atom_priv(g, "redjs#mediaStream");
+    let slot = context_private_key(g, "redjs#mediaStream");
     let global = glue::rjs_global(g);
     glue::rjs_define(g, global, slot, interfaces, 0);
-    let st = Box::leak(Box::new(MsState {
-        handle_cls: make_host_class::<super::TrackHandle>("RedMediaStreamTrackHandle"),
+    let st = std::sync::Arc::new(MsState {
+        handle_cls: context_host_class::<super::TrackHandle>(g, "RedMediaStreamTrackHandle"),
         interfaces,
         slot,
         weak_tracks: capi::JSWeakObjectMapCreate(g, core::ptr::null_mut(), weak_map_destroyed),
         next_token: super::AtomicU32::new(1),
-    }));
+    });
     super::states().lock().unwrap().insert(g as usize, st);
     let cx = env(g);
     let target = cx.field(global, "EventTarget");

@@ -69,7 +69,13 @@ unsafe fn close_port(g: *mut c_void, cf: *mut c_void) -> u64 {
     port.closed = true;
     define(g, object, "onmessage", NULL, 0);
     // Drop listener/owner edges, including callbacks that close over the node.
-    glue::rjs_define(g, object, super::super::state(g).s_listeners, UNDEF, 0);
+    glue::rjs_define(
+        g,
+        object,
+        super::super::with_state(g, |s| s.s_listeners),
+        UNDEF,
+        0,
+    );
     glue::rjs_define(g, object, classes(g).s_audio, UNDEF, 0);
     UNDEF
 }
@@ -112,14 +118,14 @@ pub(super) unsafe fn install(
             accessors: &[],
         },
     );
-    let port_cls = make_host_class::<PortHandle>("NativeAudioWorkletPort");
+    let port_cls = context_host_class::<PortHandle>(g, "NativeAudioWorkletPort");
     let port = define_class(
         g,
         &ClassSpec {
             name: "NativeAudioWorkletPort",
             arity: 0,
             construct: None,
-            parent_proto: super::super::state(g).event_target.proto,
+            parent_proto: super::super::with_state(g, |s| s.event_target.proto),
             methods: &[
                 ("close", 0, close_port),
                 ("start", 0, start_port),

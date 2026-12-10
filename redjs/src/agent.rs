@@ -159,7 +159,7 @@ pub unsafe fn destroy(g: *mut c_void, handle: Option<&TerminationHandle>) -> Res
     #[cfg(feature = "native-aot")]
     crate::aot::forget_context(g);
     let _closing = crate::trampoline::release_context(g);
-    crate::context::forget(g);
+    crate::context::release_live(g);
     match glue::rjs_agent_destroy(g) {
         0 => Ok(()),
         _ => Err(Entered),
