@@ -17,6 +17,29 @@ fn destroying_contexts_returns_their_callback_slots_and_captures() {
         .function("live", 0, |_, _| redjs::api::Value::int32(7).0)
         .unwrap();
     main.global_set("live", survivor).unwrap();
+    let entry = std::thread::spawn(|| {
+        trampoline::acquire_closure(|_, _| redjs::api::Value::int32(23).0).unwrap() as usize
+    })
+    .join()
+    .unwrap();
+    let name = "shared".encode_utf16().collect::<Vec<_>>();
+    let mut shared = 0;
+    unsafe {
+        assert_eq!(
+            redjs::glue::rjs_function_create(
+                main.raw(),
+                name.as_ptr(),
+                name.len(),
+                0,
+                entry as *const _,
+                &mut shared
+            ),
+            0
+        );
+    }
+    main.global_set("shared", redjs::api::Value(shared))
+        .unwrap();
+    assert_eq!(main.eval("shared()").unwrap().as_number(), Some(23.0));
     let before = trampoline::slots_used();
     for _ in 0..1000 {
         std::thread::Builder::new()

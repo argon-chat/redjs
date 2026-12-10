@@ -15,6 +15,8 @@ pub const KIND_DATA: u32 = 2;
 
 pub type HostClosure = Box<dyn FnMut(*mut c_void, *mut c_void) -> u64 + 'static>;
 
+type SharedClosure = Box<dyn FnMut(*mut c_void, *mut c_void) -> u64 + Send>;
+
 type BareFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
 type DataFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u64;
 
@@ -23,6 +25,7 @@ pub(crate) enum Callback {
     Bare(BareFn),
     Data(DataFn, usize),
     Rust,
+    Shared(&'static Mutex<SharedClosure>),
 }
 
 #[derive(Clone, Copy)]
@@ -38,16 +41,13 @@ thread_local! {
     static CLOSURES: RefCell<HashMap<usize, Rc<RefCell<HostClosure>>>> = RefCell::new(HashMap::new());
 }
 
-fn reserve(owner: usize, callback: Callback) -> Option<usize> {
-    if owner != 0 && CLOSING.with(|contexts| contexts.borrow().contains(&owner)) {
-        return None;
-    }
+fn reserve(owner: usize, callback: impl FnOnce() -> Callback) -> Option<usize> {
     let mut pool = POOL.lock().unwrap();
     let index = pool.iter().position(Option::is_none)?;
     pool[index] = Some(Slot {
         owner,
         callee: None,
-        callback,
+        callback: callback(),
     });
     Some(index)
 }
@@ -60,10 +60,14 @@ fn set_closure(index: usize, callback: HostClosure) {
     });
 }
 
-/// An unbound native entry for embedders managing a process-lifetime closure.
-pub fn acquire_closure(callback: HostClosure) -> Option<*const c_void> {
-    let index = reserve(0, Callback::Rust)?;
-    set_closure(index, callback);
+/// A process-lifetime native entry callable on any VM thread. Context-bound functions can also capture thread-local data.
+pub fn acquire_closure(
+    callback: impl FnMut(*mut c_void, *mut c_void) -> u64 + Send + 'static,
+) -> Option<*const c_void> {
+    let index = reserve(0, || {
+        let callback: SharedClosure = Box::new(callback);
+        Callback::Shared(Box::leak(Box::new(Mutex::new(callback))))
+    })?;
     Some(TRAMPOLINES[index] as *const c_void)
 }
 
@@ -76,7 +80,11 @@ pub(crate) unsafe fn create(
     closure: Option<HostClosure>,
     out: *mut u64,
 ) -> i32 {
-    let Some(index) = reserve(g as usize, callback) else {
+    if CLOSING.with(|contexts| contexts.borrow().contains(&(g as usize))) {
+        return crate::ffi::REDJS_EXHAUSTED;
+    }
+    crate::context::ensure(g);
+    let Some(index) = reserve(g as usize, || callback) else {
         return crate::ffi::REDJS_EXHAUSTED;
     };
     let status = crate::glue::rjs_function_create(
@@ -145,23 +153,31 @@ pub(crate) unsafe fn dispatch(i: usize, g: *mut c_void, cf: *mut c_void) -> u64 
     match slot.callback {
         Callback::Bare(call) => call(g, cf),
         Callback::Data(call, data) => call(g, cf, data as *mut c_void),
+        Callback::Shared(closure) => {
+            let Ok(mut call) = closure.try_lock() else {
+                return busy(g);
+            };
+            call(g, cf)
+        }
         Callback::Rust => {
             let Some(closure) = CLOSURES.with(|closures| closures.borrow().get(&i).cloned()) else {
                 return ENC_UNDEFINED;
             };
             let Ok(mut call) = closure.try_borrow_mut() else {
-                let message: Vec<u16> = "a mutable native callback cannot be called recursively"
-                    .encode_utf16()
-                    .collect();
-                let mut error = ENC_UNDEFINED;
-                if crate::glue::rjs_error_create(g, 1, message.as_ptr(), message.len(), &mut error)
-                    == 0
-                {
-                    crate::glue::rjs_throw(g, error);
-                }
-                return ENC_UNDEFINED;
+                return busy(g);
             };
             call(g, cf)
         }
     }
+}
+
+unsafe fn busy(g: *mut c_void) -> u64 {
+    let message: Vec<u16> = "a mutable native callback cannot be called recursively"
+        .encode_utf16()
+        .collect();
+    let mut error = ENC_UNDEFINED;
+    if crate::glue::rjs_error_create(g, 1, message.as_ptr(), message.len(), &mut error) == 0 {
+        crate::glue::rjs_throw(g, error);
+    }
+    ENC_UNDEFINED
 }

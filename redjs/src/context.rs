@@ -281,9 +281,15 @@ mod tests {
                 0,
             );
             assert!(!mark_matches(g, e));
+            let callback = c
+                .function("replacement", 0, |_, _| crate::api::Value::int32(42).0)
+                .unwrap();
+            c.global_set("replacement", callback).unwrap();
             let second = ensure(g);
             assert_ne!(second, first);
             assert_eq!(ensure(g), second, "stable once re-marked");
+            assert_eq!(crate::ffi::redjs_web_install(g), 0);
+            assert_eq!(c.eval("replacement()").unwrap().as_number(), Some(42.0));
         }
     }
 }
