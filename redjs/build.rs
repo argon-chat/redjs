@@ -111,7 +111,7 @@ const ENGINE_IMPORTERS: &[&str] = &[
 ];
 
 /// Number of pre-compiled host-function trampolines. Each registered C# host
-/// function consumes one slot for the lifetime of the process.
+/// function consumes one slot for the lifetime of its context.
 const TRAMPOLINE_COUNT: usize = 2048;
 
 fn main() {

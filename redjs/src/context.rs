@@ -135,6 +135,7 @@ unsafe fn mark_matches(g: *mut c_void, e: Entry) -> bool {
 pub unsafe fn register(g: *mut c_void) -> ContextId {
     let stale = table().lock().unwrap().remove(&(g as usize));
     if let Some(old) = stale {
+        let _closing = crate::trampoline::release_context(g);
         purge(Gone {
             key: g as usize,
             id: ContextId(old.id),
@@ -156,6 +157,7 @@ pub unsafe fn ensure(g: *mut c_void) -> ContextId {
         Some(e) if mark_matches(g, e) => ContextId(e.id),
         Some(e) => {
             table().lock().unwrap().remove(&(g as usize));
+            let _closing = crate::trampoline::release_context(g);
             purge(Gone {
                 key: g as usize,
                 id: ContextId(e.id),

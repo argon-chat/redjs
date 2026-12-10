@@ -396,16 +396,16 @@ impl Context {
     where
         F: FnMut(*mut c_void, *mut c_void) -> u64 + 'static,
     {
-        let entry = trampoline::acquire_closure(Box::new(f)).ok_or(Error::Exhausted)?;
         let name16: Vec<u16> = name.encode_utf16().collect();
         let mut out = 0u64;
         let status = unsafe {
-            glue::rjs_function_create(
+            trampoline::create(
                 self.g,
                 name16.as_ptr(),
                 name16.len(),
                 arity,
-                entry,
+                trampoline::Callback::Rust,
+                Some(Box::new(f)),
                 &mut out,
             )
         };

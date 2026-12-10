@@ -1,0 +1,46 @@
+use redjs::{agent, api::Context, trampoline};
+use std::rc::Rc;
+
+#[test]
+fn destroying_contexts_returns_their_callback_slots_and_captures() {
+    struct OnDrop(Context);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            assert!(self
+                .0
+                .function("late", 0, |_, _| redjs::api::Value::undefined().0)
+                .is_err());
+        }
+    }
+    let main = Context::new();
+    let survivor = main
+        .function("live", 0, |_, _| redjs::api::Value::int32(7).0)
+        .unwrap();
+    main.global_set("live", survivor).unwrap();
+    let before = trampoline::slots_used();
+    for _ in 0..1000 {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let context = Context::new();
+                let guard = OnDrop(unsafe { Context::from_raw(context.raw()) });
+                let capture = Rc::new([42_u8; 1024]);
+                let probe = Rc::downgrade(&capture);
+                let function = context
+                    .function("read", 0, move |_, _| {
+                        let _ = &guard;
+                        redjs::api::Value::int32(i32::from(capture[0])).0
+                    })
+                    .unwrap();
+                context.global_set("read", function).unwrap();
+                assert_eq!(context.eval("read()").unwrap().as_number(), Some(42.0));
+                unsafe { agent::destroy(context.raw(), None).unwrap() };
+                assert!(probe.upgrade().is_none());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(trampoline::slots_used(), before);
+    }
+    assert_eq!(main.eval("live()").unwrap().as_number(), Some(7.0));
+}
