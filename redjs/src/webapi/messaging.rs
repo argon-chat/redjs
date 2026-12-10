@@ -297,7 +297,7 @@ pub(crate) unsafe fn bound_target(g: *mut c_void, port: u64) -> Option<u64> {
 }
 
 /// Runs `f` on context `id`'s thread, as a task of its own. False when the context is gone.
-pub(crate) fn run_on(id: ContextId, f: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
+pub fn run_on(id: ContextId, f: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
     post_task(id, Task::Run(Box::new(f)))
 }
 
@@ -738,7 +738,7 @@ unsafe fn channel_port2(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 /// `MessagePort` and `MessageChannel`, and this context's inbox. After `events` and `serialize`.
-pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
+pub(super) unsafe fn install_inbox(g: *mut c_void) {
     let id = crate::context::ensure(g);
     inboxes().lock().unwrap().entry(id.0).or_insert_with(|| {
         Arc::new(Inbox {
@@ -756,7 +756,10 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         ready: has_tasks,
         drain: src_drain,
     });
+}
 
+pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
+    install_inbox(g);
     let port_class = make_host_class::<PortHandle>("MessagePort");
     let port = define_class(
         g,

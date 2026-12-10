@@ -51,6 +51,9 @@
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSLock.h>
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/JSSourceCode.h>
+#include <JavaScriptCore/GlobalObjectMethodTable.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/AsyncIteratorPrototype.h>
 #include <JavaScriptCore/MicrotaskQueue.h>
@@ -308,6 +311,12 @@ extern "C" uint64_t rjs_global(void* g)
     return JSValue::encode(JSValue(G(g)));
 }
 
+extern "C" uint64_t rjs_global_this(void* g)
+{
+    RjsLock lock(G(g)->vm());
+    return JSValue::encode(G(g)->globalThis());
+}
+
 // The global object's prototype is immutable to script and to JSObjectSetPrototype.
 extern "C" int32_t rjs_global_reset_prototype(void* g, uint64_t prototype)
 {
@@ -417,6 +426,11 @@ namespace {
 // every field is atomic. One collection runs at a time.
 class RjsGcObserver final : public HeapObserver {
 public:
+    explicit RjsGcObserver(VM& vm) : m_vm(vm) { }
+
+    void setLimit(uint64_t bytes) { m_limit.store(bytes, std::memory_order_release); }
+    bool exceededLimit() const { return m_exceeded.load(std::memory_order_acquire); }
+
     void willGarbageCollect() final { m_start.store(nowMs(), std::memory_order_relaxed); }
 
     void didGarbageCollect(CollectionScope scope) final
@@ -427,6 +441,9 @@ public:
         total.store(total.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
         m_lastMs.store(ms, std::memory_order_relaxed);
         (eden ? m_edenCount : m_fullCount).fetch_add(1, std::memory_order_release);
+        auto limit = m_limit.load(std::memory_order_acquire);
+        if (limit && m_vm.heap.sizeAfterLastCollection() > limit && !m_exceeded.exchange(true, std::memory_order_acq_rel))
+            m_vm.notifyNeedTermination();
     }
 
     // The cells the last collection marked: their bytes (Heap::size() less the extra memory) and
@@ -462,6 +479,9 @@ public:
 private:
     static double nowMs() { return MonotonicTime::now().secondsSinceEpoch().milliseconds(); }
 
+    VM& m_vm;
+    std::atomic<uint64_t> m_limit { 0 };
+    std::atomic<bool> m_exceeded { false };
     std::atomic<double> m_start { 0 };
     std::atomic<double> m_edenMs { 0 };
     std::atomic<double> m_fullMs { 0 };
@@ -499,11 +519,35 @@ extern "C" void rjs_gc_observe(void* g, int32_t on)
     auto& observers = gcObservers();
     uint64_t id = vm.identifier().toUInt64();
     if (on && !observers.contains(id)) {
-        auto* observer = new RjsGcObserver;
+        auto* observer = new RjsGcObserver(vm);
         vm.heap.addObserver(observer);
         observers.emplace(id, observer);
     } else if (!on)
         observers.erase(id);
+}
+
+extern "C" uint32_t rjs_source_features()
+{
+    return (Options::useJIT() ? 1u : 0u) | (Options::useWasm() ? 2u : 0u);
+}
+
+extern "C" int32_t rjs_agent_set_heap_limit(void* g, uint64_t bytes)
+{
+    auto id = G(g)->vm().identifier().toUInt64();
+    std::lock_guard guard(gcObserversLock());
+    auto found = gcObservers().find(id);
+    if (found == gcObservers().end())
+        return RJS_BAD_ARG;
+    found->second->setLimit(bytes);
+    return RJS_OK;
+}
+
+extern "C" int32_t rjs_agent_exceeded_heap_limit(void* g)
+{
+    auto id = G(g)->vm().identifier().toUInt64();
+    std::lock_guard guard(gcObserversLock());
+    auto found = gcObservers().find(id);
+    return found != gcObservers().end() && found->second->exceededLimit();
 }
 
 extern "C" void rjs_gc_stats(void* g, RjsGcStats* out)
@@ -594,6 +638,86 @@ extern "C" int32_t rjs_eval8(void* g, const char* src, size_t len, const char* u
     return evalCommon(G(g), code, file, out);
 }
 
+namespace {
+using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t);
+using FetchModule = void (*)(void*, uint64_t, uint64_t, uint64_t);
+using ModuleMeta = void (*)(void*, uint64_t, uint64_t);
+using ReportException = void (*)(void*, uint64_t);
+struct ModuleMethods : GlobalObjectMethodTable {
+    ResolveModule resolve;
+    FetchModule fetch;
+    ModuleMeta meta;
+    ReportException report;
+};
+
+void reportForContext(JSGlobalObject* global, Exception* exception)
+{
+    static_cast<const ModuleMethods*>(global->globalObjectMethodTable())->report(global, JSValue::encode(exception->value()));
+}
+
+Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool)
+{
+    auto* hooks = static_cast<const ModuleMethods*>(global->globalObjectMethodTable());
+    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer)));
+    return result.isString() ? result.toPropertyKey(global) : Identifier();
+}
+
+JSPromise* fetchForContext(JSGlobalObject* global, JSModuleLoader*, JSValue key, const String& referrer, RefPtr<ScriptFetchParameters> parameters, RefPtr<ScriptFetcher>)
+{
+    auto& vm = global->vm();
+    auto* promise = JSPromise::create(vm, global->promiseStructure());
+    if (parameters && parameters->type() != ScriptFetchParameters::None && parameters->type() != ScriptFetchParameters::JavaScript)
+        promise->reject(vm, createTypeError(global, "This loader only supplies JavaScript modules"_s));
+    else
+        static_cast<const ModuleMethods*>(global->globalObjectMethodTable())->fetch(global, JSValue::encode(key), JSValue::encode(jsString(vm, referrer)), JSValue::encode(promise));
+    return promise;
+}
+
+JSObject* metaForContext(JSGlobalObject* global, JSModuleLoader*, JSValue key, JSModuleRecord*, RefPtr<ScriptFetcher>)
+{
+    auto* meta = constructEmptyObject(global->vm(), global->nullPrototypeObjectStructure());
+    static_cast<const ModuleMethods*>(global->globalObjectMethodTable())->meta(global, JSValue::encode(key), JSValue::encode(meta));
+    return meta;
+}
+
+JSPromise* importForContext(JSGlobalObject* global, JSModuleLoader*, JSString* name, RefPtr<ScriptFetchParameters> parameters, const SourceOrigin& referrer, bool deferred)
+{
+    return importModule(global, name->toIdentifier(global), Identifier::fromString(global->vm(), referrer.string()), WTF::move(parameters), nullptr, deferred);
+}
+}
+
+extern "C" void* rjs_create_loader_context(ResolveModule resolve, FetchModule fetch, ModuleMeta meta, ReportException report)
+{
+    Ref<VM> vm = VM::createContextGroup();
+    JSLockHolder lock(vm.ptr());
+    static const ModuleMethods methods { {
+        &JSGlobalObject::supportsRichSourceInfo, &JSGlobalObject::shouldInterruptScript,
+        &JSGlobalObject::javaScriptRuntimeFlags, &JSGlobalObject::shouldInterruptScriptBeforeTimeout,
+        nullptr, importForContext, resolveForContext, fetchForContext, metaForContext, nullptr,
+        &JSGlobalObject::promiseRejectionTracker, reportForContext,
+        &JSGlobalObject::currentScriptExecutionOwner, &JSGlobalObject::scriptExecutionStatus,
+        &JSGlobalObject::reportViolationForUnsafeEval, nullptr, nullptr, nullptr,
+        &JSGlobalObject::deriveShadowRealmGlobalObject, &JSGlobalObject::codeForEval,
+        &JSGlobalObject::canCompileStrings, &JSGlobalObject::trustedScriptStructure,
+    }, resolve, fetch, meta, report };
+    if (resolve != methods.resolve || fetch != methods.fetch || meta != methods.meta || report != methods.report)
+        return nullptr;
+    auto* global = JSGlobalObject::createWithCustomMethodTable(vm.get(),
+        JSGlobalObject::createStructure(vm.get(), jsNull()), &methods);
+    return const_cast<OpaqueJSContext*>(JSGlobalContextRetain(toGlobalRef(global)));
+}
+
+extern "C" void rjs_resolve_module_source(void* context, uint64_t promise, const char* text, size_t length, const char* url, size_t urlLength)
+{
+    auto* global = G(context);
+    auto& vm = global->vm();
+    RjsLock lock(vm);
+    auto source = String::fromUTF8(std::span { reinterpret_cast<const char8_t*>(text), length });
+    auto name = String::fromUTF8(std::span { reinterpret_cast<const char8_t*>(url), urlLength });
+    auto* code = JSSourceCode::create(vm, makeSource(source, SourceOrigin(URL { name }), SourceTaintedOrigin::Untainted, name, TextPosition(), SourceProviderSourceType::Module));
+    uncheckedDowncast<JSPromise>(JSValue::decode(promise))->resolve(global, vm, code);
+}
+
 // Register a dev module under its versioned key without executing it. JSC links cycles and awaits dependencies.
 extern "C" int32_t rjs_provide_module(void* global, const char* src, size_t len, const char* url, size_t urlLen, uint64_t* out)
 {
@@ -627,6 +751,39 @@ extern "C" int32_t rjs_import_module(void* global, const char* url, size_t urlLe
     if (takeException(vm, out))
         return RJS_EXCEPTION;
     *out = JSValue::encode(promise);
+    return RJS_OK;
+}
+
+extern "C" int32_t rjs_load_module(void* global, const char* url, size_t len, uint64_t* out)
+{
+    auto* g = G(global);
+    auto& vm = g->vm();
+    RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
+    auto key = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(url), len });
+    auto* promise = loadAndEvaluateModule(g, key, ScriptFetchParameters::create(ScriptFetchParameters::Type::JavaScript), nullptr);
+    if (takeException(vm, out))
+        return RJS_EXCEPTION;
+    *out = JSValue::encode(promise);
+    return RJS_OK;
+}
+
+extern "C" int32_t rjs_module_namespace(void* global, const char* url, size_t len, uint64_t* out)
+{
+    auto* g = G(global);
+    auto& vm = g->vm();
+    RjsLock lock(vm);
+    if (forbidsExecution(vm, out))
+        return RJS_EXCEPTION;
+    auto key = WTF::String::fromUTF8(std::span<const char8_t> { reinterpret_cast<const char8_t*>(url), len });
+    auto* entry = g->moduleLoader()->registryEntry(Identifier::fromString(vm, key));
+    if (!entry || !entry->record())
+        return RJS_BAD_ARG;
+    auto* object = entry->record()->moduleNamespaceObject(g);
+    if (takeException(vm, out))
+        return RJS_EXCEPTION;
+    *out = JSValue::encode(object);
     return RJS_OK;
 }
 
@@ -1186,6 +1343,17 @@ extern "C" int32_t rjs_has(void* g, uint64_t obj, void* atom)
     if (takeException(vm, nullptr))
         return -1;
     return r ? 1 : 0;
+}
+
+// A Wasm shared memory has this prototype even when the global has no SharedArrayBuffer property.
+extern "C" int32_t rjs_hide_shared_buffer_constructor(void* g)
+{
+    auto* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    auto* proto = global->arrayBufferPrototype(ArrayBufferSharingMode::Shared);
+    bool removed = proto->deleteProperty(global, vm.propertyNames->constructor);
+    return removed && !takeException(vm, nullptr) ? RJS_OK : RJS_BAD_ARG;
 }
 
 extern "C" int32_t rjs_delete(void* g, uint64_t obj, void* atom)

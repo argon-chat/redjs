@@ -1112,7 +1112,6 @@ impl Drop for WsData {
 struct WsClasses {
     socket: Class,
     socket_class: capi::JSClassRef,
-    message_event: Class,
     close_event: Class,
     /// Bag holding `onopen`/`onmessage`/`onerror`/`onclose`, so an unset
     /// handler reads back as `null` the way it does in a browser.
@@ -1273,7 +1272,11 @@ unsafe fn message_event_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     if cf_argc(cf) < 1 {
         return throw_type_error(g, "MessageEvent constructor requires a type argument");
     }
-    let obj = ordinary_create(g, cf_new_target(cf), classes(g).message_event.proto);
+    let obj = ordinary_create(
+        g,
+        cf_new_target(cf),
+        state(g).message_event_proto.load(Ordering::Relaxed),
+    );
     init_message_event(g, obj, cf_arg(cf, 0), cf_arg(cf, 1));
     obj
 }
@@ -1342,12 +1345,7 @@ unsafe fn new_message_event(g: *mut c_void, data: u64, origin: &str) -> u64 {
 
 /// A trusted `MessageEvent` of any type (`message` / `messageerror`) — also
 /// what BroadcastChannel delivers.
-pub(crate) unsafe fn new_message_event_of(
-    g: *mut c_void,
-    ty: &str,
-    data: u64,
-    origin: &str,
-) -> u64 {
+pub unsafe fn new_message_event_of(g: *mut c_void, ty: &str, data: u64, origin: &str) -> u64 {
     new_message_event_with_id(g, ty, data, origin, "")
 }
 
@@ -1358,8 +1356,7 @@ pub(crate) unsafe fn new_message_event_with_id(
     origin: &str,
     last_event_id: &str,
 ) -> u64 {
-    let c = classes(g);
-    let obj = new_object(g, c.message_event.proto);
+    let obj = new_object(g, state(g).message_event_proto.load(Ordering::Relaxed));
     events::init_event(g, obj, js_string(g, ty), UNDEF, false);
     if let Some(s) = slots(g, obj) {
         define(g, s, "isTrusted", TRUE, 0);
@@ -1897,10 +1894,13 @@ pub unsafe fn pump(g: *mut c_void) {
 // Install
 // ---------------------------------------------------------------------------
 
-pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64) {
-    let socket_class = make_host_class::<WsData>("WebSocket");
-
-    let message_event = define_class(
+pub(super) unsafe fn install_message_event(g: *mut c_void, event_proto: u64, publish: bool) {
+    let install = if publish {
+        define_class
+    } else {
+        define_class_unpublished
+    };
+    let message_event = install(
         g,
         &ClassSpec {
             name: "MessageEvent",
@@ -1919,6 +1919,14 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64)
         },
     );
 
+    state(g)
+        .message_event_proto
+        .store(message_event.proto, Ordering::Relaxed);
+}
+
+pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64) {
+    let socket_class = make_host_class::<WsData>("WebSocket");
+    install_message_event(g, event_proto, true);
     let close_event = define_class(
         g,
         &ClassSpec {
@@ -1976,7 +1984,6 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64)
     let c: &'static WsClasses = Box::leak(Box::new(WsClasses {
         socket,
         socket_class,
-        message_event,
         close_event,
         s_handlers: atom_priv(g, "redjs#wsHandlers"),
     }));

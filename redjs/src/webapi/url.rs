@@ -929,6 +929,20 @@ pub unsafe fn install(
     crate::capi::JSClassRef,
     u64,
 ) {
+    install_profile(g, true)
+}
+
+pub(super) unsafe fn install_profile(
+    g: *mut c_void,
+    object_urls: bool,
+) -> (
+    crate::capi::JSClassRef,
+    Class,
+    crate::capi::JSClassRef,
+    Class,
+    crate::capi::JSClassRef,
+    u64,
+) {
     let usp_cls = make_host_class::<UspData>("URLSearchParams");
     let usp = define_class(
         g,
@@ -1023,8 +1037,10 @@ pub unsafe fn install(
         f
     };
     define(g, url.ctor, "canParse", n16("canParse"), 2);
-    define(g, url.ctor, "createObjectURL", n16("createObjectURL"), 2);
-    define(g, url.ctor, "revokeObjectURL", n16("revokeObjectURL"), 2);
+    if object_urls {
+        define(g, url.ctor, "createObjectURL", n16("createObjectURL"), 2);
+        define(g, url.ctor, "revokeObjectURL", n16("revokeObjectURL"), 2);
+    }
 
     (url_cls, url, usp_cls, usp, usp_iter_cls, usp_iter_proto)
 }

@@ -135,6 +135,15 @@ unsafe fn subtle_digest(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
+    install_profile(g, false)
+}
+
+pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
+    let define_class = if isolate {
+        define_class_unpublished
+    } else {
+        define_class
+    };
     let subtle_class = define_class(
         g,
         &ClassSpec {

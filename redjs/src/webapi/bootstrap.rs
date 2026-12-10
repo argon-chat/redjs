@@ -183,7 +183,11 @@ unsafe fn forward(g: *mut c_void, cf: *mut c_void) -> u64 {
     let args: Vec<_> = (0..cf_argc(cf)).map(|i| cf_arg(cf, i)).collect();
     let host = get_i(g, capture, 0);
     let host_console = to_bool(g, host);
-    let hook = console_hook();
+    let hook = if get_i(g, capture, 4) != UNDEF {
+        None
+    } else {
+        console_hook()
+    };
     let formatted = if hook.is_some() || !host_console {
         format(g, &args, get_i(g, capture, 3)).ok()
     } else {
@@ -205,7 +209,7 @@ unsafe fn forward(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 /// The console hook, when one is set and on.
-pub(crate) fn console_hook() -> Option<fn(&str, &str)> {
+pub fn console_hook() -> Option<fn(&str, &str)> {
     CONSOLE_HOOK
         .get()
         .copied()
@@ -225,12 +229,13 @@ unsafe fn finish(
             let _ = invoke(g, host, &method, &args);
         }
     } else if let Some(units) = formatted {
-        let _ = invoke(
-            g,
-            state(g).global_proxy,
-            "__rjs_print",
-            &[get_i(g, capture, 2), js_string16(g, &units)],
-        );
+        let args = [get_i(g, capture, 2), js_string16(g, &units)];
+        let print = get_i(g, capture, 4);
+        if print == UNDEF {
+            let _ = invoke(g, state(g).global_proxy, "__rjs_print", &args);
+        } else {
+            let _ = call(g, print, UNDEF, &args);
+        }
     }
     UNDEF
 }
@@ -254,11 +259,12 @@ unsafe fn noop(_g: *mut c_void, _cf: *mut c_void) -> u64 {
     UNDEF
 }
 
-unsafe fn console(g: *mut c_void, global: u64) -> JsResult {
+unsafe fn console(g: *mut c_void, global: u64, print: Option<HostFn>) -> JsResult {
     let obj = new_object(g, UNDEF);
     let host = property(g, global, "__hostConsole")?;
     let replacer = make_fn(g, "", 2, json_replacer);
     let noop = make_fn(g, "noop", 0, noop);
+    let print = print.map(|f| make_fn(g, "print", 2, f)).unwrap_or(UNDEF);
     for name in [
         "log",
         "info",
@@ -299,6 +305,7 @@ unsafe fn console(g: *mut c_void, global: u64) -> JsResult {
                 {
                     set_i(g, capture, i as u32, value);
                 }
+                set_i(g, capture, 4, print);
                 let f = make_fn(g, "", 0, forward);
                 glue::rjs_define(g, f, state(g).s_console, capture, 0);
                 f
@@ -376,9 +383,15 @@ unsafe fn publish(g: *mut c_void, name: &str, value: u64) -> Result<(), u64> {
     }
 }
 
+pub(super) unsafe fn install_console(g: *mut c_void, print: Option<HostFn>) -> Result<(), u64> {
+    let global = state(g).global_proxy;
+    publish(g, "console", console(g, global, print)?)?;
+    Ok(())
+}
+
 pub(super) unsafe fn install(g: *mut c_void) -> Result<(), u64> {
     let global = state(g).global_proxy;
-    publish(g, "console", console(g, global)?)?;
+    install_console(g, None)?;
     if super::is_worker_scope(g) {
         return Ok(());
     }

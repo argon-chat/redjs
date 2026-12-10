@@ -757,6 +757,13 @@ pub unsafe fn to_string_tag(g: *mut c_void, proto: u64, tag: &str) {
 /// its native getters then refused the Proxy as a foreign `this`
 /// (research/reports/m26/client-sweep-1.md, finding 6).
 pub unsafe fn define_class(g: *mut c_void, spec: &ClassSpec) -> Class {
+    let class = define_class_unpublished(g, spec);
+    define(g, glue::rjs_global(g), spec.name, class.ctor, 2);
+    class
+}
+
+/// Creates a native class without binding its constructor on the global object.
+pub unsafe fn define_class_unpublished(g: *mut c_void, spec: &ClassSpec) -> Class {
     let proto = new_object(
         g,
         if spec.parent_proto != 0 {
@@ -808,7 +815,6 @@ pub unsafe fn define_class(g: *mut c_void, spec: &ClassSpec) -> Class {
 
     define(g, ctor, "prototype", proto, 1 | 2 | 4);
     define(g, proto, "constructor", ctor, 2);
-    define(g, glue::rjs_global(g), spec.name, ctor, 2);
 
     crate::ffi::redjs_protect(g, proto);
     crate::ffi::redjs_protect(g, ctor);
@@ -1032,7 +1038,10 @@ pub unsafe fn host_create<T>(g: *mut c_void, cls: capi::JSClassRef, proto: u64, 
 
 /// Brand-checked data access (spec: wrong-brand `this` → None → TypeError).
 pub unsafe fn host_data<'a, T>(g: *mut c_void, cls: capi::JSClassRef, v: u64) -> Option<&'a mut T> {
-    if !is_cell(v) || !capi::JSValueIsObjectOfClass(g, v as usize as capi::JSValueRef, cls) {
+    if cls.is_null()
+        || !is_cell(v)
+        || !capi::JSValueIsObjectOfClass(g, v as usize as capi::JSValueRef, cls)
+    {
         return None;
     }
     let p = capi::JSObjectGetPrivate(v as usize as capi::JSObjectRef);
@@ -1075,6 +1084,7 @@ pub struct WebState {
 
     // Protected classes.
     pub event: Class,
+    pub(super) message_event_proto: std::sync::atomic::AtomicU64,
     pub custom_event: Class,
     pub event_target: Class,
     pub blob_class: capi::JSClassRef,

@@ -100,6 +100,29 @@ fn bare_cycle() {
     assert!(finalized.load(Ordering::SeqCst), "the heap was torn down");
 }
 
+#[test]
+fn a_collection_over_the_agent_heap_limit_terminates_only_its_vm() {
+    let main = Context::new();
+    on_thread(|| {
+        let c = Context::new();
+        let g = c.raw();
+        unsafe {
+            let handle = prepare(g);
+            assert!(set_heap_limit(g, 4 << 20));
+            assert!(!exceeded_heap_limit(g));
+            let _ = c
+                .eval("globalThis.held = Array.from({length: 16}, () => new ArrayBuffer(1 << 20))");
+            c.gc();
+            assert!(exceeded_heap_limit(g));
+            assert!(terminating(g));
+            destroy(g, Some(&handle)).unwrap();
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(testing::s(&main, "6 * 7"), "42");
+}
+
 /// Bytes of private memory per cycle once warm, with `threads` threads at a time doing
 /// `cycles` cycles each, one thread per cycle, while a context on this thread keeps working.
 fn growth_per_cycle(threads: usize, cycles: usize, cycle: fn()) -> Option<f64> {

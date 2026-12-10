@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(all(windows, feature = "workers"))]
         Some("run-worker") => return run_worker(args.get(2).ok_or("app container required")?, args.get(3).ok_or("worker container required")?, args.get(4).map(String::as_str)),
         Some("run-verified") => return run_verified(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?),
+        Some("probe-source-thread") => return probe_source_thread(args.get(2).ok_or("image path required")?),
         Some("reject-handles") => return reject_handles(args.get(2).ok_or("corrupt image path required")?),
         Some("run-stress") => return run_stress(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?),
         Some("run-web") => return run_web(args.get(2).ok_or("image path required")?, selected_profile(args.get(3).map(String::as_str))?, args.get(4).is_some_and(|x| x=="switch"), false),
@@ -105,6 +106,45 @@ fn selected_profile(
         _ => Err("memory profile must be default or compact".into()),
     }
 }
+fn probe_source_thread(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let identity = std::fs::read(format!("{path}.identity"))?
+        .try_into()
+        .map_err(|_| "invalid identity")?;
+    load_selected(path, identity, redjs::aot::MemoryProfile::Default, false)?;
+    let main = Context::new();
+    let policy = "(function(){try{return eval('6*7')}catch(e){return e.name}})()";
+    let main_result = main.to_rust_string(main.eval(policy)?)?;
+    println!("image realm: {main_result}");
+    if main_result != "EvalError" {
+        return Err("Supply a closed image to verify its source policy".into());
+    }
+    let thread =
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || -> Result<(), String> {
+                redjs::aot::use_no_image_on_thread();
+                let context = Context::new();
+                let result = context
+                    .eval(policy)
+                    .and_then(|v| context.to_rust_string(v))
+                    .map_err(|e| e.to_string())?;
+                unsafe {
+                    redjs::agent::destroy(context.raw(), None)
+                        .map_err(|_| "The VM is still entered")?
+                };
+                println!("image-free realm: {result}");
+                if result == "42" {
+                    Ok(())
+                } else {
+                    Err(result)
+                }
+            })?;
+    thread
+        .join()
+        .map_err(|_| "The image-free thread panicked")??;
+    Ok(())
+}
+
 fn load_selected(
     path: &str,
     identity: [u8; 16],

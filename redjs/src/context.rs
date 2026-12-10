@@ -135,6 +135,7 @@ unsafe fn mark_matches(g: *mut c_void, e: Entry) -> bool {
 pub unsafe fn register(g: *mut c_void) -> ContextId {
     let stale = table().lock().unwrap().remove(&(g as usize));
     if let Some(old) = stale {
+        let _closing = crate::trampoline::release_context(g);
         purge(Gone {
             key: g as usize,
             id: ContextId(old.id),
@@ -156,6 +157,7 @@ pub unsafe fn ensure(g: *mut c_void) -> ContextId {
         Some(e) if mark_matches(g, e) => ContextId(e.id),
         Some(e) => {
             table().lock().unwrap().remove(&(g as usize));
+            let _closing = crate::trampoline::release_context(g);
             purge(Gone {
                 key: g as usize,
                 id: ContextId(e.id),
@@ -196,6 +198,7 @@ pub fn forget(g: *mut c_void) {
 /// list, so "did we miss one?" is answered by reading one function. A module
 /// that adds an address-keyed registry adds its `forget` here.
 fn purge(gone: Gone) {
+    crate::module_loader::forget(gone);
     crate::errors::forget(gone);
     crate::web::forget(gone);
     crate::webapi::forget(gone);
@@ -278,9 +281,15 @@ mod tests {
                 0,
             );
             assert!(!mark_matches(g, e));
+            let callback = c
+                .function("replacement", 0, |_, _| crate::api::Value::int32(42).0)
+                .unwrap();
+            c.global_set("replacement", callback).unwrap();
             let second = ensure(g);
             assert_ne!(second, first);
             assert_eq!(ensure(g), second, "stable once re-marked");
+            assert_eq!(crate::ffi::redjs_web_install(g), 0);
+            assert_eq!(c.eval("replacement()").unwrap().as_number(), Some(42.0));
         }
     }
 }

@@ -243,6 +243,11 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
     } else {
         aot_global
     };
+    register_context(g);
+    g
+}
+
+pub(crate) unsafe fn register_context(g: *mut c_void) {
     if !g.is_null() {
         // Before anything is keyed by this address: if it belonged to a context
         // released earlier, that context's registrations are purged here, so
@@ -251,7 +256,6 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
         crate::errors::install_rejection(g);
         glue::rjs_gc_observe(g, 1);
     }
-    g
 }
 
 /// Releases the context. ⚠ Known issue: this Bun WebKit prebuilt fastfail-
@@ -264,6 +268,7 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
 pub unsafe extern "C" fn redjs_context_release(ctx: *mut c_void) {
     #[cfg(feature = "native-aot")]
     crate::aot::forget_context(ctx);
+    let _closing = trampoline::release_context(ctx);
     crate::context::forget(ctx);
     glue::rjs_gc_observe(ctx, 0);
     capi::JSGlobalContextRelease(ctx);
@@ -718,7 +723,7 @@ pub unsafe extern "C" fn redjs_array_length(ctx: *mut c_void, v: u64, out: *mut 
 /// Registers an MS-ABI host function `EncodedJSValue f(JSGlobalObject*,
 /// CallFrame*)` (C# `[UnmanagedCallersOnly]` static) as a JS function.
 /// Decode arguments on the C# side via the RjsLayout CallFrame offsets.
-/// Consumes one trampoline slot for the process lifetime.
+/// Holds a slot until the context is released.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_function_create(
     ctx: *mut c_void,
@@ -728,10 +733,18 @@ pub unsafe extern "C" fn redjs_function_create(
     ms_fn: *const c_void,
     out: *mut u64,
 ) -> i32 {
-    let Some(entry) = trampoline::acquire(trampoline::KIND_BARE, ms_fn, null_mut()) else {
-        return REDJS_EXHAUSTED;
-    };
-    glue::rjs_function_create(ctx, name, name_len, arity, entry, out)
+    if ms_fn.is_null() || ctx.is_null() || out.is_null() {
+        return REDJS_BAD_ARG;
+    }
+    trampoline::create(
+        ctx,
+        name,
+        name_len,
+        arity,
+        trampoline::Callback::Bare(core::mem::transmute(ms_fn)),
+        None,
+        out,
+    )
 }
 
 /// Like `redjs_function_create` but the callback also receives an opaque
@@ -746,10 +759,18 @@ pub unsafe extern "C" fn redjs_function_create_with_data(
     data: *mut c_void,
     out: *mut u64,
 ) -> i32 {
-    let Some(entry) = trampoline::acquire(trampoline::KIND_DATA, ms_fn, data) else {
-        return REDJS_EXHAUSTED;
-    };
-    glue::rjs_function_create(ctx, name, name_len, arity, entry, out)
+    if ms_fn.is_null() || ctx.is_null() || out.is_null() {
+        return REDJS_BAD_ARG;
+    }
+    trampoline::create(
+        ctx,
+        name,
+        name_len,
+        arity,
+        trampoline::Callback::Data(core::mem::transmute(ms_fn), data as usize),
+        None,
+        out,
+    )
 }
 
 /// Registers a raw JSC host function — the zero-overhead path, no trampoline

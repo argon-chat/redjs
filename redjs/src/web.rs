@@ -545,6 +545,15 @@ unsafe fn define_native(
 /// cancelAnimationFrame, setTimeout/clearTimeout/setInterval/clearInterval
 /// as NATIVE globals sharing one clock. Idempotent per context.
 pub unsafe fn install(g: *mut c_void) -> i32 {
+    install_scheduler(g, false)
+}
+
+#[crate::host_fn]
+unsafe fn isolate_now(g: *mut c_void, _cf: *mut c_void) -> u64 {
+    enc_double(context_now_ms(g).floor())
+}
+
+pub(crate) unsafe fn install_scheduler(g: *mut c_void, isolate: bool) -> i32 {
     // First: if this address last belonged to another context, its timers are
     // purged here instead of being fired into this one (crate::context).
     crate::context::ensure(g);
@@ -559,19 +568,26 @@ pub unsafe fn install(g: *mut c_void) -> i32 {
     if rc != 0 {
         return rc;
     }
-    let rc = define_native(g, perf, "now", 0, perf_now as *const c_void);
+    let now = if isolate {
+        isolate_now as *const c_void
+    } else {
+        perf_now as *const c_void
+    };
+    let rc = define_native(g, perf, "now", 0, now);
     if rc != 0 {
         return rc;
     }
-    let atom = glue::rjs_atom8(g, "timeOrigin".as_ptr(), "timeOrigin".len());
-    glue::rjs_define(
-        g,
-        perf,
-        atom,
-        enc_double(clock().epoch_origin_ms + origin_offset_ms(g)),
-        0,
-    );
-    glue::rjs_atom_free(g, atom);
+    if !isolate {
+        let atom = glue::rjs_atom8(g, "timeOrigin".as_ptr(), "timeOrigin".len());
+        glue::rjs_define(
+            g,
+            perf,
+            atom,
+            enc_double(clock().epoch_origin_ms + origin_offset_ms(g)),
+            0,
+        );
+        glue::rjs_atom_free(g, atom);
+    }
     let atom = glue::rjs_atom8(g, "performance".as_ptr(), "performance".len());
     let rc = glue::rjs_define(g, global, atom, perf, 0);
     glue::rjs_atom_free(g, atom);
@@ -579,20 +595,25 @@ pub unsafe fn install(g: *mut c_void) -> i32 {
         return rc;
     }
 
-    let fns: [(&str, u32, *const c_void); 11] = [
-        ("requestAnimationFrame", 1, raf_request as *const c_void),
-        ("cancelAnimationFrame", 1, raf_cancel as *const c_void),
+    let timers = [
         ("setTimeout", 2, timer_set_timeout as *const c_void),
         ("setInterval", 2, timer_set_interval as *const c_void),
         ("clearTimeout", 1, timer_clear as *const c_void),
         ("clearInterval", 1, timer_clear as *const c_void),
+        ("queueMicrotask", 1, queue_microtask as *const c_void),
+    ];
+    let window = [
+        ("requestAnimationFrame", 1, raf_request as *const c_void),
+        ("cancelAnimationFrame", 1, raf_cancel as *const c_void),
         ("setImmediate", 1, immediate_set as *const c_void),
         ("clearImmediate", 1, timer_clear as *const c_void),
-        ("queueMicrotask", 1, queue_microtask as *const c_void),
         ("requestIdleCallback", 1, idle_request as *const c_void),
         ("cancelIdleCallback", 1, idle_cancel as *const c_void),
     ];
-    for (name, arity, f) in fns {
+    for (name, arity, f) in timers
+        .into_iter()
+        .chain(window.into_iter().filter(|_| !isolate))
+    {
         let rc = define_native(g, global, name, arity, f);
         if rc != 0 {
             return rc;
@@ -736,7 +757,7 @@ pub fn wake(id: crate::context::ContextId) {
 
 /// Context `id` waits on its own waker, and nothing the embedder pumps needs waking for it.
 #[cfg(feature = "workers")]
-pub(crate) fn set_own_loop(id: crate::context::ContextId) -> std::sync::Arc<Waker> {
+pub fn set_own_loop(id: crate::context::ContextId) -> std::sync::Arc<Waker> {
     let w = waker(id);
     w.own_loop.store(true, Ordering::Relaxed);
     w
@@ -801,7 +822,7 @@ thread_local! {
 /// The budget of the pumps this thread runs, in place of the process-wide one. A worker's thread
 /// sets 0: its own loop waits on the waker.
 #[cfg(feature = "workers")]
-pub(crate) fn set_thread_pump_budget_us(us: Option<u32>) {
+pub fn set_thread_pump_budget_us(us: Option<u32>) {
     THREAD_BUDGET_US.with(|b| b.set(us));
 }
 

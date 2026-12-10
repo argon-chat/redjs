@@ -111,7 +111,7 @@ const ENGINE_IMPORTERS: &[&str] = &[
 ];
 
 /// Number of pre-compiled host-function trampolines. Each registered C# host
-/// function consumes one slot for the lifetime of the process.
+/// function consumes one slot for the lifetime of its context.
 const TRAMPOLINE_COUNT: usize = 2048;
 
 fn main() {
@@ -181,6 +181,10 @@ fn main() {
     let no_jit = env::var_os("CARGO_FEATURE_NO_JIT").map(|_| no_jit_archive(platform, &pins));
     println!("cargo:webkit_dir={}", webkit.display());
     let mimalloc = fetch::mimalloc(&manifest, &pins);
+    println!(
+        "cargo:mimalloc_header={}",
+        mimalloc.join("include/mimalloc.h").display()
+    );
 
     // --- C++ glue against WebKit internal headers -------------------------
     // Flags mirror how the prebuilt itself was produced (proven in

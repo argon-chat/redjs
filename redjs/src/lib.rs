@@ -36,6 +36,7 @@ pub mod errors;
 pub mod ffi;
 pub mod glue;
 pub mod icu;
+pub mod module_loader;
 pub mod profiling;
 pub mod trampoline;
 pub mod web;
