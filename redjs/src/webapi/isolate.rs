@@ -3,15 +3,16 @@
 use super::util::*;
 use crate::glue;
 use core::ffi::c_void;
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub type ErrorHandler = unsafe fn(*mut c_void, u64);
 thread_local! {
-    static ERRORS: Cell<Option<(usize, ErrorHandler)>> = const { Cell::new(None) };
+    static ERRORS: RefCell<HashMap<usize, ErrorHandler>> = RefCell::new(HashMap::new());
 }
 
 pub(crate) unsafe fn report(g: *mut c_void, error: u64) -> bool {
-    if let Some((_, handler)) = ERRORS.get().filter(|(owner, _)| *owner == g as usize) {
+    if let Some(handler) = ERRORS.with(|errors| errors.borrow().get(&(g as usize)).copied()) {
         handler(g, error);
         return true;
     }
@@ -19,9 +20,7 @@ pub(crate) unsafe fn report(g: *mut c_void, error: u64) -> bool {
 }
 
 pub(crate) fn forget(gone: crate::context::Gone) {
-    if ERRORS.get().is_some_and(|(owner, _)| owner == gone.key) {
-        ERRORS.set(None);
-    }
+    ERRORS.with(|errors| errors.borrow_mut().remove(&gone.key));
 }
 
 pub struct ScopeSpec<'a> {
@@ -104,7 +103,9 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
     }
     super::bootstrap::install_console(g, Some(spec.print))
         .map_err(|_| "The isolate console could not be installed")?;
-    ERRORS.set(spec.on_error.map(|handler| (g as usize, handler)));
+    if let Some(handler) = spec.on_error {
+        ERRORS.with(|errors| errors.borrow_mut().insert(g as usize, handler));
+    }
     Ok(())
 }
 
@@ -140,6 +141,34 @@ mod tests {
             post_message: noop,
             close: noop,
             on_error: None,
+        }
+    }
+
+    #[test]
+    fn error_handlers_belong_to_each_context_and_leave_no_pending_exception() {
+        unsafe fn throws(g: *mut c_void, _: u64) {
+            define(g, crate::glue::rjs_global(g), "reported", TRUE, 0);
+            throw_type_error(g, "from the handler");
+        }
+        let first = Context::new();
+        let other = Context::new();
+        unsafe {
+            install_isolate(
+                first.raw(),
+                &ScopeSpec {
+                    on_error: Some(throws),
+                    ..spec(false)
+                },
+            )
+            .unwrap();
+            install_isolate(other.raw(), &spec(false)).unwrap();
+            assert!(!report(other.raw(), UNDEF));
+            crate::agent::destroy(other.raw(), None).unwrap();
+            first.eval("Promise.reject('from the guest')").unwrap();
+            first.drain_microtasks();
+            assert_eq!(glue::rjs_exception_pending(first.raw(), &mut 0), 0);
+            ok(&first, "globalThis.reported === true");
+            crate::agent::destroy(first.raw(), None).unwrap();
         }
     }
 
