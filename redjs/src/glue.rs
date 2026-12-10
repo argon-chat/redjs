@@ -265,6 +265,7 @@ extern "C" {
     pub fn rjs_heap_stats(g: *mut c_void, out: *mut RjsHeapStats);
     /// rjs_heap_stats without the global object count; cheap enough to poll.
     pub fn rjs_heap_usage(g: *mut c_void, out: *mut RjsHeapUsage);
+    pub fn rjs_release_field_atoms(g: *mut c_void);
     /// Starts (`on` = 1) or stops counting the collections of `g`'s VM.
     pub fn rjs_gc_observe(g: *mut c_void, on: i32);
     pub fn rjs_gc_stats(g: *mut c_void, out: *mut RjsGcStats);

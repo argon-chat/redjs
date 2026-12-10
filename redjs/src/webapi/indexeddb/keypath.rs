@@ -31,7 +31,9 @@ pub unsafe fn from_js(g: *mut c_void, v: u64) -> Result<KeyPath, ()> {
     if is_cell(v) && glue::rjs_kind(g, v) >= 8 {
         let it_atom = glue::rjs_atom_wellknown(g, 0);
         let mut method = UNDEF;
-        if glue::rjs_get(g, v, it_atom, &mut method) != 0 {
+        let status = glue::rjs_get(g, v, it_atom, &mut method);
+        glue::rjs_atom_free(g, it_atom);
+        if status != 0 {
             glue::rjs_throw(g, method);
             return Err(());
         }

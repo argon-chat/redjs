@@ -304,11 +304,14 @@ pub unsafe fn atom_priv(g: *mut c_void, name: &str) -> *mut c_void {
 
 /// A private atom owned by the web context.
 pub unsafe fn context_private_key(g: *mut c_void, name: &str) -> *mut c_void {
-    let atom = atom_priv(g, name);
+    own_atom(g, atom_priv(g, name))
+}
+
+pub(super) unsafe fn own_atom(g: *mut c_void, atom: *mut c_void) -> *mut c_void {
     shared()
         .lock()
         .unwrap()
-        .private
+        .owned
         .entry(g as usize)
         .or_default()
         .push(atom as usize);
@@ -332,15 +335,15 @@ pub(super) unsafe fn own_host_class(g: *mut c_void, class: capi::JSClassRef) -> 
 
 pub(crate) unsafe fn release_handles(g: *mut c_void) {
     let key = g as usize;
-    let (names, private, classes) = {
+    let (names, owned, classes) = {
         let mut registry = shared().lock().unwrap();
         (
             registry.names.remove(&key).unwrap_or_default(),
-            registry.private.remove(&key).unwrap_or_default(),
+            registry.owned.remove(&key).unwrap_or_default(),
             registry.classes.remove(&key).unwrap_or_default(),
         )
     };
-    for atom in names.into_values().chain(private) {
+    for atom in names.into_values().chain(owned) {
         glue::rjs_atom_free(g, atom as _);
     }
     for class in classes {
@@ -408,7 +411,7 @@ impl std::ops::Deref for AtomKeys {
 
 #[derive(Default)]
 struct Shared {
-    private: FastMap<usize, Vec<usize>>,
+    owned: FastMap<usize, Vec<usize>>,
     classes: FastMap<usize, Vec<usize>>,
     names: FastMap<usize, Names>,
     lists: FastMap<ListKey, AtomKeys>,
@@ -1218,7 +1221,7 @@ pub(crate) fn forget_state(gone: crate::context::Gone) {
     // The atoms are left alone: their VM may already be gone.
     let mut sh = shared().lock().unwrap();
     sh.names.remove(&gone.key);
-    sh.private.remove(&gone.key);
+    sh.owned.remove(&gone.key);
     if let Some(classes) = sh.classes.remove(&gone.key) {
         for class in classes {
             unsafe { capi::JSClassRelease(class as _) };

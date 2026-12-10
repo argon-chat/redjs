@@ -364,6 +364,7 @@ unsafe fn iterate(g: *mut c_void, cf: *mut c_void, what: u8, who: &str) -> u64 {
     }
     let a = glue::rjs_atom_iterator(g);
     let f = get_a(g, arr, a);
+    glue::rjs_atom_free(g, a);
     match call(g, f, arr, &[]) {
         Ok(it) => it,
         Err(_) => UNDEF,
@@ -413,6 +414,7 @@ pub unsafe fn install(g: *mut c_void) {
     let a = glue::rjs_atom_iterator(g);
     let f = make_fn(g, "[Symbol.iterator]", 0, h_entries);
     glue::rjs_define(g, class.proto, a, f, 2);
+    glue::rjs_atom_free(g, a);
 
     let boxed: Arc<HeadersClass> = Arc::new(HeadersClass { cls, class });
     registry().lock().unwrap().insert(g as usize, boxed);

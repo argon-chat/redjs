@@ -683,7 +683,7 @@ pub unsafe fn install(g: *mut c_void) {
         a_value: key(g, "value"),
         a_next: key(g, "next"),
         a_transfer: key(g, "transfer"),
-        a_iterator: glue::rjs_atom_wellknown(g, 0),
+        a_iterator: own_atom(g, glue::rjs_atom_wellknown(g, 0)),
     };
     registry().lock().unwrap().insert(g as usize, Arc::new(it));
 

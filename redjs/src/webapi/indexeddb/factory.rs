@@ -801,13 +801,9 @@ pub(super) unsafe fn install_classes(g: *mut c_void, ev_proto: u64, et_proto: u6
     // `@@iterator` = %Array.prototype.values% (Array.from / for…of work).
     let array_proto = get(g, get(g, global, "Array"), "prototype");
     let values = get(g, array_proto, "values");
-    glue::rjs_define(
-        g,
-        string_list.proto,
-        glue::rjs_atom_wellknown(g, 0),
-        values,
-        2,
-    );
+    let iterator = glue::rjs_atom_wellknown(g, 0);
+    glue::rjs_define(g, string_list.proto, iterator, values, 2);
+    glue::rjs_atom_free(g, iterator);
 
     let storage_manager = class(
         g,

@@ -269,6 +269,7 @@ pub unsafe extern "C" fn redjs_context_release(ctx: *mut c_void) {
     #[cfg(feature = "native-aot")]
     crate::aot::forget_context(ctx);
     let _closing = trampoline::release_context(ctx);
+    glue::rjs_release_field_atoms(ctx);
     crate::context::release_live(ctx);
     glue::rjs_gc_observe(ctx, 0);
     capi::JSGlobalContextRelease(ctx);
