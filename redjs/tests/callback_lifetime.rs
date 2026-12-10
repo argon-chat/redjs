@@ -17,6 +17,19 @@ fn destroying_contexts_returns_their_callback_slots_and_captures() {
         .function("live", 0, |_, _| redjs::api::Value::int32(7).0)
         .unwrap();
     main.global_set("live", survivor).unwrap();
+    let raw = main.raw() as usize;
+    let message = agent::spawn("callback-affinity-test".into(), move || {
+        // SAFETY: the owner is waiting and the C API serializes VM entry.
+        let other = unsafe { Context::from_raw(raw as _) };
+        let rejected = other
+            .eval("try { live(); 'called' } catch (e) { e.message }")
+            .unwrap();
+        other.to_rust_string(rejected).unwrap()
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    assert!(message.contains("registering thread"), "{message}");
     let entry = std::thread::spawn(|| {
         trampoline::acquire_closure(|_, _| redjs::api::Value::int32(23).0).unwrap() as usize
     })

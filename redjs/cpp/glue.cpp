@@ -655,8 +655,11 @@ void reportForContext(JSGlobalObject* global, Exception* exception)
     static_cast<const ModuleMethods*>(global->globalObjectMethodTable())->report(global, JSValue::encode(exception->value()));
 }
 
-Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool)
+Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool useImportMap)
 {
+    // JSC revisits the already-fetched top-level key when it links a source-only graph.
+    if (!useImportMap && name.isString())
+        return name.toPropertyKey(global);
     auto* hooks = static_cast<const ModuleMethods*>(global->globalObjectMethodTable());
     auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer)));
     return result.isString() ? result.toPropertyKey(global) : Identifier();

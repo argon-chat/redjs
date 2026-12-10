@@ -36,7 +36,7 @@ pub fn context(loader: Rc<dyn ModuleLoader>) -> Result<Context, &'static str> {
             if crate::aot::is_active() {
                 return Err("Create the source VM on a fresh thread");
             }
-            crate::aot::use_no_image_on_thread();
+            crate::agent::select_source_realm();
         }
         glue::init(std::ptr::null());
         let g = glue::rjs_create_loader_context(
@@ -206,6 +206,11 @@ mod tests {
             c.drain_microtasks();
             let (status, value) = c.promise_info(promise).unwrap();
             assert_eq!(status, 1, "{:?}", c.to_rust_string(value));
+            assert_eq!(value.as_number(), Some(expected));
+            let promise = c.eval("import('./dep').then(m => m.value)").unwrap();
+            c.drain_microtasks();
+            let (status, value) = c.promise_info(promise).unwrap();
+            assert_eq!(status, 1);
             assert_eq!(value.as_number(), Some(expected));
             unsafe { crate::agent::destroy(c.raw(), None).unwrap() };
         }
