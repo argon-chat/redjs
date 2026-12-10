@@ -639,7 +639,7 @@ extern "C" int32_t rjs_eval8(void* g, const char* src, size_t len, const char* u
 }
 
 namespace {
-using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t);
+using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t, bool);
 using FetchModule = void (*)(void*, uint64_t, uint64_t, uint64_t);
 using ModuleMeta = void (*)(void*, uint64_t, uint64_t);
 using ReportException = void (*)(void*, uint64_t);
@@ -657,11 +657,8 @@ void reportForContext(JSGlobalObject* global, Exception* exception)
 
 Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool useImportMap)
 {
-    // JSC revisits the already-fetched top-level key when it links a source-only graph.
-    if (!useImportMap && name.isString())
-        return name.toPropertyKey(global);
     auto* hooks = static_cast<const ModuleMethods*>(global->globalObjectMethodTable());
-    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer)));
+    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer), useImportMap));
     return result.isString() ? result.toPropertyKey(global) : Identifier();
 }
 

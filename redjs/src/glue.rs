@@ -324,7 +324,7 @@ extern "C" {
         out: *mut u64,
     ) -> i32;
     pub fn rjs_create_loader_context(
-        resolve: unsafe extern "C" fn(*mut c_void, u64, u64) -> u64,
+        resolve: unsafe extern "C" fn(*mut c_void, u64, u64, bool) -> u64,
         fetch: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
         meta: unsafe extern "C" fn(*mut c_void, u64, u64),
         report: unsafe extern "C" fn(*mut c_void, u64),

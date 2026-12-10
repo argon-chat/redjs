@@ -18,36 +18,6 @@ pub fn spawn<T: Send + 'static>(
         .spawn(run)
 }
 
-/// Selects the source-only realm for a new VM on this thread.
-pub fn select_source_realm() {
-    #[cfg(feature = "native-aot")]
-    crate::aot::use_no_image_on_thread();
-}
-
-/// Whether a new dedicated VM can evaluate source with this host's active image policy.
-pub fn source_realm_available() -> bool {
-    if cfg!(feature = "no-interpreter") {
-        return false;
-    }
-    #[cfg(feature = "native-aot")]
-    if crate::aot::is_active() {
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        return *AVAILABLE.get_or_init(|| {
-            spawn("redjs-source-policy".into(), || {
-                select_source_realm();
-                let c = crate::api::Context::new();
-                let allowed = c.eval("eval('6*7')").ok().and_then(|v| v.as_number()) == Some(42.0);
-                // SAFETY: this fresh thread owns the VM and has left its last JS call.
-                unsafe { destroy(c.raw(), None) }.is_ok() && allowed
-            })
-            .ok()
-            .and_then(|t| t.join().ok())
-            .unwrap_or(false)
-        });
-    }
-    true
-}
-
 /// Pumps a dedicated VM until its owner stops it. The hook brackets execution and excludes waits.
 ///
 /// # Safety
