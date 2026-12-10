@@ -149,6 +149,7 @@ extern "C" {
     );
     pub fn rjs_set_options(options: *const c_char) -> i32;
     pub fn rjs_global(g: *mut c_void) -> u64;
+    pub fn rjs_global_this(g: *mut c_void) -> u64;
     pub fn rjs_global_reset_prototype(g: *mut c_void, prototype: u64) -> i32;
     pub fn rjs_lock(g: *mut c_void);
     pub fn rjs_unlock(g: *mut c_void);
@@ -282,6 +283,9 @@ extern "C" {
     pub fn rjs_agent_prepare(g: *mut c_void) -> *mut c_void;
     pub fn rjs_agent_request_termination(vm: *mut c_void);
     pub fn rjs_agent_terminating(g: *mut c_void) -> i32;
+    pub fn rjs_agent_set_heap_limit(g: *mut c_void, bytes: u64) -> i32;
+    pub fn rjs_source_features() -> u32;
+    pub fn rjs_agent_exceeded_heap_limit(g: *mut c_void) -> i32;
     pub fn rjs_is_termination(g: *mut c_void, v: u64) -> i32;
     pub fn rjs_agent_forbid_execution(g: *mut c_void) -> i32;
     pub fn rjs_agent_destroy(g: *mut c_void) -> i32;
@@ -312,6 +316,27 @@ extern "C" {
     ) -> i32;
     pub fn rjs_forget_module(g: *mut c_void, url: *const u8, url_len: usize);
     pub fn rjs_import_module(g: *mut c_void, url: *const u8, url_len: usize, out: *mut u64) -> i32;
+    pub fn rjs_load_module(g: *mut c_void, url: *const u8, url_len: usize, out: *mut u64) -> i32;
+    pub fn rjs_module_namespace(
+        g: *mut c_void,
+        url: *const u8,
+        url_len: usize,
+        out: *mut u64,
+    ) -> i32;
+    pub fn rjs_create_loader_context(
+        resolve: unsafe extern "C" fn(*mut c_void, u64, u64) -> u64,
+        fetch: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
+        meta: unsafe extern "C" fn(*mut c_void, u64, u64),
+        report: unsafe extern "C" fn(*mut c_void, u64),
+    ) -> *mut c_void;
+    pub fn rjs_resolve_module_source(
+        g: *mut c_void,
+        promise: u64,
+        text: *const u8,
+        len: usize,
+        url: *const u8,
+        url_len: usize,
+    );
     pub fn rjs_provide_module(
         g: *mut c_void,
         src: *const u8,
@@ -372,6 +397,7 @@ extern "C" {
     pub fn rjs_get_index(g: *mut c_void, base: u64, index: u32, out: *mut u64) -> i32;
     pub fn rjs_set_index(g: *mut c_void, obj: u64, index: u32, val: u64) -> i32;
     pub fn rjs_has(g: *mut c_void, obj: u64, atom: *mut c_void) -> i32;
+    pub fn rjs_hide_shared_buffer_constructor(g: *mut c_void) -> i32;
     pub fn rjs_delete(g: *mut c_void, obj: u64, atom: *mut c_void) -> i32;
 
     pub fn rjs_object_create(g: *mut c_void, proto: u64, out: *mut u64) -> i32;

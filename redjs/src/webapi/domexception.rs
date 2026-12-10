@@ -495,6 +495,10 @@ unsafe fn attribute(g: *mut c_void, proto: u64, name: &str, f: HostFn) {
 }
 
 pub unsafe fn install(g: *mut c_void) {
+    install_profile(g, false)
+}
+
+pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
     let s_dom = atom_priv(g, "redjs#domexception");
     let global = glue::rjs_global(g);
     let error_proto = get(g, get(g, global, "Error"), "prototype");
@@ -520,7 +524,12 @@ pub unsafe fn install(g: *mut c_void) {
         define(g, dom.proto, name, enc_i32(*value as i32), 1 | 4);
     }
 
-    let quota = define_class(
+    let quota_class = if isolate {
+        define_class_unpublished
+    } else {
+        define_class
+    };
+    let quota = quota_class(
         g,
         &ClassSpec {
             name: "QuotaExceededError",

@@ -198,6 +198,7 @@ pub fn forget(g: *mut c_void) {
 /// list, so "did we miss one?" is answered by reading one function. A module
 /// that adds an address-keyed registry adds its `forget` here.
 fn purge(gone: Gone) {
+    crate::module_loader::forget(gone);
     crate::errors::forget(gone);
     crate::web::forget(gone);
     crate::webapi::forget(gone);

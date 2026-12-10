@@ -85,6 +85,8 @@ pub mod image;
 #[cfg(feature = "indexeddb")]
 pub mod indexeddb;
 mod interface_tags;
+#[cfg(feature = "workers")]
+pub mod isolate;
 #[cfg(feature = "audio")]
 pub mod mediadevices;
 #[cfg(feature = "audio")]
@@ -121,7 +123,7 @@ pub mod xmlser;
 
 use core::ffi::c_void;
 
-pub use bootstrap::{set_console_hook, set_console_hook_active};
+pub use bootstrap::{console_hook, set_console_hook, set_console_hook_active};
 
 use util::*;
 
@@ -243,6 +245,8 @@ unsafe fn print(g: *mut c_void, cf: *mut c_void) -> u64 {
 /// from nothing instead of being mistaken for an already-installed one. Nothing
 /// here touches JS — the heap these entries pointed into no longer exists.
 pub(crate) fn forget(gone: crate::context::Gone) {
+    #[cfg(feature = "workers")]
+    isolate::forget(gone);
     util::forget_state(gone);
     worker_scopes().lock().unwrap().remove(&gone.key);
     #[cfg(feature = "workers")]
@@ -346,40 +350,7 @@ const WINDOW_ONLY: &[&str] = &[
     "TouchList",
 ];
 
-unsafe fn install_profile(
-    g: *mut c_void,
-    scripts_root: &str,
-    assets_root: &str,
-    worker: bool,
-) -> i32 {
-    // Before the idempotence check: a recycled address whose old registrations
-    // were never released is detected here, purged, and installed afresh.
-    crate::context::ensure(g);
-    if has_state(g) {
-        return 0; // idempotent
-    }
-    // Refuse an out-of-order/invalid clock before publishing partial WebState.
-    // Native Performance reuses the scheduling singleton rather than fabricating one.
-    if !crate::web::has_scheduler(g) || !performance::clock_installed(g) {
-        return 2;
-    }
-    fsutil::set_roots(g, scripts_root, assets_root);
-
-    // Native console fallback for the bootstrap.
-    {
-        let n16: Vec<u16> = "__rjs_print".encode_utf16().collect();
-        let mut f = UNDEF;
-        crate::glue::rjs_function_create(
-            g,
-            n16.as_ptr(),
-            n16.len(),
-            2,
-            print as *const c_void,
-            &mut f,
-        );
-        define(g, crate::glue::rjs_global(g), "__rjs_print", f, 2);
-    }
-
+unsafe fn initial_state(g: *mut c_void) -> *mut WebState {
     // Private-name internal slots + hot atoms.
     let s_performance = atom_priv(g, "redjs#performance");
     let s_response_body = atom_priv(g, "redjs#responseBody");
@@ -441,6 +412,7 @@ unsafe fn install_profile(
                 ctor: UNDEF,
                 proto: UNDEF,
             },
+            message_event_proto: std::sync::atomic::AtomicU64::new(UNDEF),
             event_target: Class {
                 ctor: UNDEF,
                 proto: UNDEF,
@@ -481,7 +453,44 @@ unsafe fn install_profile(
             json_parse,
         },
     );
-    let st_mut = st as *const WebState as *mut WebState;
+    st as *const WebState as *mut WebState
+}
+
+unsafe fn install_profile(
+    g: *mut c_void,
+    scripts_root: &str,
+    assets_root: &str,
+    worker: bool,
+) -> i32 {
+    // Before the idempotence check: a recycled address whose old registrations
+    // were never released is detected here, purged, and installed afresh.
+    crate::context::ensure(g);
+    if has_state(g) {
+        return 0; // idempotent
+    }
+    // Refuse an out-of-order/invalid clock before publishing partial WebState.
+    // Native Performance reuses the scheduling singleton rather than fabricating one.
+    if !crate::web::has_scheduler(g) || !performance::clock_installed(g) {
+        return 2;
+    }
+    fsutil::set_roots(g, scripts_root, assets_root);
+
+    // Native console fallback for the bootstrap.
+    {
+        let n16: Vec<u16> = "__rjs_print".encode_utf16().collect();
+        let mut f = UNDEF;
+        crate::glue::rjs_function_create(
+            g,
+            n16.as_ptr(),
+            n16.len(),
+            2,
+            print as *const c_void,
+            &mut f,
+        );
+        define(g, crate::glue::rjs_global(g), "__rjs_print", f, 2);
+    }
+
+    let st_mut = initial_state(g);
 
     let (event, custom_event, event_target) = events::install(g);
     let ev_proto = event.proto;
@@ -644,7 +653,7 @@ unsafe fn install_profile(
         return 0;
     }
     #[cfg(not(feature = "canvas"))]
-    if crate::glue::rjs_kind(g, get(g, st.global_proxy, "OffscreenCanvas")) != 9 {
+    if crate::glue::rjs_kind(g, get(g, (*st_mut).global_proxy, "OffscreenCanvas")) != 9 {
         let url = "redjs/bootstrap.js";
         let mut out = UNDEF;
         if crate::glue::rjs_eval8(

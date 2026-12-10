@@ -8,6 +8,48 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::glue;
 
+pub fn spawn<T: Send + 'static>(
+    name: String,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new()
+        .name(name.replace('\0', ""))
+        .stack_size(8 << 20)
+        .spawn(run)
+}
+
+/// Pumps a dedicated VM until its owner stops it. The hook brackets execution and excludes waits.
+///
+/// # Safety
+/// The caller owns the live context on this thread.
+#[cfg(feature = "workers")]
+pub unsafe fn run_loop(
+    g: *mut c_void,
+    waker: &crate::web::Waker,
+    max_wait_ms: f64,
+    done: impl Fn() -> bool,
+    running: impl Fn(bool),
+) {
+    use crate::web;
+    let flags = web::PUMP_TIMERS | web::PUMP_MICROTASKS | web::PUMP_CHECKPOINT_PER_TASK;
+    while !done() && !terminating(g) {
+        running(true);
+        glue::rjs_lock(g);
+        web::pump(g, flags, core::ptr::null_mut());
+        glue::rjs_unlock(g);
+        running(false);
+        if done() || terminating(g) || crate::webapi::messaging::has_tasks(g) {
+            continue;
+        }
+        let wait = web::next_work_ms(g).map_or(max_wait_ms, |at| {
+            (at - web::now_ms()).clamp(0.0, max_wait_ms)
+        });
+        if wait > 0.0 {
+            waker.wait(std::time::Duration::from_secs_f64(wait / 1000.0));
+        }
+    }
+}
+
 /// Stops an agent's script from any thread. Inert once the agent is destroyed.
 #[derive(Clone)]
 pub struct TerminationHandle(Arc<Mutex<Option<usize>>>);
@@ -70,6 +112,22 @@ pub unsafe fn prepare(g: *mut c_void) -> TerminationHandle {
 /// `g` is a live context of this thread.
 pub unsafe fn terminating(g: *mut c_void) -> bool {
     glue::rjs_agent_terminating(g) != 0
+}
+
+/// Requests termination after a collection exceeds the live heap budget. Zero disables the limit.
+///
+/// # Safety
+/// `g` belongs to this thread and has been prepared as an agent.
+pub unsafe fn set_heap_limit(g: *mut c_void, bytes: u64) -> bool {
+    glue::rjs_agent_set_heap_limit(g, bytes) == 0
+}
+
+/// Whether a collection exceeded this agent's heap budget.
+///
+/// # Safety
+/// `g` is a live agent belonging to this thread.
+pub unsafe fn exceeded_heap_limit(g: *mut c_void) -> bool {
+    glue::rjs_agent_exceeded_heap_limit(g) != 0
 }
 
 /// `exception` (an eval's or a call's) is a termination: the agent exits, nothing is reported.

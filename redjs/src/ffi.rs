@@ -243,6 +243,11 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
     } else {
         aot_global
     };
+    register_context(g);
+    g
+}
+
+pub(crate) unsafe fn register_context(g: *mut c_void) {
     if !g.is_null() {
         // Before anything is keyed by this address: if it belonged to a context
         // released earlier, that context's registrations are purged here, so
@@ -251,7 +256,6 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
         crate::errors::install_rejection(g);
         glue::rjs_gc_observe(g, 1);
     }
-    g
 }
 
 /// Releases the context. ⚠ Known issue: this Bun WebKit prebuilt fastfail-

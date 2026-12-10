@@ -94,6 +94,10 @@ pub(crate) unsafe fn report(g: *mut c_void, exc: u64, kind: ErrKind) {
     if glue::rjs_is_termination(g, exc) != 0 {
         return;
     }
+    #[cfg(feature = "workers")]
+    if crate::webapi::isolate::report(g, exc) {
+        return;
+    }
     match kind {
         ErrKind::PumpCallback | ErrKind::Listener | ErrKind::Worker => {
             crate::webapi::report_error::report_exception(g, exc, kind)
@@ -210,6 +214,10 @@ unsafe fn read_string(g: *mut c_void, v: u64) -> String {
 #[crate::host_fn]
 unsafe fn on_unhandled_rejection(g: *mut c_void, cf: *mut c_void) -> u64 {
     let args = crate::api::HostArgs::new(cf);
+    #[cfg(feature = "workers")]
+    if crate::webapi::isolate::report(g, args.arg(1).0) {
+        return crate::api::Value::undefined().0;
+    }
     crate::webapi::report_error::report_rejection(g, args.arg(0).0, args.arg(1).0);
     // Belt and braces: whatever happened above, JSC must not resume with an
     // exception we planted. Everything on the path clears already; this makes

@@ -1079,6 +1079,10 @@ unsafe fn event_target_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn install(g: *mut c_void) -> (Class, Class, Class) {
+    install_profile(g, false)
+}
+
+pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) -> (Class, Class, Class) {
     let event = define_class(
         g,
         &ClassSpec {
@@ -1123,7 +1127,12 @@ pub unsafe fn install(g: *mut c_void) -> (Class, Class, Class) {
         define(g, event.proto, name, enc_i32(v), 1 | 4);
     }
 
-    let custom_event = define_class(
+    let custom_class = if isolate {
+        define_class_unpublished
+    } else {
+        define_class
+    };
+    let custom_event = custom_class(
         g,
         &ClassSpec {
             name: "CustomEvent",

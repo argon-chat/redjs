@@ -181,6 +181,10 @@ fn main() {
     let no_jit = env::var_os("CARGO_FEATURE_NO_JIT").map(|_| no_jit_archive(platform, &pins));
     println!("cargo:webkit_dir={}", webkit.display());
     let mimalloc = fetch::mimalloc(&manifest, &pins);
+    println!(
+        "cargo:mimalloc_header={}",
+        mimalloc.join("include/mimalloc.h").display()
+    );
 
     // --- C++ glue against WebKit internal headers -------------------------
     // Flags mirror how the prebuilt itself was produced (proven in

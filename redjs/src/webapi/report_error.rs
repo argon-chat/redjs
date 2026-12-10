@@ -197,7 +197,7 @@ unsafe fn new_error_event(
 
 /// A trusted, cancelable `error` ErrorEvent.
 #[cfg(feature = "workers")]
-pub(crate) unsafe fn error_event(
+pub unsafe fn error_event(
     g: *mut c_void,
     message: &str,
     filename: &str,

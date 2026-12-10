@@ -409,13 +409,16 @@ unsafe fn bc_close(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 // ---- install --------------------------------------------------------------------
 
-pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let s_plat = atom_priv(g, "redjs#platform");
-
+pub(super) unsafe fn install_base64(g: *mut c_void) {
     let global = glue::rjs_global(g);
     define(g, global, "atob", make_fn(g, "atob", 1, js_atob), 2);
     define(g, global, "btoa", make_fn(g, "btoa", 1, js_btoa), 2);
+}
 
+pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
+    let s_plat = atom_priv(g, "redjs#platform");
+
+    install_base64(g);
     let imagedata = define_class(
         g,
         &ClassSpec {

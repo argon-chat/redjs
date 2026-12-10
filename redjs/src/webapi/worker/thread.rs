@@ -4,7 +4,6 @@
 use core::ffi::c_void;
 use std::cell::Cell;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::super::fsutil;
 use super::super::messaging::{self, PortCore};
@@ -12,8 +11,6 @@ use super::scope::{self, Scope};
 use super::{ScriptKind, ScriptRequest, Shared};
 use crate::context::ContextId;
 use crate::glue;
-
-const STACK: usize = 8 << 20;
 
 /// Waits at most this long between checks for a termination.
 const MAX_WAIT_MS: f64 = 1000.0;
@@ -36,11 +33,7 @@ pub(super) fn spawn(start: Start) -> bool {
     }
     // A thread's name cannot hold a NUL; a worker's can.
     let name = format!("redjs-worker:{}", start.shared.label().replace('\0', ""));
-    std::thread::Builder::new()
-        .name(name)
-        .stack_size(STACK)
-        .spawn(move || run(start))
-        .is_ok()
+    crate::agent::spawn(name, move || run(start)).is_ok()
 }
 
 /// However the thread ends, a panic included, the worker lets go of its thread slot, its entry in
@@ -271,27 +264,10 @@ fn url_for_message(url: &::url::Url) -> String {
 }
 
 unsafe fn event_loop(g: *mut c_void, shared: &Shared, waker: &crate::web::Waker) {
-    let done = || shared.stopped() || crate::agent::terminating(g) || scope::closing(g);
+    let done = || shared.stopped() || scope::closing(g);
     #[cfg(test)]
     let max_wait = super::tests::max_wait_ms(shared.info.parent).unwrap_or(MAX_WAIT_MS);
     #[cfg(not(test))]
     let max_wait = MAX_WAIT_MS;
-    let flags = crate::web::PUMP_TIMERS
-        | crate::web::PUMP_MICROTASKS
-        | crate::web::PUMP_CHECKPOINT_PER_TASK;
-    while !done() {
-        glue::rjs_lock(g);
-        crate::web::pump(g, flags, core::ptr::null_mut());
-        glue::rjs_unlock(g);
-        if done() || messaging::has_tasks(g) {
-            continue;
-        }
-        let wait = match crate::web::next_work_ms(g) {
-            Some(at) => (at - crate::web::now_ms()).clamp(0.0, max_wait),
-            None => max_wait,
-        };
-        if wait > 0.0 {
-            waker.wait(Duration::from_secs_f64(wait / 1000.0));
-        }
-    }
+    crate::agent::run_loop(g, waker, max_wait, done, |_| {});
 }

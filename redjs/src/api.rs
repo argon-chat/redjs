@@ -270,6 +270,21 @@ impl Context {
         check(status, out)
     }
 
+    /// Loads and evaluates the module without resolving a promise with its potentially thenable namespace.
+    pub fn load_module(&self, url: &str) -> Result<Value> {
+        let mut out = 0;
+        let status = unsafe { glue::rjs_load_module(self.g, url.as_ptr(), url.len(), &mut out) };
+        check(status, out)
+    }
+
+    /// Reads the namespace of an evaluated module by its registry key.
+    pub fn module_namespace(&self, url: &str) -> Result<Value> {
+        let mut out = 0;
+        let status =
+            unsafe { glue::rjs_module_namespace(self.g, url.as_ptr(), url.len(), &mut out) };
+        check(status, out)
+    }
+
     // -- values / strings ---------------------------------------------------
 
     pub fn kind(&self, v: Value) -> u32 {
@@ -637,7 +652,7 @@ impl HostArgs {
     }
 
     /// The host function being invoked, including when it was called with a different receiver.
-    pub(crate) fn callee(&self) -> Value {
+    pub fn callee(&self) -> Value {
         let l = layout();
         Value(unsafe { *((self.cf as usize + l.cf_callee_offset as usize) as *const u64) })
     }

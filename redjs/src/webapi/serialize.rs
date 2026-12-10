@@ -309,6 +309,37 @@ pub struct Serialized {
 /// # Safety
 /// `g` must be a live context with the web API installed, on its thread.
 pub unsafe fn serialize(g: *mut c_void, v: u64, opts: &Options) -> Result<Serialized, u64> {
+    encode(g, v, opts, None)
+}
+
+/// Clones data and ArrayBuffers between private VMs. The budget callback admits the total
+/// encoded size, including attachments, before transferable buffers are detached.
+///
+/// # Safety
+/// The value and transfer list belong to the live context on this thread.
+pub unsafe fn serialize_isolate(
+    g: *mut c_void,
+    v: u64,
+    transfer: &[u64],
+    account: &mut dyn FnMut(usize) -> bool,
+) -> Result<Serialized, u64> {
+    encode(
+        g,
+        v,
+        &Options {
+            for_storage: false,
+            transfer,
+        },
+        Some(account),
+    )
+}
+
+unsafe fn encode(
+    g: *mut c_void,
+    v: u64,
+    opts: &Options,
+    account: Option<&mut dyn FnMut(usize) -> bool>,
+) -> Result<Serialized, u64> {
     let _lock = Locked::new(g);
     let Some(it) = intrinsics(g) else {
         return Err(error_value(
@@ -332,6 +363,8 @@ pub unsafe fn serialize(g: *mut c_void, v: u64, opts: &Options) -> Result<Serial
         attach_of: HashMap::new(),
         attachments: Vec::new(),
         for_storage: opts.for_storage,
+        account,
+        transferred_bytes: 0,
         keep: KeepAlive::new(g),
         stack: StackGuard::new(g),
     };
@@ -340,6 +373,7 @@ pub unsafe fn serialize(g: *mut c_void, v: u64, opts: &Options) -> Result<Serial
     e.out.push(if opts.for_storage { FLAG_STORAGE } else { 0 });
     e.validate_transfer(opts.transfer)?;
     e.value(v, 0)?;
+    e.admit(0)?;
     e.transfer(opts.transfer)?;
     let bytes = core::mem::take(&mut e.out);
     let attachments = core::mem::take(&mut e.attachments)
@@ -1018,7 +1052,7 @@ unsafe fn js_str<'a>(g: *mut c_void, s: u64) -> Option<JsStr<'a>> {
 // Encoder
 // ---------------------------------------------------------------------------
 
-struct Enc {
+struct Enc<'a> {
     g: *mut c_void,
     it: &'static Intrinsics,
     out: Vec<u8>,
@@ -1030,6 +1064,8 @@ struct Enc {
     /// `None` = a transfer slot, filled after the walk.
     attachments: Vec<Option<Attachment>>,
     for_storage: bool,
+    account: Option<&'a mut dyn FnMut(usize) -> bool>,
+    transferred_bytes: usize,
     keep: KeepAlive,
     stack: StackGuard,
 }
@@ -1037,7 +1073,19 @@ struct Enc {
 /// V8's text for the same failure (`DataCloneErrorOutOfMemory`).
 const OUT_OF_MEMORY: &str = "Data cannot be cloned, out of memory.";
 
-impl Enc {
+impl Enc<'_> {
+    unsafe fn admit(&mut self, additional: usize) -> R {
+        let total = self
+            .out
+            .len()
+            .saturating_add(self.transferred_bytes)
+            .saturating_add(additional);
+        if self.account.as_mut().is_some_and(|accept| !accept(total)) {
+            return Err(dce(self.g, "The isolate's byte budget was exceeded."));
+        }
+        Ok(())
+    }
+
     fn put(&mut self, b: u8) {
         self.out.push(b);
     }
@@ -1046,6 +1094,7 @@ impl Enc {
     /// serialize (a multi-GB ArrayBuffer, a picked video put into IndexedDB)
     /// is an exception, never an out-of-memory abort of the process.
     unsafe fn reserve(&mut self, n: u64) -> R {
+        self.admit(usize::try_from(n).unwrap_or(usize::MAX))?;
         match usize::try_from(n) {
             Ok(n) if self.out.try_reserve(n).is_ok() => Ok(()),
             _ => Err(dce(self.g, OUT_OF_MEMORY)),
@@ -1080,11 +1129,13 @@ impl Enc {
         };
         match js {
             JsStr::Latin1(b) => {
+                self.admit(b.len())?;
                 self.out.push(tag::STRING_LATIN1);
                 self.varint(b.len() as u64);
                 self.out.extend_from_slice(b);
             }
             JsStr::Utf16(u) => {
+                self.admit(u.len().saturating_mul(2))?;
                 self.out.push(tag::STRING_UTF16);
                 self.varint(u.len() as u64);
                 self.out.reserve(u.len() * 2);
@@ -1120,7 +1171,15 @@ impl Enc {
         if glue::rjs_to_string(self.g, b, &mut s) != 0 {
             return Err(s);
         }
-        let digits: Vec<u8> = match js_str(self.g, s) {
+        let string = js_str(self.g, s);
+        if let Some(ref digits) = string {
+            let len = match digits {
+                JsStr::Latin1(b) => b.len(),
+                JsStr::Utf16(u) => u.len(),
+            };
+            self.admit(len)?;
+        }
+        let digits: Vec<u8> = match string {
             Some(JsStr::Latin1(d)) => d.to_vec(),
             Some(JsStr::Utf16(u)) => u.iter().map(|&c| c as u8).collect(),
             None => return Err(dce(self.g, "A BigInt could not be read.")),
@@ -1144,6 +1203,11 @@ impl Enc {
             let tg = if b == brand::ARRAY_BUFFER {
                 transferable_buffer(g, i, &info)?;
                 tag::TRANSFERRED_BUFFER
+            } else if self.account.is_some() {
+                return Err(dce(
+                    g,
+                    "An isolate transfer list accepts only ArrayBuffers.",
+                ));
             } else if b == brand::SHARED_ARRAY_BUFFER {
                 return Err(dce(
                     g,
@@ -1205,6 +1269,10 @@ impl Enc {
                 let mut info = RjsBrandInfo::default();
                 glue::rjs_brand(g, t, &mut info);
                 transferable_buffer(g, i, &info)?;
+                self.transferred_bytes = self
+                    .transferred_bytes
+                    .saturating_add(usize::try_from(info.byte_length).unwrap_or(usize::MAX));
+                self.admit(0)?;
                 if info.byte_length == 0 || info.flags & brand::F_MOVABLE == 0 {
                     let n = info.byte_length;
                     let mut bytes = Vec::new();
@@ -1277,6 +1345,7 @@ impl Enc {
     }
 
     unsafe fn value(&mut self, v: u64, depth: u32) -> R {
+        self.admit(0)?;
         match v {
             UNDEF => self.put(tag::UNDEFINED),
             NULL => self.put(tag::NULL),
@@ -1321,7 +1390,13 @@ impl Enc {
             return Err(stack_overflow(g));
         }
         let mut info = RjsBrandInfo::default();
-        match glue::rjs_brand(g, v, &mut info) {
+        let brand = glue::rjs_brand(g, v, &mut info);
+        if self.account.is_some()
+            && (brand == brand::OTHER || info.flags & brand::F_REDJS_SLOT != 0)
+        {
+            return Err(dce(g, "Host objects cannot cross an isolate boundary."));
+        }
+        match brand {
             brand::BOOLEAN_OBJECT | brand::NUMBER_OBJECT | brand::STRING_OBJECT | brand::BIGINT_OBJECT => {
                 let b = info.brand;
                 let mut prim = UNDEF;
@@ -1416,6 +1491,9 @@ impl Enc {
             },
             brand::PLAIN => {
                 if let Some(m) = marked_interface(g, v) {
+                    if self.account.is_some() {
+                        return Err(dce(g, "Host objects cannot cross an isolate boundary."));
+                    }
                     return self.marked(v, m);
                 }
                 self.memo(v);
@@ -2507,6 +2585,30 @@ unsafe fn new_buffer(g: *mut c_void, it: &Intrinsics, bytes: &[u8], max: Option<
 mod tests {
     use super::*;
     use crate::webapi::testing::{ctx, ok, s, throws};
+
+    #[test]
+    fn isolate_transfer_reserves_the_bytes_before_detaching() {
+        let c = ctx();
+        for src in [
+            "new ArrayBuffer(32)",
+            "new ArrayBuffer(32, {maxByteLength:128})",
+        ] {
+            let v = c.eval(&format!("globalThis.b = {src}")).unwrap().0;
+            unsafe {
+                assert!(serialize_isolate(c.raw(), v, &[v], &mut |n| n <= 32).is_err());
+                assert_eq!(s(&c, "b.byteLength"), "32");
+                let mut peak = 0;
+                let data = serialize_isolate(c.raw(), v, &[v], &mut |n| {
+                    peak = peak.max(n);
+                    true
+                })
+                .unwrap();
+                assert_eq!(peak, data.bytes.len() + 32);
+                assert_eq!(s(&c, "b.byteLength"), "0");
+                assert_eq!(data.attachments.len(), 1);
+            }
+        }
+    }
 
     /// `name/code` of what `src` throws, through JS so the DOMException is real.
     fn thrown(c: &crate::api::Context, src: &str) -> String {
