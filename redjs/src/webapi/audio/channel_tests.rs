@@ -114,7 +114,7 @@ fn context(plan: Plan) -> Context {
 }
 
 /// Ship the graph and render `blocks` blocks; the last one comes back.
-fn render(c: &Context, channels: usize, blocks: usize) -> Vec<f32> {
+pub(super) fn render(c: &Context, channels: usize, blocks: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; BLOCK * channels];
     for _ in 0..blocks {
         unsafe { super::pump(c.raw()) };
@@ -662,7 +662,7 @@ fn render_left(c: &Context, blocks: usize) -> Vec<f32> {
     left
 }
 
-fn stereo() -> Context {
+pub(super) fn stereo() -> Context {
     context(Plan::Accept {
         channels: 2,
         mask: 0,

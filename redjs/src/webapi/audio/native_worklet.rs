@@ -645,6 +645,7 @@ mod tests {
 
     #[test]
     fn a_registered_processor_is_loaded_by_name_and_shapes_the_sound() {
+        use super::super::{channel_tests, jsc_tests::analyser_rms};
         use crate::webapi::audio::{register_processor, ProcessorSpec};
         let spec = || {
             ProcessorSpec::new(|_rate| Box::new(Halve { blocks: 0 })).param("amount", 0.5, 0.0, 1.0)
@@ -652,7 +653,7 @@ mod tests {
         register_processor("test-halve", spec());
         assert!(!register_processor("test-halve", spec()));
         assert!(!register_processor("input-gate", spec()));
-        let c = ctx();
+        let c = channel_tests::stereo();
         s(
             &c,
             r#"globalThis.__ctx = new AudioContext();
@@ -668,17 +669,17 @@ mod tests {
                const clamped = amount.value === 1; amount.value = 0.25;
                clamped && __h instanceof NativeAudioWorkletNode && __h.processorName === 'test-halve' }",
         );
-        if super::super::jsc_tests::pump_for(&c, 150) {
-            use super::super::jsc_tests::{analyser_rms, pump_until_rendered};
-            let now: f64 = s(&c, "__ctx.currentTime").parse().unwrap();
-            assert!(pump_until_rendered(&c, now + 0.3, 3000));
-            let rms = analyser_rms(&c, "__an");
-            assert!(
-                (rms - 0.2).abs() < 1e-3,
-                "0.8 at a quarter came out as {rms}"
-            );
-            ok(&c, "__got.length > 0 && __got.at(-1)[0] === 0.25 && __got.at(-1)[1] === __ctx.sampleRate");
-        }
+        // Let the source start, then measure a full 1024-frame window at steady state.
+        channel_tests::render(&c, 2, 16);
+        let rms = analyser_rms(&c, "__an");
+        assert!(
+            (rms - 0.2).abs() < 1e-3,
+            "0.8 at a quarter came out as {rms}"
+        );
+        ok(
+            &c,
+            "__got.length > 0 && __got.at(-1)[0] === 0.25 && __got.at(-1)[1] === __ctx.sampleRate",
+        );
         s(&c, "__k.stop(); __ctx.close(); 'ok'");
     }
 }
