@@ -18,6 +18,26 @@ pub fn spawn<T: Send + 'static>(
         .spawn(run)
 }
 
+/// The VM's lock, let go however the scope ends, a panic included.
+#[cfg(any(feature = "workers", feature = "audio"))]
+pub(crate) struct Locked(*mut c_void);
+
+#[cfg(any(feature = "workers", feature = "audio"))]
+impl Locked {
+    pub(crate) unsafe fn take(g: *mut c_void) -> Locked {
+        glue::rjs_lock(g);
+        Locked(g)
+    }
+}
+
+#[cfg(any(feature = "workers", feature = "audio"))]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // SAFETY: taken by `take` on this thread, on a context that outlives the guard.
+        unsafe { glue::rjs_unlock(self.0) };
+    }
+}
+
 /// Pumps a dedicated VM until its owner stops it. The hook brackets execution and excludes waits.
 ///
 /// # Safety

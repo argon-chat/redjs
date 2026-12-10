@@ -509,6 +509,12 @@ unsafe fn construct(
 }
 
 impl Instance {
+    unsafe fn unprotect(self, g: *mut c_void) {
+        for value in [self.object, self.port, self.keep] {
+            crate::ffi::redjs_unprotect(g, value);
+        }
+    }
+
     fn due(&self) -> bool {
         if !self.bridge.active.load(Ordering::Relaxed) {
             return false;
@@ -672,6 +678,7 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
     let mut image: Option<u32> = None;
     let context = crate::api::Context::new();
     let g = context.raw();
+    let mut lock = crate::agent::Locked::take(g);
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();
     let mut held = VecDeque::from([first]);
@@ -732,9 +739,7 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
                 }
                 Ok(Command::Drop { node }) => {
                     if let Some(instance) = instances.remove(&node) {
-                        crate::ffi::redjs_unprotect(g, instance.object);
-                        crate::ffi::redjs_unprotect(g, instance.port);
-                        crate::ffi::redjs_unprotect(g, instance.keep);
+                        instance.unprotect(g);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -763,11 +768,23 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
             }
         }
         if !worked {
+            drop(lock);
             std::thread::park_timeout(Duration::from_millis(20));
+            lock = crate::agent::Locked::take(g);
         }
     }
-    drop(instances);
-    STATE.with(|state| state.borrow_mut().take());
+    for instance in instances.into_values() {
+        instance.unprotect(g);
+    }
+    if let Some((_, promise)) = awaited {
+        crate::ffi::redjs_unprotect(g, promise);
+    }
+    if let Some(state) = STATE.with(|state| state.borrow_mut().take()) {
+        for (ctor, _) in state.processors.into_values() {
+            crate::ffi::redjs_unprotect(g, ctor);
+        }
+    }
+    drop(lock);
     // SAFETY: the command receiver is disconnected and this thread owns the idle VM.
     crate::agent::destroy(g, None).expect("audio worklet still executing");
 }
