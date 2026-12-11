@@ -213,7 +213,7 @@ pub(super) unsafe fn install(g: *mut c_void) {
         handle_cls: context_host_class::<super::TrackHandle>(g, "RedMediaStreamTrackHandle"),
         interfaces,
         slot,
-        weak_tracks: capi::JSWeakObjectMapCreate(g, core::ptr::null_mut(), weak_map_destroyed),
+        weak_tracks: glue::rjs_global_weak_object_map(g, core::ptr::null_mut(), weak_map_destroyed),
         next_token: super::AtomicU32::new(1),
     });
     super::states().lock().unwrap().insert(g as usize, st);

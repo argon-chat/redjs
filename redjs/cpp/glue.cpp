@@ -1448,6 +1448,21 @@ extern "C" void rjs_on_collect(void* g, uint64_t object, size_t index, void (*do
     vm.heap.addFinalizer(JSValue::decode(object).asCell(), [index, done](JSCell*) { done(index); });
 }
 
+#include <JavaScriptCore/JSWeakObjectMapRefInternal.h>
+#include <JavaScriptCore/WeakGCMapInlines.h>
+
+extern "C" void* rjs_global_weak_object_map(void* g, void* data, JSWeakMapDestroyedCallback destroyed)
+{
+    auto* global = G(g);
+    auto& vm = global->vm();
+    RjsLock lock(vm);
+    auto map = OpaqueJSWeakObjectMap::create(vm, data, destroyed);
+    auto* borrowed = map.ptr();
+    // The heap tracks the weak table for GC but does not own its creation reference.
+    vm.heap.addFinalizer(global, [owner = WTF::move(map)](JSCell*) { });
+    return borrowed;
+}
+
 struct RjsProfileFunctionInfo {
     uint32_t line;
     uint32_t column;
