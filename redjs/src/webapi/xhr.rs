@@ -276,17 +276,17 @@ struct XhrClasses {
 unsafe impl Send for XhrClasses {}
 unsafe impl Sync for XhrClasses {}
 
-fn classes_reg() -> &'static Mutex<HashMap<usize, &'static XhrClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static XhrClasses>>> = OnceLock::new();
+fn classes_reg() -> &'static Mutex<HashMap<usize, Arc<XhrClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<XhrClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static XhrClasses {
+fn classes(g: *mut c_void) -> Arc<XhrClasses> {
     classes_reg()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::xhr not installed")
 }
 
@@ -360,7 +360,7 @@ fn advise(key: &str, msg: &str) {
 // ---------------------------------------------------------------------------
 
 unsafe fn slots(g: *mut c_void, obj: u64) -> Option<u64> {
-    let s = get_a(g, obj, state(g).s_event);
+    let s = get_a(g, obj, with_state(g, |s| s.s_event));
     is_cell(s).then_some(s)
 }
 
@@ -1789,7 +1789,7 @@ unsafe fn xhr_response(g: *mut c_void, cf: *mut c_void) -> u64 {
                 // "JSON response": UTF-8, whatever the charset says.
                 let (text, _, _) = encoding_rs::UTF_8.decode(&d.body);
                 let sv = js_string(g, &text);
-                call(g, state(g).json_parse, UNDEF, &[sv]).unwrap_or(NULL)
+                call(g, with_state(g, |s| s.json_parse), UNDEF, &[sv]).unwrap_or(NULL)
             }
         }
         RType::Document => {
@@ -1885,7 +1885,7 @@ unsafe fn xhr_with_credentials_set(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 /// Needs `Event.prototype` (ProgressEvent) and `EventTarget.prototype`.
 pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64) {
-    let xhr_class = make_host_class::<XhrData>("XMLHttpRequest");
+    let xhr_class = context_host_class::<XhrData>(g, "XMLHttpRequest");
 
     let progress = define_class(
         g,
@@ -1992,15 +1992,15 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64)
         define(g, xhr.proto, name, enc_i32(v), 1 | 2 | 4);
     }
 
-    let c: &'static XhrClasses = Box::leak(Box::new(XhrClasses {
+    let c: Arc<XhrClasses> = Arc::new(XhrClasses {
         xhr_class,
         xhr,
         upload,
         progress,
-        s_handlers: atom_priv(g, "redjs#xhrHandlers"),
-        s_upload: atom_priv(g, "redjs#xhrUpload"),
-        s_response: atom_priv(g, "redjs#xhrResponse"),
-    }));
+        s_handlers: context_private_key(g, "redjs#xhrHandlers"),
+        s_upload: context_private_key(g, "redjs#xhrUpload"),
+        s_response: context_private_key(g, "redjs#xhrResponse"),
+    });
     classes_reg().lock().unwrap().insert(g as usize, c);
 }
 

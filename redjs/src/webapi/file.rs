@@ -56,13 +56,13 @@ struct FileClasses {
 unsafe impl Send for FileClasses {}
 unsafe impl Sync for FileClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static FileClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static FileClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<FileClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<FileClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> Option<&'static FileClasses> {
-    registry().lock().unwrap().get(&(g as usize)).copied()
+fn classes(g: *mut c_void) -> Option<Arc<FileClasses>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 /// The classes were protected in a heap that no longer exists.
@@ -411,7 +411,7 @@ pub unsafe fn create_file_list(g: *mut c_void, files: &[u64]) -> u64 {
 /// # Safety
 /// As [`create_file`].
 pub unsafe fn is_file_list(g: *mut c_void, v: u64) -> bool {
-    classes(g).is_some_and(|c| list_data(g, c, v).is_some())
+    classes(g).is_some_and(|c| list_data(g, &c, v).is_some())
 }
 
 /// A FileList's Files, in order. The values stay reachable through the list
@@ -421,14 +421,17 @@ pub unsafe fn is_file_list(g: *mut c_void, v: u64) -> bool {
 /// As [`create_file`].
 pub unsafe fn file_list_items(g: *mut c_void, v: u64) -> Option<Vec<u64>> {
     let c = classes(g)?;
-    let n = list_data(g, c, v)?.len;
+    let n = list_data(g, &c, v)?.len;
     let arr = get_a(g, v, c.s_items);
     Some((0..n).map(|i| get_i(g, arr, i)).collect())
 }
 
 #[crate::host_fn]
 unsafe fn list_length(g: *mut c_void, cf: *mut c_void) -> u64 {
-    match classes(g).and_then(|c| list_data(g, c, cf_this(cf))) {
+    match classes(g)
+        .as_ref()
+        .and_then(|c| list_data(g, c, cf_this(cf)))
+    {
         Some(d) => enc_f64(d.len as f64),
         None => throw_type_error(g, "FileList.prototype.length called on a non-FileList"),
     }
@@ -438,7 +441,7 @@ unsafe fn list_length(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn list_item(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(c) = classes(g) else { return UNDEF };
     let this = cf_this(cf);
-    let Some(len) = list_data(g, c, this).map(|d| d.len) else {
+    let Some(len) = list_data(g, &c, this).map(|d| d.len) else {
         return throw_type_error(g, "FileList.prototype.item called on a non-FileList");
     };
     if cf_argc(cf) < 1 {
@@ -464,7 +467,7 @@ unsafe fn list_item(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 /// After `blob::install` (File.prototype's prototype is Blob.prototype).
 pub unsafe fn install(g: *mut c_void) {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let file = define_class(
         g,
         &ClassSpec {
@@ -500,10 +503,10 @@ pub unsafe fn install(g: *mut c_void) {
         let mut def = crate::capi::JSClassDefinition::empty();
         def.class_name = name.as_ptr();
         def.parent_class = st.blob_class;
-        crate::capi::JSClassCreate(&def)
+        own_host_class(g, crate::capi::JSClassCreate(&def))
     };
 
-    let list_cls = make_host_class::<FileListData>("FileList");
+    let list_cls = context_host_class::<FileListData>(g, "FileList");
     let list = define_class(
         g,
         &ClassSpec {
@@ -528,8 +531,8 @@ pub unsafe fn install(g: *mut c_void) {
     crate::ffi::redjs_protect(g, define_property);
     let date = get(g, global, "Date");
     crate::ffi::redjs_protect(g, date);
-    let s_items = atom_priv(g, "redjs#filelist");
-    let boxed: &'static FileClasses = Box::leak(Box::new(FileClasses {
+    let s_items = context_private_key(g, "redjs#filelist");
+    let boxed: Arc<FileClasses> = Arc::new(FileClasses {
         file,
         file_cls,
         list,
@@ -537,7 +540,7 @@ pub unsafe fn install(g: *mut c_void) {
         s_items,
         define_property,
         date,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

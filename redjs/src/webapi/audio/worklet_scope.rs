@@ -396,7 +396,7 @@ unsafe fn install(g: *mut c_void, replies: Arc<Mutex<Vec<Reply>>>, sample_rate: 
             fresh: Vec::new(),
             pending_port: 0,
             processor_proto: processor.proto,
-            port_class: make_host_class::<ScopePort>("MessagePort"),
+            port_class: context_host_class::<ScopePort>(g, "MessagePort"),
             port_proto: port.proto,
         })
     });
@@ -509,6 +509,12 @@ unsafe fn construct(
 }
 
 impl Instance {
+    unsafe fn unprotect(self, g: *mut c_void) {
+        for value in [self.object, self.port, self.keep] {
+            crate::ffi::redjs_unprotect(g, value);
+        }
+    }
+
     fn due(&self) -> bool {
         if !self.bridge.active.load(Ordering::Relaxed) {
             return false;
@@ -672,13 +678,14 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
     let mut image: Option<u32> = None;
     let context = crate::api::Context::new();
     let g = context.raw();
+    let mut lock = crate::agent::Locked::take(g);
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();
     let mut held = VecDeque::from([first]);
     // A module whose entry awaits, and its promise. Modules evaluate one at a time: later ones are
     // held until it settles, so what is registered meanwhile is its own. Other commands run.
     let mut awaited: Option<(u64, u64)> = None;
-    loop {
+    'commands: loop {
         loop {
             let next = match held.pop_front() {
                 Some(command) if awaited.is_none() => Ok(command),
@@ -732,14 +739,11 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
                 }
                 Ok(Command::Drop { node }) => {
                     if let Some(instance) = instances.remove(&node) {
-                        crate::ffi::redjs_unprotect(g, instance.object);
-                        crate::ffi::redjs_unprotect(g, instance.port);
-                        crate::ffi::redjs_unprotect(g, instance.keep);
+                        instance.unprotect(g);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                // The context is closed. The VM is left as it is: tearing one down is not safe.
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => break 'commands,
             }
         }
         let mut worked = false;
@@ -764,7 +768,23 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
             }
         }
         if !worked {
+            drop(lock);
             std::thread::park_timeout(Duration::from_millis(20));
+            lock = crate::agent::Locked::take(g);
         }
     }
+    for instance in instances.into_values() {
+        instance.unprotect(g);
+    }
+    if let Some((_, promise)) = awaited {
+        crate::ffi::redjs_unprotect(g, promise);
+    }
+    if let Some(state) = STATE.with(|state| state.borrow_mut().take()) {
+        for (ctor, _) in state.processors.into_values() {
+            crate::ffi::redjs_unprotect(g, ctor);
+        }
+    }
+    drop(lock);
+    // SAFETY: the command receiver is disconnected and this thread owns the idle VM.
+    crate::agent::destroy(g, None).expect("audio worklet still executing");
 }

@@ -265,6 +265,7 @@ extern "C" {
     pub fn rjs_heap_stats(g: *mut c_void, out: *mut RjsHeapStats);
     /// rjs_heap_stats without the global object count; cheap enough to poll.
     pub fn rjs_heap_usage(g: *mut c_void, out: *mut RjsHeapUsage);
+    pub fn rjs_release_field_atoms(g: *mut c_void);
     /// Starts (`on` = 1) or stops counting the collections of `g`'s VM.
     pub fn rjs_gc_observe(g: *mut c_void, on: i32);
     pub fn rjs_gc_stats(g: *mut c_void, out: *mut RjsGcStats);
@@ -324,7 +325,7 @@ extern "C" {
         out: *mut u64,
     ) -> i32;
     pub fn rjs_create_loader_context(
-        resolve: unsafe extern "C" fn(*mut c_void, u64, u64) -> u64,
+        resolve: unsafe extern "C" fn(*mut c_void, u64, u64, bool) -> u64,
         fetch: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
         meta: unsafe extern "C" fn(*mut c_void, u64, u64),
         report: unsafe extern "C" fn(*mut c_void, u64),
@@ -415,6 +416,12 @@ extern "C" {
         sysv_fn: *const c_void,
         out: *mut u64,
     ) -> i32;
+    pub(crate) fn rjs_on_collect(
+        g: *mut c_void,
+        object: u64,
+        index: usize,
+        done: unsafe extern "C" fn(usize),
+    );
     /// Constructable function: `ctor_fn` runs for `new F()`. Inside it the
     /// CallFrame's THIS slot holds new.target (JSC C++-constructor convention).
     pub fn rjs_function_create_full(

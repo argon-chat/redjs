@@ -411,7 +411,7 @@ pub(crate) unsafe fn install_scope(g: *mut c_void, event_target_proto: u64) {
         return;
     };
     let global = glue::rjs_global(g);
-    let global_proxy = state(g).global_proxy;
+    let global_proxy = with_state(g, |s| s.global_proxy);
 
     let scope_class = define_class(
         g,
@@ -439,7 +439,7 @@ pub(crate) unsafe fn install_scope(g: *mut c_void, event_target_proto: u64) {
     );
     glue::rjs_global_reset_prototype(g, dedicated.proto);
 
-    let location_class = make_host_class::<LocationData>("WorkerLocation");
+    let location_class = context_host_class::<LocationData>(g, "WorkerLocation");
     LOCATION_CLASS.with(|c| c.set(location_class));
     let location_proto = define_class(
         g,

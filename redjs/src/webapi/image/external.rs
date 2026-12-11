@@ -88,7 +88,7 @@ pub unsafe fn external_pixels(g: *mut c_void, value: u64, depth: u8) -> Result<E
         });
     }
     let (image_proto, image_slot) = {
-        let st = state(g);
+        let st = with_state(g, |s| *s);
         (st.image.proto, st.s_image)
     };
     if proto_chain_has(g, value, image_proto) {

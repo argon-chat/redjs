@@ -639,7 +639,7 @@ extern "C" int32_t rjs_eval8(void* g, const char* src, size_t len, const char* u
 }
 
 namespace {
-using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t);
+using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t, bool);
 using FetchModule = void (*)(void*, uint64_t, uint64_t, uint64_t);
 using ModuleMeta = void (*)(void*, uint64_t, uint64_t);
 using ReportException = void (*)(void*, uint64_t);
@@ -655,10 +655,10 @@ void reportForContext(JSGlobalObject* global, Exception* exception)
     static_cast<const ModuleMethods*>(global->globalObjectMethodTable())->report(global, JSValue::encode(exception->value()));
 }
 
-Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool)
+Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool useImportMap)
 {
     auto* hooks = static_cast<const ModuleMethods*>(global->globalObjectMethodTable());
-    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer)));
+    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer), useImportMap));
     return result.isString() ? result.toPropertyKey(global) : Identifier();
 }
 
@@ -1439,6 +1439,13 @@ extern "C" int32_t rjs_function_create(void* g, const char16_t* name, size_t nam
     JSFunction* f = JSFunction::create(vm, go, arity, n, reinterpret_cast<RawHostFn>(sysvFn), ImplementationVisibility::Public);
     *out = JSValue::encode(JSValue(f));
     return RJS_OK;
+}
+
+extern "C" void rjs_on_collect(void* g, uint64_t object, size_t index, void (*done)(size_t))
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    vm.heap.addFinalizer(JSValue::decode(object).asCell(), [index, done](JSCell*) { done(index); });
 }
 
 struct RjsProfileFunctionInfo {
@@ -2515,6 +2522,13 @@ namespace {
 void dropFieldAtoms(VM&);
 }
 
+extern "C" void rjs_release_field_atoms(void* g)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    dropFieldAtoms(vm);
+}
+
 // Destroys the context's VM, on the thread that created it, with nothing of
 // it on the stack. Every context of the VM goes; any
 // reference to them after this is a use after free. 2 when JS is running.
@@ -2876,24 +2890,36 @@ struct FieldKeyHash {
 // VM's lock).
 using FieldAtoms = std::unordered_map<std::pair<uintptr_t, size_t>, std::unique_ptr<FieldAtom>, FieldKeyHash>;
 
-// Keyed by the VM's identifier: the address of a destroyed VM is given to a
-// later one, its identifier is not.
-std::unordered_map<uint64_t, FieldAtoms>& fieldAtomsOfThread()
+struct FieldAtomRegistry {
+    std::mutex lock;
+    std::unordered_map<uint64_t, std::shared_ptr<FieldAtoms>> tables;
+};
+
+FieldAtomRegistry& fieldAtomRegistry()
 {
-    // Never destroyed: a thread may end with its VM alive, and an Identifier
-    // is released under its VM's lock only.
-    static thread_local auto* atoms = new std::unordered_map<uint64_t, FieldAtoms>;
-    return *atoms;
+    static auto* registry = new FieldAtomRegistry;
+    return *registry;
+}
+
+std::shared_ptr<FieldAtoms> fieldAtomsFor(VM& vm)
+{
+    auto& registry = fieldAtomRegistry();
+    std::lock_guard guard(registry.lock);
+    auto& atoms = registry.tables[vm.identifier().toUInt64()];
+    if (!atoms)
+        atoms = std::make_shared<FieldAtoms>();
+    return atoms;
 }
 
 void dropFieldAtoms(VM& vm)
 {
-    fieldAtomsOfThread().erase(vm.identifier().toUInt64());
+    auto& registry = fieldAtomRegistry();
+    std::lock_guard guard(registry.lock);
+    registry.tables.erase(vm.identifier().toUInt64());
 }
 
-const FieldAtom& fieldAtom(VM& vm, const char* p, size_t n)
+const FieldAtom& fieldAtom(VM& vm, FieldAtoms& atoms, const char* p, size_t n)
 {
-    FieldAtoms& atoms = fieldAtomsOfThread()[vm.identifier().toUInt64()];
     auto key = std::make_pair(reinterpret_cast<uintptr_t>(p), n);
     auto it = atoms.find(key);
     if (it != atoms.end())
@@ -2910,6 +2936,7 @@ struct JsonBuilder {
     const uint8_t* p;
     const uint8_t* end;
     JSValue blobs;
+    std::shared_ptr<FieldAtoms> fieldNames { };
     // Short strings met in this build, reused: one cell for every "ok".
     struct Recent {
         const uint8_t* bytes;
@@ -2941,7 +2968,9 @@ struct JsonBuilder {
         Field& f = fields[(ptr >> 3) & 63];
         if (f.atom && f.ptr == ptr && f.len == len)
             return *f.atom;
-        const FieldAtom& atom = fieldAtom(vm, reinterpret_cast<const char*>(ptr), len);
+        if (!fieldNames)
+            fieldNames = fieldAtomsFor(vm);
+        const FieldAtom& atom = fieldAtom(vm, *fieldNames, reinterpret_cast<const char*>(ptr), len);
         f = Field { ptr, len, &atom };
         return atom;
     }

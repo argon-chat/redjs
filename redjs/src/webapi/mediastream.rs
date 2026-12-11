@@ -1750,13 +1750,13 @@ struct MsState {
 unsafe impl Send for MsState {}
 unsafe impl Sync for MsState {}
 
-fn states() -> &'static Mutex<HashMap<usize, &'static MsState>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static MsState>>> = OnceLock::new();
+fn states() -> &'static Mutex<HashMap<usize, Arc<MsState>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<MsState>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn state_of(g: *mut c_void) -> Option<&'static MsState> {
-    states().lock().unwrap().get(&(g as usize)).copied()
+fn state_of(g: *mut c_void) -> Option<Arc<MsState>> {
+    states().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 /// The page's handle for track `id` (which it now holds).

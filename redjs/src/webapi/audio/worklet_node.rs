@@ -608,7 +608,7 @@ pub(super) unsafe fn install(g: *mut c_void, node_proto: u64) -> Classes {
             name: "AudioWorkletPort",
             arity: 0,
             construct: None,
-            parent_proto: super::super::state(g).event_target.proto,
+            parent_proto: super::super::with_state(g, |s| s.event_target.proto),
             methods: &[
                 ("postMessage", 1, port_post),
                 ("start", 0, port_start),
@@ -620,10 +620,10 @@ pub(super) unsafe fn install(g: *mut c_void, node_proto: u64) -> Classes {
     );
     Classes {
         worklet,
-        worklet_cls: make_host_class::<WorkletHandle>("AudioWorklet"),
+        worklet_cls: context_host_class::<WorkletHandle>(g, "AudioWorklet"),
         node,
         port,
-        port_cls: make_host_class::<PortHandle>("AudioWorkletPort"),
+        port_cls: context_host_class::<PortHandle>(g, "AudioWorkletPort"),
     }
 }
 

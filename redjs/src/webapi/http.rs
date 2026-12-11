@@ -2600,7 +2600,7 @@ mod tests {
         });
 
         let cancel = Cancel::new();
-        let waker = std::sync::Arc::clone(&cancel);
+        let waker = Arc::clone(&cancel);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
             waker.abort();

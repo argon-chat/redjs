@@ -269,7 +269,8 @@ pub unsafe extern "C" fn redjs_context_release(ctx: *mut c_void) {
     #[cfg(feature = "native-aot")]
     crate::aot::forget_context(ctx);
     let _closing = trampoline::release_context(ctx);
-    crate::context::forget(ctx);
+    glue::rjs_release_field_atoms(ctx);
+    crate::context::release_live(ctx);
     glue::rjs_gc_observe(ctx, 0);
     capi::JSGlobalContextRelease(ctx);
 }
@@ -1419,7 +1420,7 @@ pub unsafe extern "C" fn redjs_image_pixels(
     out_width: *mut u32,
     out_height: *mut u32,
 ) -> i32 {
-    let st = crate::webapi::util::state(ctx);
+    let st = crate::webapi::util::with_state(ctx, |s| *s);
     // ImageBitmap directly, else an HTMLImageElement's loaded bitmap.
     let bmp = if let Some(b) =
         crate::webapi::util::host_data::<crate::webapi::image::BitmapData>(ctx, st.bitmap_class, v)

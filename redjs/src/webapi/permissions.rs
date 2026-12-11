@@ -65,7 +65,7 @@
 
 use core::ffi::c_void;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use super::events;
 use super::util::*;
@@ -390,17 +390,17 @@ struct PermClasses {
 unsafe impl Send for PermClasses {}
 unsafe impl Sync for PermClasses {}
 
-fn classes_reg() -> &'static Mutex<HashMap<usize, &'static PermClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static PermClasses>>> = OnceLock::new();
+fn classes_reg() -> &'static Mutex<HashMap<usize, Arc<PermClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<PermClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static PermClasses {
+fn classes(g: *mut c_void) -> Arc<PermClasses> {
     classes_reg()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::permissions not installed")
 }
 
@@ -644,7 +644,7 @@ pub unsafe fn pump(g: *mut c_void) {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let s_perm = atom_priv(g, "redjs#permissionStatus");
+    let s_perm = context_private_key(g, "redjs#permissionStatus");
 
     let status = define_class(
         g,
@@ -672,7 +672,7 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         },
     );
 
-    let boxed: &'static PermClasses = Box::leak(Box::new(PermClasses { status, s_perm }));
+    let boxed: Arc<PermClasses> = Arc::new(PermClasses { status, s_perm });
     classes_reg().lock().unwrap().insert(g as usize, boxed);
     // A context starts receiving changes from the moment it can name a
     // capability; one that never installs the API never accumulates a queue.

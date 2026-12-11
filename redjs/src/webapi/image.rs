@@ -53,18 +53,18 @@ impl BitmapData {
 }
 
 unsafe fn this_bitmap<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut BitmapData> {
-    host_data::<BitmapData>(g, state(g).bitmap_class, cf_this(cf))
+    host_data::<BitmapData>(g, with_state(g, |s| s.bitmap_class), cf_this(cf))
 }
 
 /// The ImageBitmap behind `v`, if it is one. A closed (or transferred-away)
 /// bitmap reads as 0×0 with no pixels — HTML's [[Detached]].
 pub(crate) unsafe fn bitmap_of<'a>(g: *mut c_void, v: u64) -> Option<&'a mut BitmapData> {
-    host_data::<BitmapData>(g, state(g).bitmap_class, v)
+    host_data::<BitmapData>(g, with_state(g, |s| s.bitmap_class), v)
 }
 
 /// Wraps decoded pixels in an ImageBitmap instance.
 pub unsafe fn create_bitmap(g: *mut c_void, data: BitmapData) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     host_create(g, st.bitmap_class, st.bitmap.proto, data)
 }
 
@@ -105,7 +105,7 @@ pub unsafe fn source_pixels(g: *mut c_void, v: u64) -> Option<(Vec<u8>, u32, u32
     if let Some(result) = super::gpu_ext::get().and_then(|ext| ext.pixels(g, v)) {
         return result.ok();
     }
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     if let Some(b) = host_data::<BitmapData>(g, st.bitmap_class, v) {
         return Some((b.rgba.clone(), b.width, b.height));
     }
@@ -168,7 +168,7 @@ pub unsafe fn source_pixels_js(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn image_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let obj = ordinary_create(g, cf_new_target(cf), st.image.proto);
     // Legacy Image(w, h) factory semantics: presentational width/height.
     let w = dec_f64(cf_arg(cf, 0)).unwrap_or(0.0) as i32;
@@ -203,7 +203,7 @@ unsafe fn image_set_src(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 unsafe fn set_image_source(g: *mut c_void, this: u64, src: String) -> u64 {
     let (image_slot, request_slot) = {
-        let st = state(g);
+        let st = with_state(g, |s| *s);
         (st.s_image, st.s_image_request)
     };
     let previous = dec_f64(get_a(g, this, request_slot)).unwrap_or(0.);
@@ -237,7 +237,7 @@ unsafe fn set_image_source(g: *mut c_void, this: u64, src: String) -> u64 {
             g,
             &src,
             Box::new(move |g, r| unsafe {
-                if get_a(g, this, state(g).s_image_request) != request {
+                if get_a(g, this, with_state(g, |s| s.s_image_request)) != request {
                     crate::ffi::redjs_unprotect(g, this);
                     return;
                 }
@@ -257,7 +257,7 @@ unsafe fn set_image_source(g: *mut c_void, this: u64, src: String) -> u64 {
         g,
         0.0,
         Box::new(move |g| {
-            if get_a(g, this, state(g).s_image_request) != request {
+            if get_a(g, this, with_state(g, |s| s.s_image_request)) != request {
                 crate::ffi::redjs_unprotect(g, this);
                 return;
             }
@@ -278,7 +278,7 @@ unsafe fn set_image_source(g: *mut c_void, this: u64, src: String) -> u64 {
 #[crate::host_fn]
 unsafe fn image_remove_attribute(g: *mut c_void, cf: *mut c_void) -> u64 {
     let this = cf_this(cf);
-    let proto = state(g).image.proto;
+    let proto = with_state(g, |s| s.image.proto);
     if !proto_chain_has(g, this, proto) {
         return throw_type_error(g, "HTMLImageElement.removeAttribute: illegal invocation");
     }
@@ -308,7 +308,7 @@ unsafe fn finish_load(
     decoded: Option<BitmapData>,
 ) {
     let (image_slot, request_slot) = {
-        let st = state(g);
+        let st = with_state(g, |s| *s);
         (st.s_image, st.s_image_request)
     };
     if get_a(g, this, request_slot) != request {
@@ -760,7 +760,7 @@ pub unsafe fn install(
     g: *mut c_void,
     event_target_proto: u64,
 ) -> (crate::capi::JSClassRef, Class, Class) {
-    let bitmap_cls = make_host_class::<BitmapData>("ImageBitmap");
+    let bitmap_cls = context_host_class::<BitmapData>(g, "ImageBitmap");
     let bitmap = define_class(
         g,
         &ClassSpec {

@@ -76,8 +76,8 @@ struct RequestClass {
 unsafe impl Send for RequestClass {}
 unsafe impl Sync for RequestClass {}
 
-fn request_registry() -> &'static Mutex<HashMap<usize, &'static RequestClass>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static RequestClass>>> = OnceLock::new();
+fn request_registry() -> &'static Mutex<HashMap<usize, Arc<RequestClass>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<RequestClass>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -85,12 +85,12 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     request_registry().lock().unwrap().remove(&gone.key);
 }
 
-fn request_class(g: *mut c_void) -> &'static RequestClass {
+fn request_class(g: *mut c_void) -> Arc<RequestClass> {
     request_registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::fetch not installed")
 }
 
@@ -203,7 +203,7 @@ unsafe fn req_text(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn req_json(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     match req_take_body(g, cf, "json") {
         Ok(b) => {
             let s = String::from_utf8_lossy(&b).into_owned();
@@ -545,7 +545,7 @@ pub unsafe fn extract_body(
             .unwrap_or_default();
         return Ok(Some((bytes, (!t.is_empty()).then_some(t))));
     }
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     if is_cell(v) && capi::JSValueIsObjectOfClass(g, v as usize as capi::JSValueRef, st.usp_class) {
         let s = read_string(g, v).unwrap_or_default();
         return Ok(Some((
@@ -571,7 +571,7 @@ pub unsafe fn extract_body(
 /// defining `Request` natively is what stops the `bootstrap.js` stub (guarded by
 /// `typeof g.Request !== 'function'`) from ever being installed.
 pub unsafe fn install(g: *mut c_void) {
-    let cls = make_host_class::<RequestData>("Request");
+    let cls = context_host_class::<RequestData>(g, "Request");
     let class = define_class(
         g,
         &ClassSpec {
@@ -602,6 +602,6 @@ pub unsafe fn install(g: *mut c_void) {
             accessors: &[],
         },
     );
-    let boxed: &'static RequestClass = Box::leak(Box::new(RequestClass { cls, class }));
+    let boxed: Arc<RequestClass> = Arc::new(RequestClass { cls, class });
     request_registry().lock().unwrap().insert(g as usize, boxed);
 }

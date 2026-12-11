@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use urlpattern::quirks::{self, StringOrInit, UrlPatternInit};
 use urlpattern::{UrlPattern, UrlPatternOptions};
@@ -21,17 +21,17 @@ struct Classes {
 unsafe impl Send for Classes {}
 unsafe impl Sync for Classes {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static Classes>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static Classes>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<Classes>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<Classes>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static Classes {
+fn classes(g: *mut c_void) -> Arc<Classes> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::urlpattern not installed")
 }
 
@@ -267,7 +267,7 @@ unsafe fn exec(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let host = make_host_class::<UrlPattern>("URLPattern");
+    let host = context_host_class::<UrlPattern>(g, "URLPattern");
     let pattern = define_class(
         g,
         &ClassSpec {
@@ -293,7 +293,7 @@ pub unsafe fn install(g: *mut c_void) {
     registry()
         .lock()
         .unwrap()
-        .insert(g as usize, Box::leak(Box::new(Classes { host, pattern })));
+        .insert(g as usize, Arc::new(Classes { host, pattern }));
 }
 
 #[cfg(test)]

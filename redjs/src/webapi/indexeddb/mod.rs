@@ -295,7 +295,7 @@ pub(crate) struct Intrinsics {
 
 pub(crate) fn intrinsics(g: *mut c_void) -> Option<Intrinsics> {
     let c = client::try_cl(g)?;
-    let c = c.borrow();
+    let c = c.lock().unwrap();
     Some(Intrinsics {
         ident_re: c.ident_re,
         regexp_exec: c.regexp_exec,
@@ -337,7 +337,7 @@ pub unsafe fn install(g: *mut c_void, ev_proto: u64, et_proto: u64) {
             ctx,
             inbox,
             cls,
-            s_bag: atom_priv(g, "redjs#idb"),
+            s_bag: context_private_key(g, "redjs#idb"),
             ident_re: keep(g, ident_re),
             regexp_exec: keep(g, regexp_exec),
             factory: UNDEF,
@@ -367,7 +367,7 @@ pub unsafe fn install(g: *mut c_void, ev_proto: u64, et_proto: u64) {
     );
     {
         let c = client::cl(g);
-        let mut c = c.borrow_mut();
+        let mut c = c.lock().unwrap();
         c.factory = factory;
         c.storage = storage;
     }
@@ -410,7 +410,7 @@ pub unsafe fn install(g: *mut c_void, ev_proto: u64, et_proto: u64) {
 /// browser. The seam a worker installer calls.
 pub unsafe fn set_opaque_origin(g: *mut c_void, opaque: bool) {
     if let Some(c) = client::try_cl(g) {
-        c.borrow_mut().opaque = opaque;
+        c.lock().unwrap().opaque = opaque;
     }
 }
 

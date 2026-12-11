@@ -70,7 +70,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use super::events;
 use super::util::*;
@@ -258,17 +258,17 @@ struct StorageClasses {
 unsafe impl Send for StorageClasses {}
 unsafe impl Sync for StorageClasses {}
 
-fn classes_reg() -> &'static Mutex<HashMap<usize, &'static StorageClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static StorageClasses>>> = OnceLock::new();
+fn classes_reg() -> &'static Mutex<HashMap<usize, Arc<StorageClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<StorageClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static StorageClasses {
+fn classes(g: *mut c_void) -> Arc<StorageClasses> {
     classes_reg()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::storage not installed")
 }
 
@@ -767,15 +767,18 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) -> i32 {
         },
     );
 
-    let storage_class = make_host_class::<StorageData>("Storage");
-    let s_ev = atom_priv(g, "redjs#storageEvent");
-    let boxed: &'static StorageClasses = Box::leak(Box::new(StorageClasses {
+    let storage_class = context_host_class::<StorageData>(g, "Storage");
+    let s_ev = context_private_key(g, "redjs#storageEvent");
+    let boxed: Arc<StorageClasses> = Arc::new(StorageClasses {
         storage_class,
         storage,
         event,
         s_ev,
-    }));
-    classes_reg().lock().unwrap().insert(g as usize, boxed);
+    });
+    classes_reg()
+        .lock()
+        .unwrap()
+        .insert(g as usize, boxed.clone());
 
     let global = glue::rjs_global(g);
     let proxy = get(g, global, "Proxy");

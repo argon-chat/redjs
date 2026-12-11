@@ -286,7 +286,7 @@ struct Registry {
     open: HashMap<u64, Arc<Shared>>,
     threads: usize,
     waiting: VecDeque<thread::Start>,
-    classes: HashMap<usize, &'static Classes>,
+    classes: HashMap<usize, Arc<Classes>>,
 }
 
 // SAFETY: `classes` holds JS values each read only on its own context's thread.
@@ -485,13 +485,13 @@ struct WorkerHandle {
     shared: Arc<Shared>,
 }
 
-fn classes(g: *mut c_void) -> Option<&'static Classes> {
+fn classes(g: *mut c_void) -> Option<Arc<Classes>> {
     registry()
         .lock()
         .unwrap()
         .classes
         .get(&(g as usize))
-        .copied()
+        .cloned()
 }
 
 unsafe fn handle<'a>(g: *mut c_void, v: u64) -> Option<&'a mut WorkerHandle> {
@@ -674,7 +674,7 @@ handler_attribute!(get_onerror, set_onerror, "onerror");
 
 /// `Worker`. After `messaging`.
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let class = make_host_class::<WorkerHandle>("Worker");
+    let class = context_host_class::<WorkerHandle>(g, "Worker");
     let worker = define_class(
         g,
         &ClassSpec {
@@ -694,10 +694,10 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
             ],
         },
     );
-    let classes: &'static Classes = Box::leak(Box::new(Classes {
+    let classes: Arc<Classes> = Arc::new(Classes {
         class,
         proto: worker.proto,
-    }));
+    });
     registry()
         .lock()
         .unwrap()

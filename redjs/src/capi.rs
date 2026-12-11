@@ -163,6 +163,11 @@ extern "C" {
         exception: *mut JSValueRef,
     );
 
+    pub fn JSContextGetGroup(ctx: JSContextRef) -> *mut c_void;
+    pub fn JSWeakCreate(group: *mut c_void, object: JSObjectRef) -> *mut c_void;
+    pub fn JSWeakGetObject(weak: *mut c_void) -> JSObjectRef;
+    pub fn JSWeakRelease(group: *mut c_void, weak: *mut c_void);
+
     pub fn JSClassCreate(definition: *const JSClassDefinition) -> JSClassRef;
     pub fn JSClassRelease(js_class: JSClassRef);
     pub fn JSObjectMake(ctx: JSContextRef, js_class: JSClassRef, data: *mut c_void) -> JSObjectRef;

@@ -21,7 +21,7 @@ unsafe fn is_factory(g: *mut c_void, v: u64) -> bool {
 }
 
 unsafe fn denied(g: *mut c_void) -> bool {
-    cl(g).borrow().opaque
+    cl(g).lock().unwrap().opaque
 }
 
 #[crate::host_fn]
@@ -63,7 +63,8 @@ unsafe fn factory_open(g: *mut c_void, cf: *mut c_void) -> u64 {
     let req = new_request(g, id, true, NULL, NULL);
     protect(g, req);
     let ctx = {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.reqs.insert(id, req);
         c.inflight += 1;
         c.ctx
@@ -101,7 +102,8 @@ unsafe fn factory_delete(g: *mut c_void, cf: *mut c_void) -> u64 {
     let req = new_request(g, id, true, NULL, NULL);
     protect(g, req);
     let ctx = {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.reqs.insert(id, req);
         c.inflight += 1;
         c.ctx
@@ -124,7 +126,8 @@ unsafe fn server_promise(
     protect(g, rej);
     let id = super::next_id();
     let ctx = {
-        let mut c = cl(g).borrow_mut();
+        let client = cl(g);
+        let mut c = client.lock().unwrap();
         c.promises.insert(id, (res, rej, kind));
         c.inflight += 1;
         c.ctx
@@ -592,12 +595,16 @@ unsafe fn sm_persist(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 pub(super) unsafe fn get_indexed_db(g: *mut c_void, _cf: *mut c_void) -> u64 {
-    try_cl(g).map(|c| c.borrow().factory).unwrap_or(UNDEF)
+    try_cl(g)
+        .map(|c| c.lock().unwrap().factory)
+        .unwrap_or(UNDEF)
 }
 
 #[crate::host_fn]
 pub(super) unsafe fn get_storage(g: *mut c_void, _cf: *mut c_void) -> u64 {
-    try_cl(g).map(|c| c.borrow().storage).unwrap_or(UNDEF)
+    try_cl(g)
+        .map(|c| c.lock().unwrap().storage)
+        .unwrap_or(UNDEF)
 }
 
 // ---------------------------------------------------------------------------
@@ -607,12 +614,12 @@ pub(super) unsafe fn get_storage(g: *mut c_void, _cf: *mut c_void) -> u64 {
 /// A child JSClassRef: same box type as `parent` (whose finalizer frees it —
 /// JSC runs every finalizer up the chain, so the child must have none), its
 /// own class name for `Object.prototype.toString`.
-unsafe fn sub_class(name: &str, parent: capi::JSClassRef) -> capi::JSClassRef {
+unsafe fn sub_class(g: *mut c_void, name: &str, parent: capi::JSClassRef) -> capi::JSClassRef {
     let cname = std::ffi::CString::new(name).unwrap();
     let mut def = capi::JSClassDefinition::empty();
     def.class_name = cname.as_ptr();
     def.parent_class = parent;
-    capi::JSClassCreate(&def)
+    own_host_class(g, capi::JSClassCreate(&def))
 }
 
 unsafe fn inherit(g: *mut c_void, child: &Class, parent: &Class) {
@@ -794,13 +801,9 @@ pub(super) unsafe fn install_classes(g: *mut c_void, ev_proto: u64, et_proto: u6
     // `@@iterator` = %Array.prototype.values% (Array.from / for…of work).
     let array_proto = get(g, get(g, global, "Array"), "prototype");
     let values = get(g, array_proto, "values");
-    glue::rjs_define(
-        g,
-        string_list.proto,
-        glue::rjs_atom_wellknown(g, 0),
-        values,
-        2,
-    );
+    let iterator = glue::rjs_atom_wellknown(g, 0);
+    glue::rjs_define(g, string_list.proto, iterator, values, 2);
+    glue::rjs_atom_free(g, iterator);
 
     let storage_manager = class(
         g,
@@ -819,21 +822,21 @@ pub(super) unsafe fn install_classes(g: *mut c_void, ev_proto: u64, et_proto: u6
         },
     );
 
-    let request_class = make_host_class::<ReqData>("IDBRequest");
-    let cursor_class = make_host_class::<CursorData>("IDBCursor");
+    let request_class = context_host_class::<ReqData>(g, "IDBRequest");
+    let cursor_class = context_host_class::<CursorData>(g, "IDBCursor");
     Classes {
-        factory: make_host_class::<Unit>("IDBFactory"),
+        factory: context_host_class::<Unit>(g, "IDBFactory"),
         request: request_class,
-        open_request: sub_class("IDBOpenDBRequest", request_class),
-        database: make_host_class::<DbData>("IDBDatabase"),
-        transaction: make_host_class::<TxData>("IDBTransaction"),
-        store: make_host_class::<StoreData>("IDBObjectStore"),
-        index: make_host_class::<IndexData>("IDBIndex"),
+        open_request: sub_class(g, "IDBOpenDBRequest", request_class),
+        database: context_host_class::<DbData>(g, "IDBDatabase"),
+        transaction: context_host_class::<TxData>(g, "IDBTransaction"),
+        store: context_host_class::<StoreData>(g, "IDBObjectStore"),
+        index: context_host_class::<IndexData>(g, "IDBIndex"),
         cursor: cursor_class,
-        cursor_value: sub_class("IDBCursorWithValue", cursor_class),
-        key_range: make_host_class::<RangeData>("IDBKeyRange"),
-        string_list: make_host_class::<ListData>("DOMStringList"),
-        storage_manager: make_host_class::<Unit>("StorageManager"),
+        cursor_value: sub_class(g, "IDBCursorWithValue", cursor_class),
+        key_range: context_host_class::<RangeData>(g, "IDBKeyRange"),
+        string_list: context_host_class::<ListData>(g, "DOMStringList"),
+        storage_manager: context_host_class::<Unit>(g, "StorageManager"),
         factory_proto: factory.proto,
         request_proto: request.proto,
         open_request_proto: open_request.proto,

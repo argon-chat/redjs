@@ -1121,17 +1121,17 @@ struct WsClasses {
 unsafe impl Send for WsClasses {}
 unsafe impl Sync for WsClasses {}
 
-fn classes_reg() -> &'static Mutex<HashMap<usize, &'static WsClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static WsClasses>>> = OnceLock::new();
+fn classes_reg() -> &'static Mutex<HashMap<usize, Arc<WsClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<WsClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static WsClasses {
+fn classes(g: *mut c_void) -> Arc<WsClasses> {
     classes_reg()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::websocket not installed")
 }
 
@@ -1177,7 +1177,7 @@ unsafe fn this_ws<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut WsData>
 /// Slot bag of an Event subclass — the same `[[s_event]]` object `events.rs`
 /// dispatches against, never a second store.
 unsafe fn slots(g: *mut c_void, obj: u64) -> Option<u64> {
-    let s = get_a(g, obj, state(g).s_event);
+    let s = get_a(g, obj, with_state(g, |s| s.s_event));
     if is_cell(s) {
         Some(s)
     } else {
@@ -1275,7 +1275,7 @@ unsafe fn message_event_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let obj = ordinary_create(
         g,
         cf_new_target(cf),
-        state(g).message_event_proto.load(Ordering::Relaxed),
+        with_state(g, |s| s.message_event_proto),
     );
     init_message_event(g, obj, cf_arg(cf, 0), cf_arg(cf, 1));
     obj
@@ -1356,7 +1356,7 @@ pub(crate) unsafe fn new_message_event_with_id(
     origin: &str,
     last_event_id: &str,
 ) -> u64 {
-    let obj = new_object(g, state(g).message_event_proto.load(Ordering::Relaxed));
+    let obj = new_object(g, with_state(g, |s| s.message_event_proto));
     events::init_event(g, obj, js_string(g, ty), UNDEF, false);
     if let Some(s) = slots(g, obj) {
         define(g, s, "isTrusted", TRUE, 0);
@@ -1664,7 +1664,7 @@ unsafe fn ws_binary_type_set(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn ws_send(g: *mut c_void, cf: *mut c_void) -> u64 {
     let arg = cf_arg(cf, 0);
     // The payload must be read out of JS memory BEFORE anything can allocate.
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let payload: (u8, Vec<u8>) = if glue::rjs_kind(g, arg) == 5 {
         (
             OP_TEXT,
@@ -1919,13 +1919,11 @@ pub(super) unsafe fn install_message_event(g: *mut c_void, event_proto: u64, pub
         },
     );
 
-    state(g)
-        .message_event_proto
-        .store(message_event.proto, Ordering::Relaxed);
+    update_state(g, |s| s.message_event_proto = message_event.proto);
 }
 
 pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64) {
-    let socket_class = make_host_class::<WsData>("WebSocket");
+    let socket_class = context_host_class::<WsData>(g, "WebSocket");
     install_message_event(g, event_proto, true);
     let close_event = define_class(
         g,
@@ -1981,13 +1979,13 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64)
         define(g, socket.proto, name, enc_i32(v), 1 | 2 | 4);
     }
 
-    let c: &'static WsClasses = Box::leak(Box::new(WsClasses {
+    let c: Arc<WsClasses> = Arc::new(WsClasses {
         socket,
         socket_class,
         close_event,
-        s_handlers: atom_priv(g, "redjs#wsHandlers"),
-    }));
-    classes_reg().lock().unwrap().insert(g as usize, c);
+        s_handlers: context_private_key(g, "redjs#wsHandlers"),
+    });
+    classes_reg().lock().unwrap().insert(g as usize, c.clone());
 
     super::streams::install_websocket(g, &c.socket);
 }

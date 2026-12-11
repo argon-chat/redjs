@@ -31,7 +31,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::util::*;
 use crate::capi;
@@ -112,13 +112,13 @@ struct DomClasses {
 unsafe impl Send for DomClasses {}
 unsafe impl Sync for DomClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static DomClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static DomClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<DomClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<DomClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> Option<&'static DomClasses> {
-    registry().lock().unwrap().get(&(g as usize)).copied()
+fn classes(g: *mut c_void) -> Option<Arc<DomClasses>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 pub(crate) fn forget(gone: crate::context::Gone) {
@@ -185,7 +185,7 @@ pub unsafe fn create(g: *mut c_void, name: &str, msg: &str) -> u64 {
     };
     make(
         g,
-        c,
+        &c,
         c.dom.proto,
         js_string(g, name),
         js_string(g, msg),
@@ -202,7 +202,7 @@ pub(super) unsafe fn create_for_subclass(
 ) -> u64 {
     make(
         g,
-        classes(g).unwrap(),
+        &classes(g).unwrap(),
         proto,
         js_string(g, name),
         message,
@@ -227,7 +227,7 @@ pub unsafe fn create_quota_exceeded(
     let name = js_string(g, "QuotaExceededError");
     make(
         g,
-        c,
+        &c,
         c.quota.proto,
         name,
         js_string(g, msg),
@@ -261,10 +261,10 @@ pub unsafe fn rejected_with(g: *mut c_void, reason: u64) -> u64 {
 /// `DOMException.prototype`.
 pub unsafe fn parts(g: *mut c_void, v: u64) -> Option<Parts> {
     let c = classes(g)?;
-    let slots = slot_of(g, c, v)?;
+    let slots = slot_of(g, &c, v)?;
     let name = read_string(g, get(g, slots, "name")).unwrap_or_default();
     let message = read_string(g, get(g, slots, "message")).unwrap_or_default();
-    let quota = if is_quota(g, c, v) {
+    let quota = if is_quota(g, &c, v) {
         let n = |k: &str| dec_f64(get(g, slots, k));
         Some((n("quota"), n("requested")))
     } else {
@@ -291,8 +291,8 @@ pub unsafe fn from_parts(g: *mut c_void, p: &Parts) -> u64 {
 /// surrogate in a message survives, which [`parts`]' `String` would not).
 pub(crate) unsafe fn raw_parts(g: *mut c_void, v: u64) -> Option<(u64, u64, Option<(u64, u64)>)> {
     let c = classes(g)?;
-    let slots = slot_of(g, c, v)?;
-    let quota = if is_quota(g, c, v) {
+    let slots = slot_of(g, &c, v)?;
+    let quota = if is_quota(g, &c, v) {
         Some((get(g, slots, "quota"), get(g, slots, "requested")))
     } else {
         None
@@ -315,7 +315,7 @@ pub(crate) unsafe fn from_raw(
     } else {
         c.dom.proto
     };
-    Some(make(g, c, proto, name, message, quota))
+    Some(make(g, &c, proto, name, message, quota))
 }
 
 unsafe fn slot_of(g: *mut c_void, c: &DomClasses, v: u64) -> Option<u64> {
@@ -366,7 +366,7 @@ unsafe fn dom_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Ok(proto) = proto_from(g, cf_new_target(cf), c.dom.proto) else {
         return UNDEF;
     };
-    make(g, c, proto, name, message, None)
+    make(g, &c, proto, name, message, None)
 }
 
 /// One `double` member of `QuotaExceededErrorOptions`: absent → None,
@@ -442,7 +442,7 @@ unsafe fn quota_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let name = js_string(g, "QuotaExceededError");
     make(
         g,
-        c,
+        &c,
         proto,
         name,
         message,
@@ -455,11 +455,11 @@ macro_rules! slot_getter {
         #[crate::host_fn]
         unsafe fn $fn_name(g: *mut c_void, cf: *mut c_void) -> u64 {
             let this = cf_this(cf);
-            let slots = classes(g).and_then(|c| slot_of(g, c, this));
+            let slots = classes(g).as_ref().and_then(|c| slot_of(g, c, this));
             match slots {
                 Some(s)
                     if $iface != "QuotaExceededError"
-                        || classes(g).is_some_and(|c| is_quota(g, c, this)) =>
+                        || classes(g).is_some_and(|c| is_quota(g, &c, this)) =>
                 {
                     get(g, s, $slot)
                 }
@@ -499,7 +499,7 @@ pub unsafe fn install(g: *mut c_void) {
 }
 
 pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
-    let s_dom = atom_priv(g, "redjs#domexception");
+    let s_dom = context_private_key(g, "redjs#domexception");
     let global = glue::rjs_global(g);
     let error_proto = get(g, get(g, global, "Error"), "prototype");
 
@@ -550,7 +550,7 @@ pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
         dom.ctor as usize as capi::JSValueRef,
     );
 
-    let boxed: &'static DomClasses = Box::leak(Box::new(DomClasses { dom, quota, s_dom }));
+    let boxed: Arc<DomClasses> = Arc::new(DomClasses { dom, quota, s_dom });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

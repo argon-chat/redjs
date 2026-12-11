@@ -22,7 +22,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::util::*;
 use crate::capi;
@@ -348,17 +348,17 @@ struct GeomClasses {
 unsafe impl Send for GeomClasses {}
 unsafe impl Sync for GeomClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static GeomClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static GeomClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<GeomClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<GeomClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static GeomClasses {
+fn classes(g: *mut c_void) -> Arc<GeomClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::geometry not installed")
 }
 
@@ -389,8 +389,8 @@ pub unsafe fn new_point(g: *mut c_void, p: [f64; 4]) -> u64 {
 
 use super::util::proto_chain_has as has_in_chain;
 
-fn classes_opt(g: *mut c_void) -> Option<&'static GeomClasses> {
-    registry().lock().unwrap().get(&(g as usize)).copied()
+fn classes_opt(g: *mut c_void) -> Option<Arc<GeomClasses>> {
+    registry().lock().unwrap().get(&(g as usize)).cloned()
 }
 
 /// `(x, y, z, w, read_only)` of a DOMPoint / DOMPointReadOnly — read-only
@@ -1268,7 +1268,7 @@ unsafe fn static_from_array(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let point_class = make_host_class::<PointData>("DOMPoint");
+    let point_class = context_host_class::<PointData>(g, "DOMPoint");
     let point_ro = define_class(
         g,
         &ClassSpec {
@@ -1307,7 +1307,7 @@ pub unsafe fn install(g: *mut c_void) {
         },
     );
 
-    let rect_class = make_host_class::<RectData>("DOMRect");
+    let rect_class = context_host_class::<RectData>(g, "DOMRect");
     let rect_ro = define_class(
         g,
         &ClassSpec {
@@ -1361,7 +1361,7 @@ pub unsafe fn install(g: *mut c_void) {
         2,
     );
 
-    let matrix_class = make_host_class::<MatrixData>("DOMMatrix");
+    let matrix_class = context_host_class::<MatrixData>(g, "DOMMatrix");
     let ro = define_class(
         g,
         &ClassSpec {
@@ -1435,7 +1435,7 @@ pub unsafe fn install(g: *mut c_void) {
         );
     }
 
-    let boxed: &'static GeomClasses = Box::leak(Box::new(GeomClasses {
+    let boxed: Arc<GeomClasses> = Arc::new(GeomClasses {
         matrix_class,
         ro,
         rw,
@@ -1445,7 +1445,7 @@ pub unsafe fn install(g: *mut c_void) {
         rect_class,
         rect_ro,
         rect_rw,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

@@ -35,6 +35,10 @@ members = ["webgpu"]
 # cdylib when available) explicitly.
 crate-type = ["rlib"]
 
+[[bench]]
+name = "native_dispatch"
+harness = false
+
 [dependencies]
 redjs-macros = { path = "macros", version = "0.12.0" }
 # Image decoding for the web shim (HTMLImageElement / createImageBitmap).

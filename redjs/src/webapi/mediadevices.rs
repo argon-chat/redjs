@@ -58,7 +58,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use firewheel::cpal::cpal::DeviceId;
@@ -263,17 +263,17 @@ struct MdClasses {
 unsafe impl Send for MdClasses {}
 unsafe impl Sync for MdClasses {}
 
-fn classes_reg() -> &'static Mutex<HashMap<usize, &'static MdClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static MdClasses>>> = OnceLock::new();
+fn classes_reg() -> &'static Mutex<HashMap<usize, Arc<MdClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<MdClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static MdClasses {
+fn classes(g: *mut c_void) -> Arc<MdClasses> {
     classes_reg()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::mediadevices not installed")
 }
 
@@ -598,7 +598,7 @@ unsafe fn md_get_user_media(g: *mut c_void, _cf: *mut c_void) -> u64 {
 
 /// Is anything actually listening for `devicechange` on this object?
 unsafe fn has_device_change_listener(g: *mut c_void, obj: u64) -> bool {
-    let st = state(g);
+    let st = with_state(g, |s| *s);
     let list = get_a(g, obj, st.s_listeners);
     if is_cell(list) {
         let n = array_len(g, list);
@@ -643,7 +643,7 @@ pub unsafe fn pump(g: *mut c_void) {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let s_md = atom_priv(g, "redjs#mediaDevices");
+    let s_md = context_private_key(g, "redjs#mediaDevices");
 
     let info = define_class(
         g,
@@ -698,7 +698,7 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         },
     );
 
-    let boxed: &'static MdClasses = Box::leak(Box::new(MdClasses { info, input, s_md }));
+    let boxed: Arc<MdClasses> = Arc::new(MdClasses { info, input, s_md });
     classes_reg().lock().unwrap().insert(g as usize, boxed);
 
     // The singleton. `navigator` may already exist (the host is free to define

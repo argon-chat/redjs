@@ -137,3 +137,7 @@ tear down a context.
 ShortRun is useful for a first comparison. For numbers intended for publication,
 repeat on an otherwise idle machine and run the steady-state suites without
 `--job short` to let BenchmarkDotNet collect its normal measurement set.
+
+## Native callback dispatch
+
+From the redjs crate, run `cargo bench --no-default-features --bench native_dispatch --target x86_64-pc-windows-msvc`. Each sample prints the time in microseconds for one million JavaScript-to-C calls, half bare callbacks and half callbacks with data. Each process warms up twice and reports six samples.
