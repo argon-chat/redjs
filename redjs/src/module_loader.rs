@@ -10,6 +10,10 @@ use std::rc::Rc;
 
 pub trait ModuleLoader {
     fn resolve(&self, specifier: &str, referrer: &str) -> Result<String, String>;
+    /// Recognizes an internal key when JSC revisits the fetched root during linking.
+    fn is_resolved_key(&self, _key: &str) -> bool {
+        false
+    }
     fn fetch(&self, key: &str, referrer: &str, request: Fetch);
     fn import_meta(&self, _context: &Context, _key: &str, _meta: Value) {}
     fn error(&self, context: &Context, message: &str) -> Value {
@@ -25,9 +29,14 @@ pub(crate) fn forget(gone: Gone) {
     LOADERS.with(|loaders| loaders.borrow_mut().remove(&gone.key));
 }
 
+/// A fresh loader thread selects no AOT image and can run source on builds with an interpreter.
+pub const fn source_available() -> bool {
+    !cfg!(feature = "no-interpreter")
+}
+
 /// Creates a new source VM with private resolve and fetch hooks.
 pub fn context(loader: Rc<dyn ModuleLoader>) -> Result<Context, &'static str> {
-    if cfg!(feature = "no-interpreter") {
+    if !source_available() {
         return Err("This host has no interpreter for module source");
     }
     unsafe {
@@ -123,14 +132,22 @@ unsafe extern "C" fn loader_meta(g: *mut c_void, key: u64, meta: u64) {
     }
 }
 
-unsafe extern "C" fn redjs_loader_resolve(g: *mut c_void, name: u64, referrer: u64) -> u64 {
+unsafe extern "C" fn redjs_loader_resolve(
+    g: *mut c_void,
+    name: u64,
+    referrer: u64,
+    use_import_map: bool,
+) -> u64 {
     let c = Context::from_raw(g);
     let key = c.read_string(Value(name)).unwrap_or_default();
     let from = c.read_string(Value(referrer)).unwrap_or_default();
     let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        loader(g)
-            .ok_or("The module loader has closed".to_owned())?
-            .resolve(&key, &from)
+        let loader = loader(g).ok_or("The module loader has closed".to_owned())?;
+        if !use_import_map && loader.is_resolved_key(&key) {
+            Ok(key.clone())
+        } else {
+            loader.resolve(&key, &from)
+        }
     }))
     .unwrap_or_else(|_| Err("The module resolver panicked".into()));
     match resolved {
@@ -186,6 +203,10 @@ mod tests {
             }
         }
 
+        fn is_resolved_key(&self, key: &str) -> bool {
+            key == "plugin:dep"
+        }
+
         fn fetch(&self, key: &str, _: &str, request: Fetch) {
             match key {
                 "plugin:dep" => request.source(self.0, key),
@@ -206,6 +227,11 @@ mod tests {
             c.drain_microtasks();
             let (status, value) = c.promise_info(promise).unwrap();
             assert_eq!(status, 1, "{:?}", c.to_rust_string(value));
+            assert_eq!(value.as_number(), Some(expected));
+            let promise = c.eval("import('./dep').then(m => m.value)").unwrap();
+            c.drain_microtasks();
+            let (status, value) = c.promise_info(promise).unwrap();
+            assert_eq!(status, 1);
             assert_eq!(value.as_number(), Some(expected));
             unsafe { crate::agent::destroy(c.raw(), None).unwrap() };
         }

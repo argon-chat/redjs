@@ -639,7 +639,7 @@ extern "C" int32_t rjs_eval8(void* g, const char* src, size_t len, const char* u
 }
 
 namespace {
-using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t);
+using ResolveModule = uint64_t (*)(void*, uint64_t, uint64_t, bool);
 using FetchModule = void (*)(void*, uint64_t, uint64_t, uint64_t);
 using ModuleMeta = void (*)(void*, uint64_t, uint64_t);
 using ReportException = void (*)(void*, uint64_t);
@@ -655,10 +655,10 @@ void reportForContext(JSGlobalObject* global, Exception* exception)
     static_cast<const ModuleMethods*>(global->globalObjectMethodTable())->report(global, JSValue::encode(exception->value()));
 }
 
-Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool)
+Identifier resolveForContext(JSGlobalObject* global, JSModuleLoader*, JSValue name, JSValue referrer, RefPtr<ScriptFetcher>, bool useImportMap)
 {
     auto* hooks = static_cast<const ModuleMethods*>(global->globalObjectMethodTable());
-    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer)));
+    auto result = JSValue::decode(hooks->resolve(global, JSValue::encode(name), JSValue::encode(referrer), useImportMap));
     return result.isString() ? result.toPropertyKey(global) : Identifier();
 }
 
@@ -1439,6 +1439,13 @@ extern "C" int32_t rjs_function_create(void* g, const char16_t* name, size_t nam
     JSFunction* f = JSFunction::create(vm, go, arity, n, reinterpret_cast<RawHostFn>(sysvFn), ImplementationVisibility::Public);
     *out = JSValue::encode(JSValue(f));
     return RJS_OK;
+}
+
+extern "C" void rjs_on_collect(void* g, uint64_t object, size_t index, void (*done)(size_t))
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    vm.heap.addFinalizer(JSValue::decode(object).asCell(), [index, done](JSCell*) { done(index); });
 }
 
 struct RjsProfileFunctionInfo {

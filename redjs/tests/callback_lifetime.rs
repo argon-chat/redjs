@@ -17,6 +17,39 @@ fn destroying_contexts_returns_their_callback_slots_and_captures() {
         .function("live", 0, |_, _| redjs::api::Value::int32(7).0)
         .unwrap();
     main.global_set("live", survivor).unwrap();
+    unsafe {
+        let group = redjs::capi::JSContextGetGroup(main.raw());
+        let other = redjs::capi::JSGlobalContextCreateInGroup(group, std::ptr::null_mut());
+        let realm = Context::from_raw(other);
+        let old = realm
+            .function("original", 0, |_, _| redjs::api::Value::int32(3).0)
+            .unwrap();
+        main.global_set("retained", old).unwrap();
+        assert_eq!(main.eval("retained()").unwrap().as_number(), Some(3.0));
+        redjs::ffi::redjs_context_release(other);
+        let replacement = main
+            .function("replacement", 0, |_, _| redjs::api::Value::int32(9).0)
+            .unwrap();
+        main.global_set("replacement", replacement).unwrap();
+        assert!(main
+            .eval("retained() === undefined && replacement() === 9")
+            .unwrap()
+            .as_bool()
+            .unwrap());
+    }
+    let raw = main.raw() as usize;
+    let message = agent::spawn("callback-affinity-test".into(), move || {
+        // SAFETY: the owner is waiting and the C API serializes VM entry.
+        let other = unsafe { Context::from_raw(raw as _) };
+        let rejected = other
+            .eval("try { live(); 'called' } catch (e) { e.message }")
+            .unwrap();
+        other.to_rust_string(rejected).unwrap()
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    assert!(message.contains("registering thread"), "{message}");
     let entry = std::thread::spawn(|| {
         trampoline::acquire_closure(|_, _| redjs::api::Value::int32(23).0).unwrap() as usize
     })
