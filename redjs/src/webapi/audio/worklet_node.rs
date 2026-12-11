@@ -638,7 +638,7 @@ mod tests {
           }
           constructor(options) {
             super();
-            this.seen = 0;
+            this.reportBlocks = options.processorOptions?.reportBlocks;
             this.port.onmessage = (e) => {
               this.port.postMessage({ echo: e.data, options: options.processorOptions,
                 rate: sampleRate, frame: currentFrame, shape: [options.numberOfInputs, options.numberOfOutputs] });
@@ -647,7 +647,7 @@ mod tests {
           process(inputs, outputs, parameters) {
             const amount = parameters.amount[0];
             for (const channel of outputs[0]) channel.fill(amount);
-            if (++this.seen === 4) this.port.postMessage({ rendered: outputs[0].length, frames: outputs[0][0].length });
+            if (this.reportBlocks) this.port.postMessage({ rendered: outputs[0].length, frames: outputs[0][0].length });
             return true;
           }
         }
@@ -719,40 +719,41 @@ mod tests {
 
     #[test]
     fn a_processor_renders_what_the_graph_hears() {
-        let c = ctx();
+        use super::super::worklet_bridge::{LEAD_FRAMES, QUANTUM};
+        use super::super::{channel_tests, jsc_tests::analyser_rms};
+        let c = channel_tests::stereo();
         load(&c, MODULE);
         s(
             &c,
-            "globalThis.__n = new AudioWorkletNode(__ctx, 'scale', { numberOfInputs: 0 });
+            "globalThis.__n = new AudioWorkletNode(__ctx, 'scale', {
+               numberOfInputs: 0, processorOptions: { reportBlocks: true } });
              globalThis.__an = __ctx.createAnalyser(); __an.fftSize = 1024;
              globalThis.__got = []; __n.port.onmessage = (e) => __got.push(e.data);
              __n.connect(__an); 'ok'",
         );
-        // No connection to the destination: nothing reaches the speakers.
-        if super::super::jsc_tests::pump_for(&c, 150) {
-            wait_for(
-                &c,
-                "__got.some((m) => m.rendered === 2 && m.frames === 128)",
-            );
-            use super::super::jsc_tests::{analyser_rms, pump_until_rendered};
-            let now: f64 = s(&c, "__ctx.currentTime").parse().unwrap();
-            assert!(pump_until_rendered(&c, now + 0.3, 3000));
+        let mut pulled = 0;
+        let mut check = |expected: f64| {
+            // Drain the source's lookahead and fill the analyser's 1024-frame window.
+            for _ in 0..(LEAD_FRAMES + 1024).div_ceil(QUANTUM) {
+                // The next process() call means the previous block is in the output ring.
+                wait_for(&c, &format!("__got.length >= {}", pulled + 2));
+                channel_tests::render(&c, 2, 1);
+                pulled += 1;
+            }
             let rms = analyser_rms(&c, "__an");
             assert!(
-                (rms - 0.5).abs() < 1e-3,
-                "the processor's 0.5 came out as {rms}"
+                (rms - expected).abs() < 1e-3,
+                "the processor's {expected} came out as {rms}"
             );
-            s(&c, "__n.parameters.get('amount').value = 0.125; 'ok'");
-            let now: f64 = s(&c, "__ctx.currentTime").parse().unwrap();
-            assert!(pump_until_rendered(&c, now + 0.4, 3000));
-            let rms = analyser_rms(&c, "__an");
-            assert!(
-                (rms - 0.125).abs() < 1e-3,
-                "the parameter's 0.125 came out as {rms}"
-            );
-        } else {
-            eprintln!("[audio-worklet-probe] no hardware clock; the processor was not heard");
-        }
+        };
+        check(0.5);
+        s(&c, "__n.parameters.get('amount').value = 0.125; 'ok'");
+        check(0.125);
+        ok(&c, "__got.every(m => m.rendered === 2 && m.frames === 128)");
+        assert_eq!(
+            s(&c, "Math.round(__ctx.currentTime * __ctx.sampleRate)"),
+            (pulled * QUANTUM).to_string(),
+        );
         s(&c, "__ctx.close(); 'ok'");
     }
 
