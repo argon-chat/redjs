@@ -309,7 +309,7 @@ pub struct Serialized {
 /// # Safety
 /// `g` must be a live context with the web API installed, on its thread.
 pub unsafe fn serialize(g: *mut c_void, v: u64, opts: &Options) -> Result<Serialized, u64> {
-    encode(g, v, opts, None)
+    encode(g, v, opts, None, None)
 }
 
 /// Clones data and ArrayBuffers between private VMs. The budget callback admits the total
@@ -331,6 +331,32 @@ pub unsafe fn serialize_isolate(
             transfer,
         },
         Some(account),
+        None,
+    )
+}
+
+type CheckClone<'a> = dyn FnMut(&[u8], &[usize]) -> bool + 'a;
+
+/// Checks a process-bound clone and its fixed-size buffer lengths before committing transfers.
+///
+/// # Safety
+/// The values belong to the live context on this thread. Neither callback may enter JS.
+pub unsafe fn serialize_isolate_checked(
+    g: *mut c_void,
+    v: u64,
+    transfer: &[u64],
+    account: &mut dyn FnMut(usize) -> bool,
+    check: &mut CheckClone<'_>,
+) -> Result<Serialized, u64> {
+    encode(
+        g,
+        v,
+        &Options {
+            for_storage: false,
+            transfer,
+        },
+        Some(account),
+        Some(check),
     )
 }
 
@@ -339,6 +365,7 @@ unsafe fn encode(
     v: u64,
     opts: &Options,
     account: Option<&mut dyn FnMut(usize) -> bool>,
+    check: Option<&mut CheckClone<'_>>,
 ) -> Result<Serialized, u64> {
     let _lock = Locked::new(g);
     let Some(it) = intrinsics(g) else {
@@ -374,7 +401,7 @@ unsafe fn encode(
     e.validate_transfer(opts.transfer)?;
     e.value(v, 0)?;
     e.admit(0)?;
-    e.transfer(opts.transfer)?;
+    e.transfer(opts.transfer, check)?;
     let bytes = core::mem::take(&mut e.out);
     let attachments = core::mem::take(&mut e.attachments)
         .into_iter()
@@ -1249,8 +1276,9 @@ impl Enc<'_> {
     /// ran script (getters), so every object is checked again first, and the
     /// copies are made, before the first one is taken: past that point
     /// nothing fails, and a failure before it leaves every object as it was.
-    unsafe fn transfer(&mut self, transfer: &[u64]) -> R {
+    unsafe fn transfer(&mut self, transfer: &[u64], check: Option<&mut CheckClone<'_>>) -> R {
         let g = self.g;
+        let mut lengths = check.as_ref().map(|_| Vec::with_capacity(transfer.len()));
         let mut copies: Vec<Option<Attachment>> = Vec::with_capacity(transfer.len());
         for (i, &t) in transfer.iter().enumerate() {
             let (_, tg) = self.attach_of[&t];
@@ -1270,6 +1298,15 @@ impl Enc<'_> {
                     .transferred_bytes
                     .saturating_add(usize::try_from(info.byte_length).unwrap_or(usize::MAX));
                 self.admit(0)?;
+                if let Some(lengths) = &mut lengths {
+                    if info.flags & brand::F_RESIZABLE != 0 {
+                        return Err(dce(
+                            g,
+                            "Resizable buffers cannot cross a process isolate boundary.",
+                        ));
+                    }
+                    lengths.push(info.byte_length as usize);
+                }
                 if info.byte_length == 0 || info.flags & brand::F_MOVABLE == 0 {
                     let n = info.byte_length;
                     let mut bytes = Vec::new();
@@ -1296,6 +1333,14 @@ impl Enc<'_> {
                 ));
             }
             copies.push(copy);
+        }
+        if let Some((check, lengths)) = check.zip(lengths) {
+            if !check(&self.out, &lengths) {
+                return Err(dce(
+                    g,
+                    "This value cannot cross a process isolate boundary.",
+                ));
+            }
         }
         for ((i, &t), copy) in transfer.iter().enumerate().zip(copies) {
             let (_, tg) = self.attach_of[&t];
@@ -2990,6 +3035,34 @@ mod tests {
             },
         )
         .map_err(|e| c.error_info(crate::api::Value(e)).0)
+    }
+
+    #[test]
+    fn process_check_precedes_transfer_commit() {
+        let c = ctx();
+        let v = c.eval("globalThis.b = new ArrayBuffer(16); [b]").unwrap();
+        let buffer = c.global_get("b").unwrap();
+        unsafe {
+            assert!(serialize_isolate_checked(
+                c.raw(),
+                v.0,
+                &[buffer.0],
+                &mut |_| true,
+                &mut |_, sizes| {
+                    assert_eq!(sizes, &[16]);
+                    false
+                }
+            )
+            .is_err());
+            assert_eq!(c.eval("b.byteLength").unwrap().as_number(), Some(16.));
+            let data =
+                serialize_isolate_checked(c.raw(), v.0, &[buffer.0], &mut |_| true, &mut |_, _| {
+                    true
+                })
+                .unwrap();
+            assert_eq!(data.attachments.len(), 1);
+            assert_eq!(c.eval("b.byteLength").unwrap().as_number(), Some(0.));
+        }
     }
 
     #[test]
