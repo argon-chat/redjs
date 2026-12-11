@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::util::*;
 use crate::capi;
@@ -293,17 +293,17 @@ struct StreamClasses {
 unsafe impl Send for StreamClasses {}
 unsafe impl Sync for StreamClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static StreamClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static StreamClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<StreamClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<StreamClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static StreamClasses {
+fn classes(g: *mut c_void) -> Arc<StreamClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::streams not installed")
 }
 
@@ -605,7 +605,7 @@ unsafe fn w_reset_queue(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let readable_cls = make_host_class::<ReadableCore>("RedReadableCore");
+    let readable_cls = context_host_class::<ReadableCore>(g, "RedReadableCore");
     let readable = define_class(
         g,
         &ClassSpec {
@@ -637,7 +637,7 @@ pub unsafe fn install(g: *mut c_void) {
         },
     );
 
-    let writable_cls = make_host_class::<WritableCore>("RedWritableCore");
+    let writable_cls = context_host_class::<WritableCore>(g, "RedWritableCore");
     let writable = define_class(
         g,
         &ClassSpec {
@@ -679,17 +679,17 @@ pub unsafe fn install(g: *mut c_void) {
         },
     );
 
-    let slot = atom_priv(g, "redjs#stream");
+    let slot = context_private_key(g, "redjs#stream");
     let interfaces = new_object(g, NULL);
     crate::glue::rjs_define(g, crate::glue::rjs_global(g), slot, interfaces, 0);
-    let boxed: &'static StreamClasses = Box::leak(Box::new(StreamClasses {
+    let boxed: Arc<StreamClasses> = Arc::new(StreamClasses {
         slot,
         interfaces,
         readable_cls,
         readable,
         writable_cls,
         writable,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

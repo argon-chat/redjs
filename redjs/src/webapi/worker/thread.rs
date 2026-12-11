@@ -9,6 +9,7 @@ use super::super::fsutil;
 use super::super::messaging::{self, PortCore};
 use super::scope::{self, Scope};
 use super::{ScriptKind, ScriptRequest, Shared};
+use crate::agent::Locked;
 use crate::context::ContextId;
 use crate::glue;
 
@@ -94,23 +95,6 @@ impl Drop for Teardown<'_> {
                 );
             }
         }
-    }
-}
-
-/// The VM's lock, let go however the scope ends, a panic included.
-struct Locked(*mut c_void);
-
-impl Locked {
-    unsafe fn take(g: *mut c_void) -> Locked {
-        glue::rjs_lock(g);
-        Locked(g)
-    }
-}
-
-impl Drop for Locked {
-    fn drop(&mut self) {
-        // SAFETY: taken by `take` on this thread, on a context that outlives the guard.
-        unsafe { glue::rjs_unlock(self.0) };
     }
 }
 

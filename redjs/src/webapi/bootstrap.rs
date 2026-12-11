@@ -22,7 +22,7 @@ unsafe fn string_units(g: *mut c_void, value: u64) -> Result<Vec<u16>, u64> {
     let string = if glue::rjs_kind(g, value) == 5 {
         value
     } else {
-        invoke(g, state(g).global_proxy, "String", &[value])?
+        invoke(g, with_state(g, |s| s.global_proxy), "String", &[value])?
     };
     read_string16(g, string).ok_or(UNDEF)
 }
@@ -32,7 +32,7 @@ unsafe fn is_error(g: *mut c_void, value: u64) -> Result<bool, u64> {
     if kind < 8 || kind == 9 {
         return Ok(false);
     }
-    let global = state(g).global_proxy;
+    let global = with_state(g, |s| s.global_proxy);
     let error = property(g, global, "Error")?;
     let instance = property(g, property(g, global, "Symbol")?, "hasInstance")?;
     let has_instance = invoke(
@@ -101,7 +101,7 @@ unsafe fn show(g: *mut c_void, value: u64, replacer: u64) -> Result<Vec<u16>, u6
         }
         return Ok(units);
     }
-    let json = property(g, state(g).global_proxy, "JSON")?;
+    let json = property(g, with_state(g, |s| s.global_proxy), "JSON")?;
     match invoke(g, json, "stringify", &[value, replacer]) {
         Ok(serialized) if serialized != UNDEF => string_units(g, serialized),
         _ => string_units(g, value),
@@ -142,9 +142,14 @@ unsafe fn format(g: *mut c_void, args: &[u64], replacer: u64) -> Result<Vec<u16>
                     let parsed = if kind == 6 || (kind == 7 && spec != b'f') {
                         value
                     } else if spec == b'f' {
-                        invoke(g, state(g).global_proxy, "parseFloat", &[value])?
+                        invoke(g, with_state(g, |s| s.global_proxy), "parseFloat", &[value])?
                     } else {
-                        invoke(g, state(g).global_proxy, "parseInt", &[value, enc_i32(10)])?
+                        invoke(
+                            g,
+                            with_state(g, |s| s.global_proxy),
+                            "parseInt",
+                            &[value, enc_i32(10)],
+                        )?
                     };
                     out.extend(string_units(g, parsed)?);
                 }
@@ -179,7 +184,7 @@ pub fn set_console_hook_active(active: bool) {
 #[crate::host_fn]
 unsafe fn forward(g: *mut c_void, cf: *mut c_void) -> u64 {
     let f = crate::api::HostArgs::new(cf).callee().0;
-    let capture = get_a(g, f, state(g).s_console);
+    let capture = get_a(g, f, with_state(g, |s| s.s_console));
     let args: Vec<_> = (0..cf_argc(cf)).map(|i| cf_arg(cf, i)).collect();
     let host = get_i(g, capture, 0);
     let host_console = to_bool(g, host);
@@ -232,7 +237,7 @@ unsafe fn finish(
         let args = [get_i(g, capture, 2), js_string16(g, &units)];
         let print = get_i(g, capture, 4);
         if print == UNDEF {
-            let _ = invoke(g, state(g).global_proxy, "__rjs_print", &args);
+            let _ = invoke(g, with_state(g, |s| s.global_proxy), "__rjs_print", &args);
         } else {
             let _ = call(g, print, UNDEF, &args);
         }
@@ -245,7 +250,7 @@ unsafe fn console_assert(g: *mut c_void, cf: *mut c_void) -> u64 {
     if !to_bool(g, cf_arg(cf, 0)) {
         let mut args = vec![js_string(g, "Assertion failed:")];
         args.extend((1..cf_argc(cf)).map(|i| cf_arg(cf, i)));
-        let result = property(g, state(g).global_proxy, "console")
+        let result = property(g, with_state(g, |s| s.global_proxy), "console")
             .and_then(|c| invoke(g, c, "error", &args));
         if let Err(exc) = result {
             glue::rjs_throw(g, exc);
@@ -307,7 +312,7 @@ unsafe fn console(g: *mut c_void, global: u64, print: Option<HostFn>) -> JsResul
                 }
                 set_i(g, capture, 4, print);
                 let f = make_fn(g, "", 0, forward);
-                glue::rjs_define(g, f, state(g).s_console, capture, 0);
+                glue::rjs_define(g, f, with_state(g, |s| s.s_console), capture, 0);
                 f
             }
         };
@@ -373,7 +378,7 @@ unsafe fn element(g: *mut c_void, canvas: bool) -> JsResult {
 }
 
 unsafe fn publish(g: *mut c_void, name: &str, value: u64) -> Result<(), u64> {
-    let global = state(g).global_proxy;
+    let global = with_state(g, |s| s.global_proxy);
     let reflect = property(g, global, "Reflect")?;
     let applied = invoke(g, reflect, "set", &[global, js_string(g, name), value])?;
     if to_bool(g, applied) {
@@ -384,13 +389,13 @@ unsafe fn publish(g: *mut c_void, name: &str, value: u64) -> Result<(), u64> {
 }
 
 pub(super) unsafe fn install_console(g: *mut c_void, print: Option<HostFn>) -> Result<(), u64> {
-    let global = state(g).global_proxy;
+    let global = with_state(g, |s| s.global_proxy);
     publish(g, "console", console(g, global, print)?)?;
     Ok(())
 }
 
 pub(super) unsafe fn install(g: *mut c_void) -> Result<(), u64> {
-    let global = state(g).global_proxy;
+    let global = with_state(g, |s| s.global_proxy);
     install_console(g, None)?;
     if super::is_worker_scope(g) {
         return Ok(());

@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::capi;
 use crate::glue;
@@ -302,6 +302,55 @@ pub unsafe fn atom_priv(g: *mut c_void, name: &str) -> *mut c_void {
     glue::rjs_atom_private(g, name.as_ptr(), name.len())
 }
 
+/// A private atom owned by the web context.
+pub unsafe fn context_private_key(g: *mut c_void, name: &str) -> *mut c_void {
+    own_atom(g, atom_priv(g, name))
+}
+
+pub(super) unsafe fn own_atom(g: *mut c_void, atom: *mut c_void) -> *mut c_void {
+    shared()
+        .lock()
+        .unwrap()
+        .owned
+        .entry(g as usize)
+        .or_default()
+        .push(atom as usize);
+    atom
+}
+
+pub(super) unsafe fn context_host_class<T>(g: *mut c_void, name: &str) -> capi::JSClassRef {
+    own_host_class(g, make_host_class::<T>(name))
+}
+
+pub(super) unsafe fn own_host_class(g: *mut c_void, class: capi::JSClassRef) -> capi::JSClassRef {
+    shared()
+        .lock()
+        .unwrap()
+        .classes
+        .entry(g as usize)
+        .or_default()
+        .push(class as usize);
+    class
+}
+
+pub(crate) unsafe fn release_handles(g: *mut c_void) {
+    let key = g as usize;
+    let (names, owned, classes) = {
+        let mut registry = shared().lock().unwrap();
+        (
+            registry.names.remove(&key).unwrap_or_default(),
+            registry.owned.remove(&key).unwrap_or_default(),
+            registry.classes.remove(&key).unwrap_or_default(),
+        )
+    };
+    for atom in names.into_values().chain(owned) {
+        glue::rjs_atom_free(g, atom as _);
+    }
+    for class in classes {
+        capi::JSClassRelease(class as _);
+    }
+}
+
 /// Bumped whenever a context's state is installed or forgotten: a thread's caches of keys and
 /// states are only trusted for the generation they were filled in.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -346,13 +395,26 @@ type ListKey = (usize, usize, usize);
 /// it a name gets a one-off atom.
 const MAX_NAMES: usize = 4096;
 
-struct SendList(&'static [*mut c_void]);
-unsafe impl Send for SendList {}
+#[derive(Clone)]
+pub struct AtomKeys(Arc<[*mut c_void]>);
+
+// SAFETY: the slice owns opaque handles. Only the owning VM may use their pointees.
+unsafe impl Send for AtomKeys {}
+unsafe impl Sync for AtomKeys {}
+
+impl std::ops::Deref for AtomKeys {
+    type Target = [*mut c_void];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 #[derive(Default)]
 struct Shared {
+    owned: FastMap<usize, Vec<usize>>,
+    classes: FastMap<usize, Vec<usize>>,
     names: FastMap<usize, Names>,
-    lists: FastMap<ListKey, SendList>,
+    lists: FastMap<ListKey, AtomKeys>,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -364,8 +426,8 @@ fn shared() -> &'static Mutex<Shared> {
 struct Local {
     generation: u64,
     names: FastMap<usize, Names>,
-    lists: FastMap<ListKey, &'static [*mut c_void]>,
-    state: Option<(usize, &'static WebState)>,
+    lists: FastMap<ListKey, AtomKeys>,
+    state: Option<(usize, WebState)>,
 }
 
 thread_local! {
@@ -432,21 +494,21 @@ pub unsafe fn key(g: *mut c_void, name: &str) -> *mut c_void {
 }
 
 /// [`key`] for a whole list of names, with one lookup.
-pub unsafe fn keys(g: *mut c_void, names: &'static [&'static str]) -> &'static [*mut c_void] {
+pub unsafe fn keys(g: *mut c_void, names: &'static [&'static str]) -> AtomKeys {
     let k = (g as usize, names.as_ptr() as usize, names.len());
-    if let Some(list) = local(|l| l.lists.get(&k).copied()) {
+    if let Some(list) = local(|l| l.lists.get(&k).cloned()) {
         return list;
     }
-    let cached = shared().lock().unwrap().lists.get(&k).map(|l| l.0);
+    let cached = shared().lock().unwrap().lists.get(&k).cloned();
     let list = match cached {
         Some(list) => list,
         None => {
-            let list: &'static [*mut c_void] = Box::leak(names.iter().map(|n| key(g, n)).collect());
-            shared().lock().unwrap().lists.insert(k, SendList(list));
+            let list = AtomKeys(names.iter().map(|n| key(g, n)).collect());
+            shared().lock().unwrap().lists.insert(k, list.clone());
             list
         }
     };
-    local(|l| l.lists.insert(k, list));
+    local(|l| l.lists.insert(k, list.clone()));
     list
 }
 
@@ -715,6 +777,7 @@ pub struct ClassSpec<'a> {
     pub accessors: &'a [(&'a str, HostFn, HostFn)],
 }
 
+#[derive(Clone, Copy)]
 pub struct Class {
     pub ctor: u64,
     pub proto: u64,
@@ -1055,7 +1118,7 @@ pub unsafe fn host_data<'a, T>(g: *mut c_void, cls: capi::JSClassRef, v: u64) ->
 
 /// Everything the native web classes need per context: cached atoms (public
 /// and private), protected prototype/constructor values, host class refs.
-/// Created once at install, never freed (contexts are process-lifetime).
+#[derive(Clone, Copy)]
 pub struct WebState {
     pub g: *mut c_void,
     /// The globalThis proxy (what JS sees as `globalThis`/`window`) — NOT the
@@ -1084,7 +1147,7 @@ pub struct WebState {
 
     // Protected classes.
     pub event: Class,
-    pub(super) message_event_proto: std::sync::atomic::AtomicU64,
+    pub(super) message_event_proto: u64,
     pub custom_event: Class,
     pub event_target: Class,
     pub blob_class: capi::JSClassRef,
@@ -1107,53 +1170,63 @@ pub struct WebState {
     pub json_parse: u64,
 }
 
-struct SendPtr(*mut WebState);
-unsafe impl Send for SendPtr {}
+// SAFETY: these are opaque handles. Using a handle requires a live context and its VM lock.
+unsafe impl Send for WebState {}
 
-fn states() -> &'static Mutex<HashMap<usize, SendPtr>> {
-    static S: OnceLock<Mutex<HashMap<usize, SendPtr>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+fn states() -> &'static Mutex<HashMap<usize, WebState>> {
+    static STATES: OnceLock<Mutex<HashMap<usize, WebState>>> = OnceLock::new();
+    STATES.get_or_init(Default::default)
 }
 
-pub fn put_state(g: *mut c_void, st: WebState) -> &'static WebState {
-    let leaked: &'static WebState = Box::leak(Box::new(st));
-    states().lock().unwrap().insert(
-        g as usize,
-        SendPtr(leaked as *const WebState as *mut WebState),
+pub(super) fn put_state(g: *mut c_void, state: WebState) {
+    states().lock().unwrap().insert(g as usize, state);
+    bump_generation();
+}
+
+pub(super) fn update_state(g: *mut c_void, update: impl FnOnce(&mut WebState)) {
+    let mut states = states().lock().unwrap();
+    update(
+        states
+            .get_mut(&(g as usize))
+            .expect("redjs webapi not installed"),
     );
     bump_generation();
-    leaked
 }
 
-/// Panics if the web API was not installed for this context. Shared ref —
-/// WebState is immutable after install.
-pub fn state(g: *mut c_void) -> &'static WebState {
-    if let Some(st) = local(|l| l.state.and_then(|(k, st)| (k == g as usize).then_some(st))) {
-        return st;
-    }
-    let p = states()
-        .lock()
-        .unwrap()
-        .get(&(g as usize))
-        .map(|s| s.0)
-        .expect("redjs webapi not installed");
-    let st: &'static WebState = unsafe { &*p };
-    local(|l| l.state = Some((g as usize, st)));
-    st
+/// Reads the installed web handles. The borrow is scoped to the callback.
+pub fn with_state<R>(g: *mut c_void, read: impl FnOnce(&WebState) -> R) -> R {
+    let state = local(|l| {
+        if let Some((key, state)) = l.state {
+            if key == g as usize {
+                return state;
+            }
+        }
+        let state = *states()
+            .lock()
+            .unwrap()
+            .get(&(g as usize))
+            .expect("redjs webapi not installed");
+        l.state = Some((g as usize, state));
+        state
+    });
+    read(&state)
 }
 
 pub fn has_state(g: *mut c_void) -> bool {
     states().lock().unwrap().contains_key(&(g as usize))
 }
 
-/// `crate::context` fan-out. The leaked `WebState` stays leaked (its values
-/// were protected in a heap that no longer exists); only the key is freed so
-/// a new context at the same address installs from nothing.
 pub(crate) fn forget_state(gone: crate::context::Gone) {
     states().lock().unwrap().remove(&gone.key);
     // The atoms are left alone: their VM may already be gone.
     let mut sh = shared().lock().unwrap();
     sh.names.remove(&gone.key);
+    sh.owned.remove(&gone.key);
+    if let Some(classes) = sh.classes.remove(&gone.key) {
+        for class in classes {
+            unsafe { capi::JSClassRelease(class as _) };
+        }
+    }
     sh.lists.retain(|k, _| k.0 != gone.key);
     drop(sh);
     bump_generation();

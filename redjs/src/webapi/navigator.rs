@@ -48,7 +48,7 @@
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use super::events;
 use super::util::*;
@@ -453,8 +453,8 @@ struct NavClasses {
 unsafe impl Send for NavClasses {}
 unsafe impl Sync for NavClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static NavClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static NavClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<NavClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<NavClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -466,7 +466,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
 }
 
 unsafe fn is_navigator(g: *mut c_void, v: u64) -> bool {
-    let Some(c) = registry().lock().unwrap().get(&(g as usize)).copied() else {
+    let Some(c) = registry().lock().unwrap().get(&(g as usize)).cloned() else {
         return false;
     };
     is_cell(v) && get_a(g, v, c.s_nav) == TRUE
@@ -537,7 +537,7 @@ unsafe fn get_languages(g: *mut c_void, cf: *mut c_void) -> u64 {
     if !is_navigator(g, nav) {
         return throw_type_error(g, "Illegal invocation");
     }
-    let Some(c) = registry().lock().unwrap().get(&(g as usize)).copied() else {
+    let Some(c) = registry().lock().unwrap().get(&(g as usize)).cloned() else {
         return UNDEF;
     };
     let (s_array, s_epoch) = (c.s_languages, c.s_languages_epoch);
@@ -747,11 +747,17 @@ pub fn high_entropy_json(hints: &[String]) -> String {
 }
 
 unsafe fn parse_json(g: *mut c_void, json: &str) -> u64 {
-    call(g, state(g).json_parse, UNDEF, &[js_string(g, json)]).unwrap_or(UNDEF)
+    call(
+        g,
+        with_state(g, |s| s.json_parse),
+        UNDEF,
+        &[js_string(g, json)],
+    )
+    .unwrap_or(UNDEF)
 }
 
 unsafe fn is_ua_data(g: *mut c_void, v: u64) -> bool {
-    let Some(c) = registry().lock().unwrap().get(&(g as usize)).copied() else {
+    let Some(c) = registry().lock().unwrap().get(&(g as usize)).cloned() else {
         return false;
     };
     is_cell(v) && get_a(g, v, c.s_ua) == TRUE
@@ -818,14 +824,14 @@ unsafe fn get_user_agent_data(g: *mut c_void, cf: *mut c_void) -> u64 {
     if !is_navigator(g, nav) {
         return throw_type_error(g, "Illegal invocation");
     }
-    let Some(c) = registry().lock().unwrap().get(&(g as usize)).copied() else {
+    let Some(c) = registry().lock().unwrap().get(&(g as usize)).cloned() else {
         return UNDEF;
     };
     get_a(g, nav, c.s_ua_data)
 }
 
 unsafe fn install_ua_data(g: *mut c_void, nav: u64) {
-    let Some(c) = registry().lock().unwrap().get(&(g as usize)).copied() else {
+    let Some(c) = registry().lock().unwrap().get(&(g as usize)).cloned() else {
         return;
     };
     let class = define_class(
@@ -865,16 +871,16 @@ unsafe fn get_on_line(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let s_nav = atom_priv(g, "redjs#navigator");
+    let s_nav = context_private_key(g, "redjs#navigator");
     registry().lock().unwrap().insert(
         g as usize,
-        Box::leak(Box::new(NavClasses {
+        Arc::new(NavClasses {
             s_nav,
-            s_languages: atom_priv(g, "redjs#languages"),
-            s_languages_epoch: atom_priv(g, "redjs#languagesEpoch"),
-            s_ua_data: atom_priv(g, "redjs#uaData"),
-            s_ua: atom_priv(g, "redjs#uaDataBrand"),
-        })),
+            s_languages: context_private_key(g, "redjs#languages"),
+            s_languages_epoch: context_private_key(g, "redjs#languagesEpoch"),
+            s_ua_data: context_private_key(g, "redjs#uaData"),
+            s_ua: context_private_key(g, "redjs#uaDataBrand"),
+        }),
     );
 
     let worker = super::is_worker_scope(g);

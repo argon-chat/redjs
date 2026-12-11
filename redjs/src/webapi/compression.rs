@@ -29,7 +29,7 @@
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status};
@@ -372,17 +372,17 @@ struct ZipClasses {
 unsafe impl Send for ZipClasses {}
 unsafe impl Sync for ZipClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static ZipClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static ZipClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<ZipClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<ZipClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static ZipClasses {
+fn classes(g: *mut c_void) -> Arc<ZipClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::compression not installed")
 }
 
@@ -461,7 +461,7 @@ unsafe fn zip_finish(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let cls = make_host_class::<ZipData>("RedZip");
+    let cls = context_host_class::<ZipData>(g, "RedZip");
     let class = define_class(
         g,
         &ClassSpec {
@@ -474,7 +474,7 @@ pub unsafe fn install(g: *mut c_void) {
             accessors: &[],
         },
     );
-    let boxed: &'static ZipClasses = Box::leak(Box::new(ZipClasses { cls, class }));
+    let boxed: Arc<ZipClasses> = Arc::new(ZipClasses { cls, class });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

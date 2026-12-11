@@ -898,6 +898,6 @@ pub(super) unsafe fn install(g: *mut c_void, parent: u64) -> Classes {
         compressor,
         convolver,
         wave,
-        wave_cls: make_host_class::<WaveData>("PeriodicWave"),
+        wave_cls: context_host_class::<WaveData>(g, "PeriodicWave"),
     }
 }

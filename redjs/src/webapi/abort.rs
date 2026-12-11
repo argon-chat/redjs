@@ -8,7 +8,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::events;
 use super::util::*;
@@ -24,17 +24,17 @@ struct AbortClasses {
 unsafe impl Send for AbortClasses {}
 unsafe impl Sync for AbortClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static AbortClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static AbortClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<AbortClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<AbortClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static AbortClasses {
+fn classes(g: *mut c_void) -> Arc<AbortClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::abort not installed")
 }
 
@@ -347,7 +347,7 @@ unsafe fn ctrl_abort(g: *mut c_void, cf: *mut c_void) -> u64 {
 // ---- install -----------------------------------------------------------------
 
 pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
-    let s_abort = atom_priv(g, "redjs#abort");
+    let s_abort = context_private_key(g, "redjs#abort");
 
     let signal = define_class(
         g,
@@ -396,11 +396,11 @@ pub unsafe fn install(g: *mut c_void, event_target_proto: u64) {
         },
     );
 
-    let boxed: &'static AbortClasses = Box::leak(Box::new(AbortClasses {
+    let boxed: Arc<AbortClasses> = Arc::new(AbortClasses {
         signal,
         controller,
         s_abort,
-    }));
+    });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 

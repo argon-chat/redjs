@@ -16,11 +16,11 @@ unsafe fn crypto_bag(g: *mut c_void, receiver: u64) -> Option<u64> {
     if !is_cell(receiver) {
         return None;
     }
-    let bag = get_a(g, receiver, state(g).s_crypto);
+    let bag = get_a(g, receiver, with_state(g, |s| s.s_crypto));
     (is_cell(bag) && get(g, bag, "receiver") == receiver).then_some(bag)
 }
 unsafe fn is_subtle(g: *mut c_void, receiver: u64) -> bool {
-    is_cell(receiver) && get_a(g, receiver, state(g).s_subtle_crypto) == receiver
+    is_cell(receiver) && get_a(g, receiver, with_state(g, |s| s.s_subtle_crypto)) == receiver
 }
 #[crate::host_fn]
 unsafe fn get_subtle(g: *mut c_void, frame: *mut c_void) -> u64 {
@@ -172,12 +172,12 @@ pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
         },
     );
     let subtle = new_object(g, subtle_class.proto);
-    glue::rjs_define(g, subtle, state(g).s_subtle_crypto, subtle, 0);
+    glue::rjs_define(g, subtle, with_state(g, |s| s.s_subtle_crypto), subtle, 0);
     let crypto = new_object(g, crypto_class.proto);
     let bag = new_object(g, UNDEF);
     define(g, bag, "receiver", crypto, 0);
     define(g, bag, "subtle", subtle, 0);
-    glue::rjs_define(g, crypto, state(g).s_crypto, bag, 0);
+    glue::rjs_define(g, crypto, with_state(g, |s| s.s_crypto), bag, 0);
     define(g, glue::rjs_global(g), "crypto", crypto, 2);
 }
 

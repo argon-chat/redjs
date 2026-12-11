@@ -2522,6 +2522,13 @@ namespace {
 void dropFieldAtoms(VM&);
 }
 
+extern "C" void rjs_release_field_atoms(void* g)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    dropFieldAtoms(vm);
+}
+
 // Destroys the context's VM, on the thread that created it, with nothing of
 // it on the stack. Every context of the VM goes; any
 // reference to them after this is a use after free. 2 when JS is running.
@@ -2883,24 +2890,36 @@ struct FieldKeyHash {
 // VM's lock).
 using FieldAtoms = std::unordered_map<std::pair<uintptr_t, size_t>, std::unique_ptr<FieldAtom>, FieldKeyHash>;
 
-// Keyed by the VM's identifier: the address of a destroyed VM is given to a
-// later one, its identifier is not.
-std::unordered_map<uint64_t, FieldAtoms>& fieldAtomsOfThread()
+struct FieldAtomRegistry {
+    std::mutex lock;
+    std::unordered_map<uint64_t, std::shared_ptr<FieldAtoms>> tables;
+};
+
+FieldAtomRegistry& fieldAtomRegistry()
 {
-    // Never destroyed: a thread may end with its VM alive, and an Identifier
-    // is released under its VM's lock only.
-    static thread_local auto* atoms = new std::unordered_map<uint64_t, FieldAtoms>;
-    return *atoms;
+    static auto* registry = new FieldAtomRegistry;
+    return *registry;
+}
+
+std::shared_ptr<FieldAtoms> fieldAtomsFor(VM& vm)
+{
+    auto& registry = fieldAtomRegistry();
+    std::lock_guard guard(registry.lock);
+    auto& atoms = registry.tables[vm.identifier().toUInt64()];
+    if (!atoms)
+        atoms = std::make_shared<FieldAtoms>();
+    return atoms;
 }
 
 void dropFieldAtoms(VM& vm)
 {
-    fieldAtomsOfThread().erase(vm.identifier().toUInt64());
+    auto& registry = fieldAtomRegistry();
+    std::lock_guard guard(registry.lock);
+    registry.tables.erase(vm.identifier().toUInt64());
 }
 
-const FieldAtom& fieldAtom(VM& vm, const char* p, size_t n)
+const FieldAtom& fieldAtom(VM& vm, FieldAtoms& atoms, const char* p, size_t n)
 {
-    FieldAtoms& atoms = fieldAtomsOfThread()[vm.identifier().toUInt64()];
     auto key = std::make_pair(reinterpret_cast<uintptr_t>(p), n);
     auto it = atoms.find(key);
     if (it != atoms.end())
@@ -2917,6 +2936,7 @@ struct JsonBuilder {
     const uint8_t* p;
     const uint8_t* end;
     JSValue blobs;
+    std::shared_ptr<FieldAtoms> fieldNames { };
     // Short strings met in this build, reused: one cell for every "ok".
     struct Recent {
         const uint8_t* bytes;
@@ -2948,7 +2968,9 @@ struct JsonBuilder {
         Field& f = fields[(ptr >> 3) & 63];
         if (f.atom && f.ptr == ptr && f.len == len)
             return *f.atom;
-        const FieldAtom& atom = fieldAtom(vm, reinterpret_cast<const char*>(ptr), len);
+        if (!fieldNames)
+            fieldNames = fieldAtomsFor(vm);
+        const FieldAtom& atom = fieldAtom(vm, *fieldNames, reinterpret_cast<const char*>(ptr), len);
         f = Field { ptr, len, &atom };
         return atom;
     }

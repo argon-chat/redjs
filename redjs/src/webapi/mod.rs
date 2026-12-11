@@ -350,23 +350,23 @@ const WINDOW_ONLY: &[&str] = &[
     "TouchList",
 ];
 
-unsafe fn initial_state(g: *mut c_void) -> *mut WebState {
+unsafe fn initial_state(g: *mut c_void) {
     // Private-name internal slots + hot atoms.
-    let s_performance = atom_priv(g, "redjs#performance");
-    let s_response_body = atom_priv(g, "redjs#responseBody");
-    let s_crypto = atom_priv(g, "redjs#crypto");
-    let s_subtle_crypto = atom_priv(g, "redjs#subtleCrypto");
-    let s_listeners = atom_priv(g, "redjs#listeners");
-    let s_handler_entries = atom_priv(g, "redjs#handlerEntries");
-    let s_event = atom_priv(g, "redjs#event");
-    let s_image = atom_priv(g, "redjs#imageBitmap");
-    let s_image_request = atom_priv(g, "redjs#imageRequest");
-    let s_usp = atom_priv(g, "redjs#searchParams");
-    let s_iter_target = atom_priv(g, "redjs#iterTarget");
-    let a_type = atom(g, "type");
-    let a_cb = atom(g, "callback");
-    let a_flags = atom(g, "flags");
-    let a_handle_event = atom(g, "handleEvent");
+    let s_performance = context_private_key(g, "redjs#performance");
+    let s_response_body = context_private_key(g, "redjs#responseBody");
+    let s_crypto = context_private_key(g, "redjs#crypto");
+    let s_subtle_crypto = context_private_key(g, "redjs#subtleCrypto");
+    let s_listeners = context_private_key(g, "redjs#listeners");
+    let s_handler_entries = context_private_key(g, "redjs#handlerEntries");
+    let s_event = context_private_key(g, "redjs#event");
+    let s_image = context_private_key(g, "redjs#imageBitmap");
+    let s_image_request = context_private_key(g, "redjs#imageRequest");
+    let s_usp = context_private_key(g, "redjs#searchParams");
+    let s_iter_target = context_private_key(g, "redjs#iterTarget");
+    let a_type = key(g, "type");
+    let a_cb = key(g, "callback");
+    let a_flags = key(g, "flags");
+    let a_handle_event = key(g, "handleEvent");
 
     // JSON.parse for Response.json.
     let json_parse = {
@@ -383,14 +383,14 @@ unsafe fn initial_state(g: *mut c_void) -> *mut WebState {
     let global_proxy = get(g, crate::glue::rjs_global(g), "globalThis");
     crate::ffi::redjs_protect(g, global_proxy);
 
-    let st = put_state(
+    put_state(
         g,
         WebState {
             g,
             global_proxy,
             s_performance,
             s_response_body,
-            s_console: atom_priv(g, "redjs#console"),
+            s_console: context_private_key(g, "redjs#console"),
             s_crypto,
             s_subtle_crypto,
             s_listeners,
@@ -412,7 +412,7 @@ unsafe fn initial_state(g: *mut c_void) -> *mut WebState {
                 ctor: UNDEF,
                 proto: UNDEF,
             },
-            message_event_proto: std::sync::atomic::AtomicU64::new(UNDEF),
+            message_event_proto: UNDEF,
             event_target: Class {
                 ctor: UNDEF,
                 proto: UNDEF,
@@ -453,7 +453,6 @@ unsafe fn initial_state(g: *mut c_void) -> *mut WebState {
             json_parse,
         },
     );
-    st as *const WebState as *mut WebState
 }
 
 unsafe fn install_profile(
@@ -490,14 +489,16 @@ unsafe fn install_profile(
         define(g, crate::glue::rjs_global(g), "__rjs_print", f, 2);
     }
 
-    let st_mut = initial_state(g);
+    initial_state(g);
 
     let (event, custom_event, event_target) = events::install(g);
     let ev_proto = event.proto;
-    (*st_mut).event = event;
-    (*st_mut).custom_event = custom_event;
     let et_proto = event_target.proto;
-    (*st_mut).event_target = event_target;
+    update_state(g, |st| {
+        st.event = event;
+        st.custom_event = custom_event;
+        st.event_target = event_target;
+    });
     performance::install(g, et_proto);
 
     // Before any class whose methods throw "an X DOMException": they resolve
@@ -508,32 +509,42 @@ unsafe fn install_profile(
     textcodec::install(g);
 
     let (blob_cls, blob) = blob::install(g);
-    (*st_mut).blob_class = blob_cls;
-    (*st_mut).blob = blob;
+    update_state(g, |st| {
+        st.blob_class = blob_cls;
+        st.blob = blob;
+    });
     // File.prototype chains to Blob.prototype, so the Blob class must exist.
     file::install(g);
 
     let (url_cls, url, usp_cls, usp, usp_iter_cls, usp_iter_proto) = url::install(g);
-    (*st_mut).url_class = url_cls;
-    (*st_mut).url = url;
-    (*st_mut).usp_class = usp_cls;
-    (*st_mut).usp = usp;
-    (*st_mut).usp_iter_class = usp_iter_cls;
-    (*st_mut).usp_iter_proto = usp_iter_proto;
+    update_state(g, |st| {
+        st.url_class = url_cls;
+        st.url = url;
+        st.usp_class = usp_cls;
+        st.usp = usp;
+        st.usp_iter_class = usp_iter_cls;
+        st.usp_iter_proto = usp_iter_proto;
+    });
 
     let (bitmap_cls, bitmap, image) = image::install(g, et_proto);
-    (*st_mut).bitmap_class = bitmap_cls;
-    (*st_mut).bitmap = bitmap;
-    (*st_mut).image = image;
+    update_state(g, |st| {
+        st.bitmap_class = bitmap_cls;
+        st.bitmap = bitmap;
+        st.image = image;
+    });
 
     let (resp_cls, response) = fetch::install(g);
-    (*st_mut).response_class = resp_cls;
-    (*st_mut).response = response;
+    update_state(g, |st| {
+        st.response_class = resp_cls;
+        st.response = response;
+    });
 
     if !worker {
         let (document, elements) = dom::install(g, et_proto);
-        (*st_mut).document = document;
-        (*st_mut).elements = elements;
+        update_state(g, |st| {
+            st.document = document;
+            st.elements = elements;
+        });
     }
 
     crypto::install(g);
@@ -653,7 +664,11 @@ unsafe fn install_profile(
         return 0;
     }
     #[cfg(not(feature = "canvas"))]
-    if crate::glue::rjs_kind(g, get(g, (*st_mut).global_proxy, "OffscreenCanvas")) != 9 {
+    if crate::glue::rjs_kind(
+        g,
+        get(g, with_state(g, |s| s.global_proxy), "OffscreenCanvas"),
+    ) != 9
+    {
         let url = "redjs/bootstrap.js";
         let mut out = UNDEF;
         if crate::glue::rjs_eval8(

@@ -56,7 +56,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::events;
 use super::util::*;
@@ -268,17 +268,17 @@ struct UiClasses {
 unsafe impl Send for UiClasses {}
 unsafe impl Sync for UiClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static UiClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static UiClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<UiClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<UiClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static UiClasses {
+fn classes(g: *mut c_void) -> Arc<UiClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::uievents not installed")
 }
 
@@ -302,7 +302,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
 /// The `[[s_event]]` slot object — the same one `events.rs` fills and dispatch
 /// reads.
 unsafe fn slots(g: *mut c_void, this: u64) -> Option<u64> {
-    let s = get_a(g, this, state(g).s_event);
+    let s = get_a(g, this, with_state(g, |s| s.s_event));
     if is_cell(s) {
         Some(s)
     } else {
@@ -724,7 +724,7 @@ const DRAG: &[&str] = &["dataTransfer"];
 // ---------------------------------------------------------------------------
 
 unsafe fn slot_get(g: *mut c_void, cf: *mut c_void, key: &'static str, label: &str) -> u64 {
-    match get_in(g, cf_this(cf), state(g).s_event, key) {
+    match get_in(g, cf_this(cf), with_state(g, |s| s.s_event), key) {
         Some(v) if v == UNDEF => NULL,
         Some(v) => v,
         None => throw_type_error(g, &format!("{label} called on a non-Event")),
@@ -1919,10 +1919,10 @@ pub unsafe fn set_file_system_handle_hook(g: *mut c_void, hook: Option<HandleHoo
             handle_hooks().lock().unwrap().remove(&(g as usize));
         }
     }
-    let Some(c) = registry().lock().unwrap().get(&(g as usize)).copied() else {
+    let Some(c) = registry().lock().unwrap().get(&(g as usize)).cloned() else {
         return;
     };
-    define_handle_method(g, c, hook.is_some());
+    define_handle_method(g, &c, hook.is_some());
 }
 
 unsafe fn define_handle_method(g: *mut c_void, c: &UiClasses, present: bool) {
@@ -2134,7 +2134,7 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
         },
     );
 
-    let dt_cls = make_host_class::<DataTransferData>("DataTransfer");
+    let dt_cls = context_host_class::<DataTransferData>(g, "DataTransfer");
     let dt = define_class(
         g,
         &ClassSpec {
@@ -2163,7 +2163,7 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
         },
     );
 
-    let list_cls = make_host_class::<DtListData>("DataTransferItemList");
+    let list_cls = context_host_class::<DtListData>(g, "DataTransferItemList");
     let list = define_class(
         g,
         &ClassSpec {
@@ -2187,7 +2187,7 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
     glue::rjs_define(g, list.proto, it, values, 2);
     glue::rjs_atom_free(g, it);
 
-    let item_cls = make_host_class::<DtItemData>("DataTransferItem");
+    let item_cls = context_host_class::<DtItemData>(g, "DataTransferItem");
     let item = define_class(
         g,
         &ClassSpec {
@@ -2223,7 +2223,7 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
         },
     );
 
-    let boxed: &'static UiClasses = Box::leak(Box::new(UiClasses {
+    let boxed: Arc<UiClasses> = Arc::new(UiClasses {
         ui_event,
         mouse,
         keyboard,
@@ -2239,15 +2239,15 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) {
         list,
         item_cls,
         item,
-        s_dt: atom_priv(g, "redjs#dataTransfer"),
-        s_owner: atom_priv(g, "redjs#dataTransferOwner"),
+        s_dt: context_private_key(g, "redjs#dataTransfer"),
+        s_owner: context_private_key(g, "redjs#dataTransferOwner"),
         define_property,
         freeze,
-    }));
-    registry().lock().unwrap().insert(g as usize, boxed);
+    });
+    registry().lock().unwrap().insert(g as usize, boxed.clone());
     // A hook the host installed before this context had the classes.
     if handle_hooks().lock().unwrap().contains_key(&(g as usize)) {
-        define_handle_method(g, boxed, true);
+        define_handle_method(g, &boxed, true);
     }
 }
 

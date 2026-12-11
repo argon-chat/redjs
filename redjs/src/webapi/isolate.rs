@@ -61,23 +61,27 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
     if crate::web::install_scheduler(g, true) != 0 {
         return Err("The isolate timer functions could not be installed");
     }
-    let st = super::initial_state(g);
+    super::initial_state(g);
     let (event, custom, target) = super::events::install_profile(g, true);
     let target_proto = target.proto;
     super::websocket::install_message_event(g, event.proto, false);
-    (*st).event = event;
-    (*st).custom_event = custom;
-    (*st).event_target = target;
+    update_state(g, |st| {
+        st.event = event;
+        st.custom_event = custom;
+        st.event_target = target;
+    });
     super::domexception::install_profile(g, true);
     super::textcodec::install(g);
     let (url_class, url, usp_class, usp, iter_class, iterator) =
         super::url::install_profile(g, false);
-    (*st).url_class = url_class;
-    (*st).url = url;
-    (*st).usp_class = usp_class;
-    (*st).usp = usp;
-    (*st).usp_iter_class = iter_class;
-    (*st).usp_iter_proto = iterator;
+    update_state(g, |st| {
+        st.url_class = url_class;
+        st.url = url;
+        st.usp_class = usp_class;
+        st.usp = usp;
+        st.usp_iter_class = iter_class;
+        st.usp_iter_proto = iterator;
+    });
     super::crypto::install_profile(g, true);
     super::abort::install(g, target_proto);
     super::platform::install_base64(g);
@@ -86,13 +90,15 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
 
     glue::rjs_global_reset_prototype(g, target_proto);
     let proxy = glue::rjs_global_this(g);
-    if proxy != (*st).global_proxy {
+    if proxy != with_state(g, |s| s.global_proxy) {
         crate::ffi::redjs_protect(g, proxy);
-        crate::ffi::redjs_unprotect(g, (*st).global_proxy);
-        (*st).global_proxy = proxy;
+        crate::ffi::redjs_unprotect(g, with_state(g, |s| s.global_proxy));
+        update_state(g, |st| {
+            st.global_proxy = proxy;
+        });
         define(g, global, "globalThis", proxy, 2);
     }
-    define(g, global, "self", (*st).global_proxy, 2);
+    define(g, global, "self", with_state(g, |s| s.global_proxy), 2);
     define(g, global, "name", js_string(g, spec.name), 1 | 2 | 4);
     define(g, global, "onmessage", NULL, 0);
     for (name, arity, function) in [

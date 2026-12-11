@@ -30,7 +30,7 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::geometry::{mat_of, Mat};
 use super::util::*;
@@ -770,17 +770,17 @@ struct PathClasses {
 unsafe impl Send for PathClasses {}
 unsafe impl Sync for PathClasses {}
 
-fn registry() -> &'static Mutex<HashMap<usize, &'static PathClasses>> {
-    static R: OnceLock<Mutex<HashMap<usize, &'static PathClasses>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, Arc<PathClasses>>> {
+    static R: OnceLock<Mutex<HashMap<usize, Arc<PathClasses>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn classes(g: *mut c_void) -> &'static PathClasses {
+fn classes(g: *mut c_void) -> Arc<PathClasses> {
     registry()
         .lock()
         .unwrap()
         .get(&(g as usize))
-        .copied()
+        .cloned()
         .expect("webapi::path2d not installed")
 }
 
@@ -1016,7 +1016,7 @@ unsafe fn m_to_segments(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 pub unsafe fn install(g: *mut c_void) {
-    let cls = make_host_class::<PathData>("Path2D");
+    let cls = context_host_class::<PathData>(g, "Path2D");
     let class = define_class(
         g,
         &ClassSpec {
@@ -1043,7 +1043,7 @@ pub unsafe fn install(g: *mut c_void) {
             accessors: &[],
         },
     );
-    let boxed: &'static PathClasses = Box::leak(Box::new(PathClasses { cls, class }));
+    let boxed: Arc<PathClasses> = Arc::new(PathClasses { cls, class });
     registry().lock().unwrap().insert(g as usize, boxed);
 }
 
