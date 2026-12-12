@@ -2339,7 +2339,7 @@ impl<'a> Dec<'a> {
                 let mime = self.rust_string()?;
                 let n = self.varint()?;
                 let bytes = self.bytes(n)?.to_vec();
-                let b = super::blob::create(g, UNDEF, bytes, mime);
+                let b = super::blob::try_create(g, UNDEF, bytes, mime)?;
                 self.memo(b);
                 Ok(b)
             }
@@ -2356,6 +2356,9 @@ impl<'a> Dec<'a> {
                     return self.bad();
                 }
                 let len = bytes.len() as u64;
+                let Ok(charge) = super::isolate::charged(g, bytes.len()) else {
+                    return Err(error_value(g, 2, super::isolate::OVER_BUDGET));
+                };
                 let data = super::blob::BlobData {
                     source: super::blob::Source::Memory(Arc::new(bytes)),
                     offset: 0,
@@ -2367,6 +2370,7 @@ impl<'a> Dec<'a> {
                         relative_path,
                         backed: false,
                     }),
+                    charge,
                 };
                 let f = super::file::from_data(g, data);
                 if !is_cell(f) {
@@ -2569,6 +2573,7 @@ impl<'a> Dec<'a> {
                     len: range.len,
                     mime,
                     file: None,
+                    charge: None,
                 };
                 super::blob::from_data(g, data)
             }
@@ -2582,6 +2587,7 @@ impl<'a> Dec<'a> {
                     len: range.len,
                     mime,
                     file: Some(file),
+                    charge: None,
                 };
                 let f = super::file::from_data(g, data);
                 if !is_cell(f) {

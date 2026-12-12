@@ -67,6 +67,8 @@ pub struct RequestData {
     /// too (see `request_construct`) so the GC keeps it alive.
     pub signal: u64,
     pub body_used: bool,
+    /// The body's bytes, counted against an isolate's byte budget.
+    pub(crate) charge: Option<Arc<super::isolate::Charge>>,
 }
 
 struct RequestClass {
@@ -260,6 +262,7 @@ unsafe fn req_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
         keepalive: d.keepalive,
         signal: d.signal,
         body_used: false,
+        charge: d.charge.clone(),
     };
     let signal = copy.signal;
     let c = request_class(g);
@@ -481,6 +484,10 @@ unsafe fn request_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     };
     let proto = if is_cell(p) { p } else { c.class.proto };
     let signal = plan.signal;
+    let charge = match super::isolate::charged(g, plan.body.as_ref().map_or(0, Vec::len)) {
+        Ok(charge) => charge,
+        Err(()) => return throw_error(g, 2, super::isolate::OVER_BUDGET),
+    };
     let obj = host_create(
         g,
         c.cls,
@@ -498,6 +505,7 @@ unsafe fn request_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             keepalive: plan.keepalive,
             signal,
             body_used: false,
+            charge,
         },
     );
     // Keeps the signal reachable for the GC for as long as the Request is.

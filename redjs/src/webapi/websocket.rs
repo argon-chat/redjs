@@ -647,6 +647,16 @@ pub enum Incoming {
     },
 }
 
+impl Incoming {
+    fn size(&self) -> usize {
+        match self {
+            Incoming::Text(s) => s.len(),
+            Incoming::Binary(b) => b.len(),
+            _ => 0,
+        }
+    }
+}
+
 enum Out {
     /// A data frame from `send()`. `billed` is what `bufferedAmount` was
     /// charged and must be refunded once the bytes are on the socket.
@@ -676,21 +686,50 @@ pub struct Shared {
     /// Reused from `http.rs`: holds a dup of the socket so the JS thread can
     /// cut a blocked connect or handshake short.
     cancel: Arc<http::Cancel>,
+    address: super::isolate::network::AddressPolicy,
+    /// In an isolate: the bytes read and not yet delivered, and the bytes queued by `send()`.
+    charge: Option<Arc<super::isolate::Charge>>,
     /// The context whose pump delivers this socket's events.
     owner: Option<crate::context::ContextId>,
 }
 
 impl Shared {
-    fn new(owner: Option<crate::context::ContextId>) -> Arc<Shared> {
+    fn new(
+        owner: Option<crate::context::ContextId>,
+        cancel: Arc<http::Cancel>,
+        address: super::isolate::network::AddressPolicy,
+    ) -> Arc<Shared> {
         Arc::new(Shared {
             state: AtomicU8::new(CONNECTING),
             buffered: AtomicU64::new(0),
             out: Mutex::new(VecDeque::new()),
             inbox: Mutex::new(Vec::new()),
             meta: Mutex::new(Meta::default()),
-            cancel: http::Cancel::new(),
+            charge: cancel.charge.clone(),
+            cancel,
+            address,
             owner,
         })
+    }
+
+    /// `false` when an isolate's budget cannot take `bytes` more.
+    fn hold(&self, bytes: usize) -> bool {
+        self.charge.as_ref().is_none_or(|c| c.grow(bytes))
+    }
+
+    fn free(&self, bytes: usize) {
+        if let Some(c) = &self.charge {
+            c.shrink(bytes);
+        }
+    }
+
+    /// After the connection ended: only what still waits for delivery stays charged.
+    fn settle_charge(&self) {
+        let Some(c) = &self.charge else { return };
+        self.out.lock().unwrap().clear();
+        let inbox = self.inbox.lock().unwrap();
+        let waiting = inbox.iter().map(Incoming::size).sum();
+        let _ = c.resize(waiting);
     }
 
     fn ready_state(&self) -> u8 {
@@ -710,7 +749,9 @@ impl Shared {
     }
 
     fn drain_inbox(&self) -> Vec<Incoming> {
-        core::mem::take(&mut *self.inbox.lock().unwrap())
+        let batch = core::mem::take(&mut *self.inbox.lock().unwrap());
+        self.free(batch.iter().map(Incoming::size).sum());
+        batch
     }
 }
 
@@ -815,7 +856,9 @@ fn io_thread(ctx: Ctx, id: u64, sh: Arc<Shared>, ws_url: url::Url, protocols: Ve
         eprintln!("[js:ws] {why}");
         sh.post(Incoming::Error(why.clone()));
     }
+    sh.cancel.finished();
     sh.set_state(CLOSED);
+    sh.settle_charge();
     sh.post(Incoming::Closed {
         code: end.code,
         reason: end.reason,
@@ -831,13 +874,18 @@ fn connect_and_run(
 ) -> Result<LoopEnd, String> {
     let http_url = to_http_url(&ws_url)?;
     let mut stream =
-        http::connect(&http_url, CONNECT_TIMEOUT, &sh.cancel).map_err(|e| e.message)?;
+        http::connect(&http_url, CONNECT_TIMEOUT, &sh.cancel, sh.address).map_err(|e| e.message)?;
 
     let mut key = [0u8; 16];
     let _ = getrandom::fill(&mut key);
     let key_b64 = b64_encode(&key);
     // The jar is asked with the ws(s) URL itself, so `Secure` follows `wss:`.
-    let cookie = cookies::header_for(&ws_url, cookies::Api::Http);
+    let cookie = sh
+        .cancel
+        .policy
+        .is_none()
+        .then(|| cookies::header_for(&ws_url, cookies::Api::Http))
+        .flatten();
     let req = handshake_request(&http_url, &key_b64, &protocols, cookie.as_deref());
 
     // The upgrade is an ordinary request: block (in readiness waits, abortable)
@@ -854,7 +902,9 @@ fn connect_and_run(
     let (head, rest) = http::read_head(&mut stream, &sh.cancel).map_err(|e| e.message)?;
     // The handshake response's Set-Cookie is stored whatever its status, as a
     // browser stores it.
-    cookies::store_response(&ws_url, &head.headers);
+    if sh.cancel.policy.is_none() {
+        cookies::store_response(&ws_url, &head.headers);
+    }
     let (protocol, extensions) = validate_handshake(&head, &key_b64, &protocols)?;
 
     // From here on the loop owns the cadence: a read waits at most one
@@ -874,7 +924,22 @@ fn connect_and_run(
     Ok(run_loop(sh, &mut stream, rest))
 }
 
+fn over_budget() -> ProtoError {
+    ProtoError {
+        code: 1009,
+        message: super::isolate::OVER_BUDGET.into(),
+    }
+}
+
 fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> LoopEnd {
+    if !sh.hold(prefix.len()) {
+        return LoopEnd {
+            code: 1009,
+            reason: String::new(),
+            clean: false,
+            failure: Some(super::isolate::OVER_BUDGET.into()),
+        };
+    }
     let mut acc = prefix;
     let mut asm = Assembler::default();
     let mut close_sent = false;
@@ -913,6 +978,10 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
             };
             let Some((f, used)) = parsed else { break };
             acc.drain(..used);
+            sh.free(used);
+            if !matches!(f.opcode, OP_PING | OP_PONG | OP_CLOSE) && !sh.hold(f.payload.len()) {
+                fail!(over_budget());
+            }
             match f.opcode {
                 OP_PING => {
                     // §5.5.2: answer with a pong carrying the same payload.
@@ -1011,6 +1080,7 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
             // not when send() returned.
             if billed > 0 {
                 sh.buffered.fetch_sub(billed, Ordering::SeqCst);
+                sh.free(billed as usize);
             }
         }
 
@@ -1040,7 +1110,12 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                     failure: Some("the connection closed without a closing handshake".into()),
                 };
             }
-            Ok(n) => acc.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                if !sh.hold(n) {
+                    fail!(over_budget());
+                }
+                acc.extend_from_slice(&buf[..n]);
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1500,6 +1575,17 @@ unsafe fn ws_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         Ok(u) => u,
         Err(UrlError::Syntax(m)) => return throw_named(g, "SyntaxError", &m),
     };
+    let address = if let Some(policy) = super::isolate::network_policy(g) {
+        if super::isolate::network::encoded_path(&raw) {
+            return throw_type_error(g, "Encoded path separators and dots are refused");
+        }
+        match policy.check(url.as_str(), true) {
+            Ok(a) => a,
+            Err(e) => return throw_type_error(g, &e),
+        }
+    } else {
+        Default::default()
+    };
     let protocols = read_protocols(g, cf_arg(cf, 1));
     if let Err(UrlError::Syntax(m)) = validate_protocols(&protocols) {
         return throw_named(g, "SyntaxError", &m);
@@ -1515,7 +1601,11 @@ unsafe fn ws_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let c = classes(g);
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let sh = Shared::new(crate::context::id_of(g));
+    let cancel = match http::Cancel::for_context(g) {
+        Ok(c) => c,
+        Err(e) => return throw_named(g, "InvalidStateError", e),
+    };
+    let sh = Shared::new(crate::context::id_of(g), cancel, address);
     conns().lock().unwrap().insert(id, Arc::clone(&sh));
 
     let proto = {
@@ -1550,6 +1640,7 @@ unsafe fn ws_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
 
     if let Err(e) = spawned {
         conns().lock().unwrap().remove(&id);
+        sh.cancel.finished();
         return throw_named(
             g,
             "InvalidStateError",
@@ -1715,6 +1806,9 @@ unsafe fn ws_send(g: *mut c_void, cf: *mut c_void) -> u64 {
         _ => {}
     }
     let billed = payload.1.len() as u64;
+    if !sh.hold(payload.1.len()) {
+        return throw_named(g, "RangeError", super::isolate::OVER_BUDGET);
+    }
     sh.buffered.fetch_add(billed, Ordering::SeqCst);
     sh.out.lock().unwrap().push_back(Out::Data {
         opcode: payload.0,
@@ -1987,7 +2081,9 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64, event_target_proto: u64)
     });
     classes_reg().lock().unwrap().insert(g as usize, c.clone());
 
-    super::streams::install_websocket(g, &c.socket);
+    if super::isolate::network_policy(g).is_none() {
+        super::streams::install_websocket(g, &c.socket);
+    }
 }
 
 pub(super) unsafe fn bind_stream(g: *mut c_void, socket: u64, open: u64, message: u64, close: u64) {
