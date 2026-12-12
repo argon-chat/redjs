@@ -384,6 +384,7 @@ unsafe fn initial_state(g: *mut c_void) {
     put_state(
         g,
         WebState {
+            svg_image_reader: None,
             g,
             global_proxy,
             s_performance,

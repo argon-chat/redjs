@@ -1120,6 +1120,7 @@ pub unsafe fn host_data<'a, T>(g: *mut c_void, cls: capi::JSClassRef, v: u64) ->
 /// and private), protected prototype/constructor values, host class refs.
 #[derive(Clone, Copy)]
 pub struct WebState {
+    pub(super) svg_image_reader: Option<super::image::SvgImageReader>,
     pub g: *mut c_void,
     /// The globalThis proxy (what JS sees as `globalThis`/`window`) — NOT the
     /// JSGlobalObject itself; EventTarget slots always live on the latter.
