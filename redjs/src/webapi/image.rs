@@ -448,8 +448,10 @@ fn decode_document(
     }
     let reader = with_state(g, |s| s.svg_image_reader).zip(crate::context::id_of(g));
     svg::rasterize_at(bytes, MAX_SVG_SIDE, &|href| match reader {
-        Some((read, id)) => read(id, source, href),
-        None => closed(href),
+        Some((read, id)) if matches!(source, Some(fsutil::DocumentSource::Content(_))) => {
+            read(id, source, href)
+        }
+        _ => closed(href),
     })
 }
 
@@ -592,12 +594,35 @@ mod svg {
         read: &super::ImageReader<'_>,
     ) -> Option<BitmapData> {
         let mut opt = usvg::Options::default();
-        opt.image_href_resolver.resolve_string = Box::new(|href, opts| match read(href) {
-            Ok(data) => (opts.image_href_resolver.resolve_data)("text/plain", Arc::new(data), opts),
-            Err(message) => {
-                eprintln!("[js:image] Skipped SVG image {href:?}. {message}");
-                None
+        let state = std::sync::Mutex::new((
+            0usize,
+            std::collections::HashMap::<String, Option<usvg::ImageKind>>::new(),
+            false,
+        ));
+        opt.image_href_resolver.resolve_string = Box::new(move |href, opts| {
+            let mut state = state.lock().unwrap();
+            let (count, cache, reported) = &mut *state;
+            *count = count.saturating_add(1);
+            if *count <= 16 && href.len() <= 4096 {
+                if let Some(image) = cache.get(href) {
+                    return image.clone();
+                }
+                let image = read(href)
+                    .ok()
+                    .filter(|bytes| bytes.len() <= 2 * 1024 * 1024)
+                    .and_then(|bytes| {
+                        (opts.image_href_resolver.resolve_data)("text/plain", Arc::new(bytes), opts)
+                    });
+                cache.insert(href.to_owned(), image.clone());
+                if image.is_some() {
+                    return image;
+                }
             }
+            if !*reported {
+                *reported = true;
+                eprintln!("[svg] The SVG references an external file. Embed images inside the SVG as data: URLs.");
+            }
+            None
         });
         if bytes.windows(5).any(|w| w == b"<text") {
             opt.fontdb = fonts();
@@ -1154,6 +1179,13 @@ mod decode_tests {
         })
         .unwrap();
         assert_eq!(loaded.rgba, [255, 0, 0, 255]);
+        let oversized = super::decode_with_reader(named.as_bytes(), None, &|_| {
+            let mut bytes = picture.to_vec();
+            bytes.resize(2 * 1024 * 1024 + 1, b' ');
+            Ok(bytes)
+        })
+        .unwrap();
+        assert_eq!(oversized.rgba, [0; 4]);
         let inline = document("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='1'%20height='1'%3E%3Crect%20width='1'%20height='1'%20fill='red'/%3E%3C/svg%3E");
         assert_eq!(
             super::decode_with_reader(inline.as_bytes(), None, &|_| panic!(
@@ -1164,6 +1196,25 @@ mod decode_tests {
             loaded.rgba
         );
         assert_eq!(decode(named.as_bytes(), None).unwrap().rgba, [0; 4]);
+    }
+
+    #[cfg(feature = "svg-images")]
+    #[test]
+    fn document_reads_each_name_once_and_limits_external_images() {
+        let image =
+            |n: usize| format!(r#"<image width="1" height="1" xlink:href="asset{n}.png"/>"#);
+        let images = (0..20).map(|i| image(i / 2)).collect::<String>();
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1">{images}</svg>"#
+        );
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let pixels = super::decode_with_reader(svg.as_bytes(), None, &|_| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(String::new())
+        })
+        .unwrap();
+        assert_eq!(pixels.rgba, [0; 4]);
+        assert_eq!(reads.into_inner(), 8);
     }
 
     #[test]
