@@ -486,6 +486,8 @@ impl BlobTarget {
 /// Resolves a `blob:` URL against the process's store. `None` for a URL
 /// that was never created, was revoked, was made by another origin than
 /// `g`'s, or names a Blob that could no longer be read when it was made.
+/// Also `None` for a File an isolate opened through a granted handle: only its
+/// opener may read it, so the URL is for `fetch` in that isolate, not for a path.
 /// Takes no JS lock and runs no JS: the store is plain Rust data.
 pub fn resolve_blob_url(g: *mut c_void, url: &str) -> Option<BlobTarget> {
     use super::blob::Source;
@@ -507,7 +509,7 @@ pub fn resolve_blob_url(g: *mut c_void, url: &str) -> Option<BlobTarget> {
             len: e.range.len as usize,
             mime: e.mime,
         }),
-        Source::Unreadable(_) => None,
+        Source::Scoped(_) | Source::Unreadable(_) => None,
     }
 }
 
@@ -1197,6 +1199,35 @@ mod jsc_tests {
         );
         s(&c, "URL.revokeObjectURL(whole); 0");
         assert!(resolve_blob_url(g, &whole).is_none());
+    }
+
+    #[test]
+    fn a_scoped_file_url_gives_no_path_and_fetches_through_its_opener() {
+        let c = file_ctx();
+        let t = TempFile::new("granted.txt", b"granted");
+        let path = t.0.clone();
+        let meta = std::fs::metadata(&path).unwrap();
+        let g = c.raw();
+        unsafe {
+            let opened = path.clone();
+            let f = crate::webapi::file::create_scoped_file(
+                g,
+                crate::webapi::blob::DiskFile {
+                    path: path.clone(),
+                    size: meta.len(),
+                    mtime: meta.modified().ok(),
+                },
+                "granted.txt",
+                std::sync::Arc::new(move || std::fs::File::open(&opened)),
+            );
+            crate::webapi::util::define(g, crate::glue::rjs_global(g), "scoped", f, 0);
+        }
+        let url = s(&c, "globalThis.scopedUrl = URL.createObjectURL(scoped)");
+        assert!(resolve_blob_url(g, &url).is_none());
+        assert_eq!(
+            run(&c, "return await (await fetch(scopedUrl)).text();"),
+            "granted"
+        );
     }
 
     /// URL §6.2: `init` is a record, a sequence of pairs (an array, a Map,

@@ -85,7 +85,6 @@ pub mod image;
 #[cfg(feature = "indexeddb")]
 pub mod indexeddb;
 mod interface_tags;
-#[cfg(feature = "workers")]
 pub mod isolate;
 #[cfg(feature = "audio")]
 pub mod mediadevices;
@@ -245,7 +244,6 @@ unsafe fn print(g: *mut c_void, cf: *mut c_void) -> u64 {
 /// from nothing instead of being mistaken for an already-installed one. Nothing
 /// here touches JS — the heap these entries pointed into no longer exists.
 pub(crate) fn forget(gone: crate::context::Gone) {
-    #[cfg(feature = "workers")]
     isolate::forget(gone);
     util::forget_state(gone);
     worker_scopes().lock().unwrap().remove(&gone.key);

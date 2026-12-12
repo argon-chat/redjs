@@ -70,9 +70,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
 use super::{
-    decode_content_encoding, dial_host, header, interleave, is_final, is_transport_header,
-    needs_length, next_connection_id, tls_builder, validate_header, Cancel, Done, ErrorKind, Hops,
-    HttpError, Observer, ProgressHead, Request, Response, MAX_BODY, PROTO_H1, PROTO_H2,
+    dial_host, header, interleave, is_final, is_transport_header, needs_length, next_connection_id,
+    tls_builder, validate_header, Cancel, Done, ErrorKind, Hops, HttpError, Observer, ProgressHead,
+    Request, Response, MAX_BODY, PROTO_H1, PROTO_H2,
 };
 
 /// HTTP/1.1 connections per origin — Chromium's and Firefox's default.
@@ -206,18 +206,20 @@ pub(super) fn send(req: &Request, cancel: &Cancel) -> Result<Response, HttpError
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    address: super::AddressPolicy,
     https: bool,
     host: String,
     port: u16,
 }
 
 impl Key {
-    fn of(u: &url::Url) -> Result<Key, HttpError> {
+    fn of(u: &url::Url, address: super::AddressPolicy) -> Result<Key, HttpError> {
         let host = dial_host(u)?;
         let port = u
             .port_or_known_default()
             .ok_or_else(|| HttpError::refused(format!("URL has no port and no default: {u}")))?;
         Ok(Key {
+            address,
             https: u.scheme() == "https",
             host,
             port,
@@ -309,6 +311,18 @@ fn lock() -> MutexGuard<'static, HashMap<Key, Origin>> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
+}
+
+pub(crate) fn forget_partition(partition: u64) {
+    lock().retain(|key, origin| {
+        if key.address.partition != partition {
+            return true;
+        }
+        for idle in &origin.idle {
+            idle.task.abort();
+        }
+        false
+    });
 }
 
 fn wake(key: &Key) {
@@ -697,6 +711,7 @@ async fn dial_steps(key: &Key, stage: &AtomicU8) -> Result<Dialed, HttpError> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((key.host.as_str(), key.port))
         .await
         .map_err(|e| network(format!("could not resolve {}: {e}", key.host)))?
+        .filter(|addr| key.address.allows(addr.ip()))
         .collect();
     if addrs.is_empty() {
         return Err(network(format!("could not resolve {}", key.host)));
@@ -1064,13 +1079,17 @@ impl Prepared {
 /// ([`super::cache`]), the pool per hop.
 async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
     use super::cache::{self, Action, Outcome, Settled};
-    let mut hops = Hops::new(req);
+    let mut hops = Hops::new(req, cancel);
     loop {
         cancel.check()?;
+        if let Some(c) = &cancel.charge {
+            c.resize(0).expect("releasing a reservation");
+        }
         let hop = hops.next()?;
         // A lookup reads a file: on the blocking pool, never on this thread.
-        let planned = if cache::reads_disk(&hops.method, hop.url.as_str(), &hop.headers, req.cache)
-        {
+        let planned = if cancel.policy.is_some() {
+            cache::Planned::off()
+        } else if cache::reads_disk(&hops.method, hop.url.as_str(), &hop.headers, req.cache) {
             let (m, u, h, mode) = (
                 hops.method.clone(),
                 hop.url.to_string(),
@@ -1112,7 +1131,7 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
         } else {
             (req, std::borrow::Cow::Borrowed(&hop.headers[..]))
         };
-        let key = Key::of(&hop.url)?;
+        let key = Key::of(&hop.url, hop.address)?;
         let prepared = prepare(&hop.url, &hops.method, &headers, hops.body.as_deref())?;
         let seen = Seen {
             url: &hops.current,
@@ -1147,8 +1166,12 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
                         &a.body,
                     );
                 }
-                let body =
-                    decode_off_thread(header(&a.headers, "content-encoding"), a.body).await?;
+                let body = decode_off_thread(
+                    header(&a.headers, "content-encoding"),
+                    a.body,
+                    cancel.charge.clone(),
+                )
+                .await?;
                 return Ok(Response {
                     status: a.status,
                     status_text: a.reason,
@@ -1189,7 +1212,7 @@ async fn from_cache(
         &entry.body,
     );
     let body = if entry.coded {
-        decode_off_thread(header(&entry.headers, "content-encoding"), entry.body).await?
+        decode_off_thread(header(&entry.headers, "content-encoding"), entry.body, None).await?
     } else {
         entry.body
     };
@@ -1209,14 +1232,20 @@ async fn from_cache(
 }
 
 /// Decoding a big body is CPU work; keep it off the runtime's one thread.
-async fn decode_off_thread(enc: Option<&str>, body: Vec<u8>) -> Result<Vec<u8>, HttpError> {
+async fn decode_off_thread(
+    enc: Option<&str>,
+    body: Vec<u8>,
+    charge: Option<Arc<super::super::isolate::Charge>>,
+) -> Result<Vec<u8>, HttpError> {
     if enc.is_some() && body.len() > 256 * 1024 {
         let enc = enc.map(str::to_string);
-        tokio::task::spawn_blocking(move || decode_content_encoding(enc.as_deref(), body))
-            .await
-            .map_err(|e| network(format!("decoding the body failed: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            super::decode_charged(enc.as_deref(), body, charge.as_deref())
+        })
+        .await
+        .map_err(|e| network(format!("decoding the body failed: {e}")))?
     } else {
-        decode_content_encoding(enc, body)
+        super::decode_charged(enc, body, charge.as_deref())
     }
 }
 
@@ -1551,7 +1580,7 @@ async fn attempt(
     let streams = observer.is_some_and(|o| o.0.streams());
     let mut incoming = resp.into_body();
     let mut received = 0u64;
-    let mut body: Vec<u8> = Vec::with_capacity(if streams {
+    let mut body: Vec<u8> = Vec::with_capacity(if streams || cancel.charge.is_some() {
         0
     } else {
         declared.unwrap_or(0).min(1 << 20) as usize
@@ -1584,6 +1613,13 @@ async fn attempt(
                             unsent: false,
                             answered: true,
                         });
+                    }
+                    if let Some(charge) = &cancel.charge {
+                        charge.resize(body.len() + d.len()).map_err(|e| Failure {
+                            error: HttpError::new(ErrorKind::OverBudget, e.to_string()),
+                            unsent: false,
+                            answered: true,
+                        })?;
                     }
                     body.extend_from_slice(&d);
                     if let Some(o) = observer {

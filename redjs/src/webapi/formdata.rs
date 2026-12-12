@@ -315,6 +315,7 @@ unsafe fn make_entry_value(
                     len: b.len,
                     mime: b.mime.clone(),
                     file: Some(file),
+                    charge: b.charge.clone(),
                 };
                 super::file::from_data(g, data)
             }

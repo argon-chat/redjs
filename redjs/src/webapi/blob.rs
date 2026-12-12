@@ -98,11 +98,27 @@ impl ReadError {
     }
 }
 
+pub type FileOpener =
+    Arc<dyn Fn() -> std::io::Result<std::fs::File> + Send + Sync + std::panic::RefUnwindSafe>;
+
+pub struct ScopedFile {
+    pub snapshot: DiskFile,
+    pub open: FileOpener,
+}
+
+impl std::fmt::Debug for ScopedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot.fmt(f)
+    }
+}
+
 /// Where a Blob's bytes are.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Source {
     Memory(Arc<Vec<u8>>),
     Disk(Arc<DiskFile>),
+    Scoped(Arc<ScopedFile>),
     Unreadable(ReadError),
 }
 
@@ -128,6 +144,8 @@ pub struct BlobData {
     pub len: u64,
     pub mime: String,
     pub file: Option<FileMeta>,
+    /// In-memory bytes made in an isolate, counted against its byte budget.
+    pub(crate) charge: Option<Arc<super::isolate::Charge>>,
 }
 
 impl BlobData {
@@ -178,6 +196,7 @@ impl Range {
         match &self.source {
             Source::Memory(b) => end <= b.len() as u64,
             Source::Disk(f) => end <= f.size,
+            Source::Scoped(f) => end <= f.snapshot.size,
             Source::Unreadable(_) => true,
         }
     }
@@ -203,7 +222,10 @@ impl Range {
                 out.extend_from_slice(b);
                 Ok(())
             }
-            Source::Disk(f) => read_disk(f, self.offset, self.len, out),
+            Source::Disk(f) => {
+                read_disk(f, std::fs::File::open(&f.path), self.offset, self.len, out)
+            }
+            Source::Scoped(f) => read_disk(&f.snapshot, (f.open)(), self.offset, self.len, out),
             Source::Unreadable(e) => Err(*e),
         }
     }
@@ -223,7 +245,10 @@ impl Range {
                     .ok_or(CopyError::Read(ReadError::NotReadable))?;
                 out.write_all(b).map_err(CopyError::Write)
             }
-            Source::Disk(f) => copy_disk(f, self.offset, self.len, out),
+            Source::Disk(f) => {
+                copy_disk(f, std::fs::File::open(&f.path), self.offset, self.len, out)
+            }
+            Source::Scoped(f) => copy_disk(&f.snapshot, (f.open)(), self.offset, self.len, out),
             Source::Unreadable(e) => Err(CopyError::Read(*e)),
         }
     }
@@ -242,13 +267,14 @@ pub enum CopyError {
 /// that ends before the range does is `NotReadable`, as a short read is.
 fn copy_disk(
     f: &DiskFile,
+    opened: std::io::Result<std::fs::File>,
     offset: u64,
     len: u64,
     out: &mut dyn std::io::Write,
 ) -> Result<(), CopyError> {
     use std::io::{Read, Seek, SeekFrom};
     let read = |e: std::io::Error| CopyError::Read(io_error(e));
-    let mut file = std::fs::File::open(&f.path).map_err(read)?;
+    let mut file = opened.map_err(read)?;
     let meta = file.metadata().map_err(read)?;
     if meta.is_dir() || meta.len() != f.size || meta.modified().ok() != f.mtime {
         return Err(CopyError::Read(ReadError::NotReadable));
@@ -281,9 +307,15 @@ fn io_error(e: std::io::Error) -> ReadError {
 /// The snapshot check, then the read. The open shares read, write and delete
 /// (std's default on Windows), so a reader never blocks the app that owns the
 /// file.
-fn read_disk(f: &DiskFile, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<(), ReadError> {
+fn read_disk(
+    f: &DiskFile,
+    opened: std::io::Result<std::fs::File>,
+    offset: u64,
+    len: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), ReadError> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(&f.path).map_err(io_error)?;
+    let mut file = opened.map_err(io_error)?;
     let meta = file.metadata().map_err(io_error)?;
     if meta.is_dir() || meta.len() != f.size || meta.modified().ok() != f.mtime {
         return Err(ReadError::NotReadable);
@@ -728,12 +760,39 @@ pub(crate) unsafe fn is_object(g: *mut c_void, v: u64) -> bool {
 /// browser): each element a Blob (shared, never read here), a BufferSource
 /// (copied now — it is mutable) or a USVString. Elements are converted as
 /// they come, so no JS value is held where the collector cannot see it.
-pub(crate) unsafe fn convert_parts(g: *mut c_void, parts: u64, who: &str) -> Result<Vec<Part>, ()> {
+/// What converted parts hold against an isolate's byte budget.
+#[derive(Default)]
+pub(crate) struct Held {
+    _copies: Option<Arc<super::isolate::Charge>>,
+    /// The charge of the last Blob part, which a single shared part keeps.
+    shared: Option<Arc<super::isolate::Charge>>,
+}
+
+pub(crate) unsafe fn convert_parts(
+    g: *mut c_void,
+    parts: u64,
+    who: &str,
+) -> Result<(Vec<Part>, Held), ()> {
     let st = with_state(g, |s| *s);
     let mut out = Vec::new();
+    let copies = super::isolate::charge(g);
+    let mut shared = None;
     if parts == UNDEF {
-        return Ok(out);
+        return Ok((
+            out,
+            Held {
+                _copies: copies,
+                shared,
+            },
+        ));
     }
+    let fits = |bytes: usize| {
+        if copies.as_ref().is_none_or(|c| c.grow(bytes)) {
+            return true;
+        }
+        throw_error(g, 2, super::isolate::OVER_BUDGET);
+        false
+    };
     let not_a_sequence = || {
         throw_type_error(g, &format!("Failed to construct '{who}': The provided value cannot be converted to a sequence."));
     };
@@ -770,15 +829,92 @@ pub(crate) unsafe fn convert_parts(g: *mut c_void, parts: u64, who: &str) -> Res
         }
         let p = try_get(g, r, "value")?;
         if let Some(b) = host_data::<BlobData>(g, st.blob_class, p) {
+            shared = b.charge.clone();
             out.push(Part::Blob(b.range()));
         } else if let Some(b) = bufferish(g, p) {
+            if !fits(b.len()) {
+                return Err(());
+            }
             out.push(Part::Bytes(b.to_vec()));
         } else {
             let s = to_js_string(g, p)?;
-            out.push(Part::Text(read_string(g, s).unwrap_or_default()));
+            let text = read_string(g, s).unwrap_or_default();
+            if !fits(text.len()) {
+                return Err(());
+            }
+            out.push(Part::Text(text));
         }
     }
-    Ok(out)
+    Ok((
+        out,
+        Held {
+            _copies: copies,
+            shared,
+        },
+    ))
+}
+
+/// [`assemble`], with the joined bytes reserved against the isolate's budget before they are
+/// made. A single shared part keeps the charge it already has.
+pub(crate) unsafe fn assemble_charged(
+    g: *mut c_void,
+    (parts, held): (Vec<Part>, Held),
+    native: bool,
+    consumer: &str,
+) -> Result<(Range, Option<Arc<super::isolate::Charge>>), ()> {
+    if parts.len() == 1 && matches!(parts[0], Part::Blob(_)) {
+        return Ok((assemble(parts, false, consumer), held.shared));
+    }
+    let parts: Vec<Part> = parts
+        .into_iter()
+        .map(|p| match p {
+            Part::Text(s) if native => Part::Text(native_line_endings(&s)),
+            p => p,
+        })
+        .collect();
+    if let [Part::Bytes(_) | Part::Text(_)] = &parts[..] {
+        let bytes = match parts.into_iter().next() {
+            Some(Part::Bytes(b)) => b,
+            Some(Part::Text(s)) => s.into_bytes(),
+            _ => unreachable!(),
+        };
+        let charge = held._copies;
+        if charge
+            .as_ref()
+            .is_some_and(|c| c.resize(bytes.len()).is_err())
+        {
+            throw_error(g, 2, super::isolate::OVER_BUDGET);
+            return Err(());
+        }
+        let len = bytes.len() as u64;
+        let source = Source::Memory(Arc::new(bytes));
+        return Ok((
+            Range {
+                source,
+                offset: 0,
+                len,
+            },
+            charge,
+        ));
+    }
+    let total: u64 = parts
+        .iter()
+        .map(|p| match p {
+            Part::Blob(r) => r.len,
+            Part::Bytes(b) => b.len() as u64,
+            Part::Text(s) => s.len() as u64,
+        })
+        .sum();
+    let Ok(charge) = super::isolate::charged(g, total as usize) else {
+        throw_error(g, 2, super::isolate::OVER_BUDGET);
+        return Err(());
+    };
+    let range = assemble(parts, false, consumer);
+    drop(held);
+    if let Some(c) = &charge {
+        c.shrink(total as usize - made_bytes(&range));
+    }
+    Ok((range, charge))
 }
 
 /// `BlobPropertyBag`, members in WebIDL order (`endings`, then `type`):
@@ -886,7 +1022,7 @@ pub(crate) fn assemble(parts: Vec<Part>, native: bool, consumer: &str) -> Range 
     let disk: u64 = parts
         .iter()
         .map(|p| match p {
-            Part::Blob(r) if matches!(r.source, Source::Disk(_)) => r.len,
+            Part::Blob(r) if matches!(r.source, Source::Disk(_) | Source::Scoped(_)) => r.len,
             _ => 0,
         })
         .sum();
@@ -941,10 +1077,29 @@ unsafe fn this_blob<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut BlobD
 
 /// A memory Blob over `bytes` (fetch/Response internals, IndexedDB reads).
 pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -> u64 {
+    match try_create(g, proto, bytes, mime) {
+        Ok(blob) => blob,
+        Err(error) => {
+            glue::rjs_throw(g, error);
+            UNDEF
+        }
+    }
+}
+
+/// [`create`], with the RangeError of an isolate over its byte budget returned, not thrown.
+pub(crate) unsafe fn try_create(
+    g: *mut c_void,
+    proto: u64,
+    bytes: Vec<u8>,
+    mime: String,
+) -> Result<u64, u64> {
     let st = with_state(g, |s| *s);
     let proto = if is_cell(proto) { proto } else { st.blob.proto };
     let len = bytes.len() as u64;
-    host_create(
+    let Ok(charge) = super::isolate::charged(g, bytes.len()) else {
+        return Err(error_value(g, 2, super::isolate::OVER_BUDGET));
+    };
+    Ok(host_create(
         g,
         st.blob_class,
         proto,
@@ -954,8 +1109,9 @@ pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -
             len,
             mime,
             file: None,
+            charge,
         },
-    )
+    ))
 }
 
 #[crate::host_fn]
@@ -967,7 +1123,9 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Ok((mime, native)) = convert_bag(g, cf_arg(cf, 1), "Blob") else {
         return UNDEF;
     };
-    let range = assemble(parts, native, "the Blob constructor");
+    let Ok((range, charge)) = assemble_charged(g, parts, native, "the Blob constructor") else {
+        return UNDEF;
+    };
     let proto = {
         let nt = cf_new_target(cf);
         let p = if is_cell(nt) {
@@ -991,8 +1149,17 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             len: range.len,
             mime,
             file: None,
+            charge,
         },
     )
+}
+
+/// What [`assemble`] put in memory; a Blob over a file holds none of its bytes.
+pub(crate) fn made_bytes(range: &Range) -> usize {
+    match &range.source {
+        Source::Memory(bytes) => bytes.len(),
+        _ => 0,
+    }
 }
 
 #[crate::host_fn]
@@ -1187,6 +1354,7 @@ unsafe fn slice(g: *mut c_void, cf: *mut c_void) -> u64 {
         len: span,
         mime,
         file: None,
+        charge: b.charge.clone(),
     };
     host_create(g, st.blob_class, st.blob.proto, data)
 }
@@ -1199,6 +1367,10 @@ struct StreamSource {
     remaining: Option<Range>,
     // At most one disk read per reader. Keep the last block only while serving its chunks.
     buffered: Option<Range>,
+    // The Blob's charge, held while the stream can still reach its bytes.
+    charge: Option<Arc<super::isolate::Charge>>,
+    // The charge for `buffered`.
+    block: Option<Arc<super::isolate::Charge>>,
 }
 
 fn stream_source_class() -> crate::capi::JSClassRef {
@@ -1233,10 +1405,12 @@ unsafe fn deliver_chunk(g: *mut c_void, source: u64, controller: u64) -> Result<
         range.len -= chunk.len;
         if range.len == 0 {
             state.buffered = None;
+            state.block = None;
         }
         let last = state.buffered.is_none() && state.remaining.as_ref().unwrap().len == 0;
         if last {
             state.remaining = None;
+            state.charge = None;
         }
         let bytes = chunk.read_in_place().map_err(|e| e.to_js(g))?;
         let value = convert(g, As::Bytes, bytes)?;
@@ -1246,6 +1420,7 @@ unsafe fn deliver_chunk(g: *mut c_void, source: u64, controller: u64) -> Result<
         }
     } else {
         state.remaining = None;
+        state.charge = None;
     }
     controller_method(g, controller, "close", &[])?;
     Ok(UNDEF)
@@ -1295,8 +1470,14 @@ unsafe fn stream_pull(g: *mut c_void, cf: *mut c_void) -> u64 {
         &[source, controller, resolve, reject],
         0,
     );
-    if matches!(range.source, Source::Disk(_)) {
+    if matches!(range.source, Source::Disk(_) | Source::Scoped(_)) {
         range.len = range.len.min(STREAM_DISK_BLOCK);
+        let Ok(block) = super::isolate::charged(g, range.len as usize) else {
+            let error = error_value(g, 2, super::isolate::OVER_BUDGET);
+            let _ = call(g, reject, UNDEF, &[error]);
+            return promise;
+        };
+        cursor.block = block;
         crate::ffi::redjs_protect(g, job);
         read_async(
             g,
@@ -1316,7 +1497,10 @@ unsafe fn stream_pull(g: *mut c_void, cf: *mut c_void) -> u64 {
                                 source: Source::Memory(Arc::new(bytes)),
                             });
                         }
-                        Err(e) => remaining.source = Source::Unreadable(e),
+                        Err(e) => {
+                            remaining.source = Source::Unreadable(e);
+                            cursor.block = None;
+                        }
                     }
                 }
                 glue::rjs_queue_microtask(g, job);
@@ -1335,6 +1519,8 @@ unsafe fn stream_cancel(g: *mut c_void, cf: *mut c_void) -> u64 {
     if let Some(cursor) = host_data::<StreamSource>(g, stream_source_class(), cf_this(cf)) {
         cursor.remaining = None;
         cursor.buffered = None;
+        cursor.charge = None;
+        cursor.block = None;
     }
     UNDEF
 }
@@ -1365,6 +1551,8 @@ unsafe fn stream(g: *mut c_void, cf: *mut c_void) -> u64 {
         StreamSource {
             remaining: Some(range),
             buffered: None,
+            charge: b.charge.clone(),
+            block: None,
         },
     );
     define(g, source, "pull", make_fn(g, "pull", 1, stream_pull), 0);
@@ -1450,7 +1638,7 @@ pub unsafe fn bytes_of(
     let st = with_state(g, |s| *s);
     let b = host_data::<BlobData>(g, st.blob_class, v)?;
     let r = b.range();
-    if matches!(r.source, Source::Disk(_)) && r.len > SYNC_READ_ADVISORY_BYTES {
+    if matches!(r.source, Source::Disk(_) | Source::Scoped(_)) && r.len > SYNC_READ_ADVISORY_BYTES {
         advise_sync_read(consumer, r.len);
     }
     Some(r.read())

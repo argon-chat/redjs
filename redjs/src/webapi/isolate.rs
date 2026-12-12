@@ -1,14 +1,105 @@
 //! Compute-only globals for a dedicated isolate VM.
 
+pub mod network;
 use super::util::*;
+#[cfg(feature = "workers")]
 use crate::glue;
 use core::ffi::c_void;
+use network::NetworkPolicy;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 pub type ErrorHandler = unsafe fn(*mut c_void, u64);
 thread_local! {
     static ERRORS: RefCell<HashMap<usize, ErrorHandler>> = RefCell::new(HashMap::new());
+    static POLICIES: RefCell<HashMap<usize, Arc<NetworkPolicy>>> = RefCell::new(HashMap::new());
+    static BUDGETS: RefCell<HashMap<usize, Arc<dyn ByteBudget>>> = RefCell::new(HashMap::new());
+}
+
+/// The bytes an isolate holds outside its JS heap: request, response and message bodies, Blobs.
+pub trait ByteBudget: Send + Sync {
+    /// `false` when the bytes do not fit; the owner then ends the isolate.
+    fn reserve(&self, bytes: usize) -> bool;
+    fn release(&self, bytes: usize);
+}
+
+/// Bytes held against a budget, given back when dropped.
+pub(crate) struct Charge {
+    budget: Arc<dyn ByteBudget>,
+    bytes: AtomicUsize,
+}
+
+impl Charge {
+    pub(crate) fn grow(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if !self.budget.reserve(bytes) {
+            return false;
+        }
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        true
+    }
+
+    pub(crate) fn shrink(&self, bytes: usize) {
+        let taken = self
+            .bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held - bytes.min(held))
+            })
+            .map_or(0, |held| bytes.min(held));
+        if taken > 0 {
+            self.budget.release(taken);
+        }
+    }
+
+    pub(crate) fn resize(&self, size: usize) -> std::io::Result<()> {
+        let held = self.bytes.load(Ordering::Acquire);
+        if size > held && !self.grow(size - held) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                OVER_BUDGET,
+            ));
+        }
+        if size < held {
+            self.shrink(held - size);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let held = *self.bytes.get_mut();
+        if held > 0 {
+            self.budget.release(held);
+        }
+    }
+}
+
+pub(crate) const OVER_BUDGET: &str =
+    "The isolate holds more data than its byte budget allows; release Blobs, bodies and messages it no longer needs";
+
+/// An empty charge against the budget of `g`'s isolate; `None` outside an isolate.
+pub(crate) fn charge(g: *mut c_void) -> Option<Arc<Charge>> {
+    BUDGETS.with(|b| {
+        b.borrow().get(&(g as usize)).map(|budget| {
+            Arc::new(Charge {
+                budget: budget.clone(),
+                bytes: AtomicUsize::new(0),
+            })
+        })
+    })
+}
+
+/// `bytes` held for `g`'s isolate. `Ok(None)` outside an isolate, `Err` when they do not fit.
+pub(crate) fn charged(g: *mut c_void, bytes: usize) -> Result<Option<Arc<Charge>>, ()> {
+    match charge(g) {
+        Some(c) if !c.grow(bytes) => Err(()),
+        other => Ok(other),
+    }
 }
 
 pub(crate) unsafe fn report(g: *mut c_void, error: u64) -> bool {
@@ -19,8 +110,25 @@ pub(crate) unsafe fn report(g: *mut c_void, error: u64) -> bool {
     false
 }
 
+pub(crate) fn network_policy(g: *mut c_void) -> Option<Arc<NetworkPolicy>> {
+    POLICIES.with(|p| p.borrow().get(&(g as usize)).cloned())
+}
+
 pub(crate) fn forget(gone: crate::context::Gone) {
+    if let Some(policy) = POLICIES.with(|p| p.borrow_mut().remove(&gone.key)) {
+        policy.close();
+    }
+    BUDGETS.with(|b| b.borrow_mut().remove(&gone.key));
     ERRORS.with(|errors| errors.borrow_mut().remove(&gone.key));
+}
+
+/// What an isolate's scope gets beyond the compute-only globals.
+pub struct Io<'a> {
+    pub network: Option<&'a Arc<NetworkPolicy>>,
+    /// `Blob`, `File` and the streams, for granted modules that take or return them.
+    pub streams: bool,
+    /// Where the bodies and Blobs the isolate holds are counted.
+    pub budget: Arc<dyn ByteBudget>,
 }
 
 pub struct ScopeSpec<'a> {
@@ -32,15 +140,44 @@ pub struct ScopeSpec<'a> {
     pub on_error: Option<ErrorHandler>,
 }
 
+#[cfg(feature = "workers")]
 const SUPPRESSED: &[&str] = &["SharedArrayBuffer", "ShadowRealm", "$vm"];
 
+#[cfg(feature = "workers")]
 /// Installs the compute scope on a fresh context. Failure requires discarding the context.
 ///
 /// # Safety
 /// The caller owns the VM and has evaluated no source or installed any other scope in it.
 pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<(), &'static str> {
+    install(g, spec, None)
+}
+
+#[cfg(feature = "workers")]
+/// [`install_isolate`] plus the I/O classes `io` grants.
+///
+/// # Safety
+/// The caller owns the VM and has evaluated no source or installed any other scope in it.
+pub unsafe fn install_with_grants(
+    g: *mut c_void,
+    spec: &ScopeSpec<'_>,
+    io: &Io<'_>,
+) -> Result<(), &'static str> {
+    install(g, spec, Some(io))
+}
+
+#[cfg(feature = "workers")]
+unsafe fn install(
+    g: *mut c_void,
+    spec: &ScopeSpec<'_>,
+    io: Option<&Io<'_>>,
+) -> Result<(), &'static str> {
+    let network = io.and_then(|io| io.network);
+    let streams = io.is_some_and(|io| io.streams);
     if has_state(g) || crate::web::has_scheduler(g) {
         return Err("The isolate requires a fresh VM");
+    }
+    if network.is_some_and(|p| !p.claim()) {
+        return Err("Another isolate already has this network policy; make one for each isolate");
     }
     let global = glue::rjs_global(g);
     for &name in SUPPRESSED
@@ -62,9 +199,14 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
         return Err("The isolate timer functions could not be installed");
     }
     super::initial_state(g);
+    if let Some(io) = io {
+        BUDGETS.with(|b| b.borrow_mut().insert(g as usize, io.budget.clone()));
+    }
     let (event, custom, target) = super::events::install_profile(g, true);
     let target_proto = target.proto;
-    super::websocket::install_message_event(g, event.proto, false);
+    if !network.is_some_and(|p| p.has_websocket()) {
+        super::websocket::install_message_event(g, event.proto, false);
+    }
     update_state(g, |st| {
         st.event = event;
         st.custom_event = custom;
@@ -85,6 +227,32 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
     super::crypto::install_profile(g, true);
     super::abort::install(g, target_proto);
     super::platform::install_base64(g);
+    if streams || network.is_some_and(|p| p.has_fetch() || p.has_websocket()) {
+        let (blob_class, blob) = super::blob::install(g);
+        update_state(g, |st| {
+            st.blob_class = blob_class;
+            st.blob = blob;
+        });
+        super::file::install(g);
+        super::streams::install(g);
+        super::compression::install(g);
+        super::streams::install_surface(g);
+        super::blob::install_stream(g);
+    }
+    if let Some(policy) = network {
+        POLICIES.with(|p| p.borrow_mut().insert(g as usize, policy.clone()));
+        if policy.has_fetch() {
+            super::formdata::install(g);
+            let (response_class, response) = super::fetch::install(g);
+            update_state(g, |st| {
+                st.response_class = response_class;
+                st.response = response;
+            });
+        }
+        if policy.has_websocket() {
+            super::websocket::install(g, event.proto, target_proto);
+        }
+    }
     super::serialize::install(g);
     super::messaging::install_inbox(g);
 
@@ -115,7 +283,7 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "workers"))]
 mod tests {
     use super::*;
     use crate::api::Context;
@@ -200,6 +368,135 @@ mod tests {
             ok(&context, "self === globalThis && name === 'test' && !('SharedArrayBuffer' in self) && typeof fetch === 'undefined' && Number.isInteger(performance.now())");
             ok(&context, "structuredClone({v: new Uint8Array([5])}).v[0] === 5 && new URL('https://example.org').hostname === 'example.org' && typeof URL.revokeObjectURL === 'undefined'");
             unsafe { crate::agent::destroy(context.raw(), None).unwrap() };
+        }
+    }
+
+    #[derive(Default)]
+    struct Counted {
+        limit: usize,
+        held: AtomicUsize,
+    }
+
+    impl ByteBudget for Counted {
+        fn reserve(&self, bytes: usize) -> bool {
+            self.held
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    n.checked_add(bytes).filter(|&t| t <= self.limit)
+                })
+                .is_ok()
+        }
+        fn release(&self, bytes: usize) {
+            self.held.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn granted(budget: Arc<Counted>) -> Context {
+        let policy = NetworkPolicy::new(
+            Some(&["https://example.test/*".into()]),
+            Some(&["wss://example.test/*".into()]),
+        )
+        .unwrap();
+        let context = Context::new();
+        let io = Io {
+            network: Some(&policy),
+            streams: true,
+            budget,
+        };
+        unsafe { install_with_grants(context.raw(), &spec(false), &io).unwrap() };
+        context
+    }
+
+    #[test]
+    fn network_grants_add_only_the_io_classes() {
+        let context = granted(Arc::new(Counted::default()));
+        let mut expected = NAMES.split_whitespace().collect::<Vec<_>>();
+        expected.extend(GRANTED.split_whitespace());
+        expected.sort_unstable();
+        assert_eq!(
+            s(
+                &context,
+                "Object.getOwnPropertyNames(globalThis).sort().join(' ')"
+            ),
+            expected.join(" ")
+        );
+        unsafe { crate::agent::destroy(context.raw(), None).unwrap() };
+    }
+
+    const GRANTED: &str = concat!(
+        "Blob ByteLengthQueuingStrategy CloseEvent CompressionStream CountQueuingStrategy ",
+        "DecompressionStream File FileList FormData Headers MessageEvent ReadableStream ",
+        "ReadableStreamDefaultController ReadableStreamDefaultReader RedReadableCore RedWritableCore ",
+        "RedZip Request Response TransformStream TransformStreamDefaultController WebSocket ",
+        "WritableStream WritableStreamDefaultController WritableStreamDefaultWriter fetch",
+    );
+
+    #[test]
+    fn blobs_and_bodies_count_against_the_budget_until_the_isolate_ends() {
+        let budget = Arc::new(Counted {
+            limit: 8192,
+            ..Counted::default()
+        });
+        let context = granted(budget.clone());
+        ok(
+            &context,
+            "globalThis.kept = [new Blob([new Uint8Array(1000)]), new Response(new Uint8Array(1000)), new Request('https://example.test/a', {method: 'POST', body: new Uint8Array(1000)}), new File([new Uint8Array(1000)], 'f')]; true",
+        );
+        assert!(budget.held.load(Ordering::Acquire) >= 4000);
+        for over in [
+            "new Blob([new Uint8Array(9000)])",
+            "new Response(new Uint8Array(9000))",
+            "new File([new Uint8Array(9000)], 'f')",
+        ] {
+            ok(
+                &context,
+                &format!("(() => {{ try {{ {over}; return false }} catch (e) {{ return e instanceof RangeError }} }})()"),
+            );
+        }
+        unsafe { crate::agent::destroy(context.raw(), None).unwrap() };
+        assert_eq!(budget.held.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_shared_part_keeps_its_charge_and_an_over_budget_clone_throws_range_error() {
+        let budget = Arc::new(Counted {
+            limit: 4096,
+            ..Counted::default()
+        });
+        let context = granted(budget.clone());
+        ok(
+            &context,
+            "globalThis.full = new Blob([new Uint8Array(4096)]); new Blob([full]).size === 4096 && new File([full], 'f').size === 4096",
+        );
+        unsafe {
+            let g = context.raw();
+            let value = context.eval("({ inner: [full] })").unwrap();
+            let options = super::super::serialize::Options {
+                for_storage: true,
+                transfer: &[],
+            };
+            let stored = super::super::serialize::serialize(g, value.0, &options).unwrap();
+            let error = super::super::serialize::deserialize_storage(g, &stored.bytes).unwrap_err();
+            define(g, glue::rjs_global(g), "decodeError", error, 0);
+        }
+        ok(&context, "decodeError instanceof RangeError");
+        unsafe { crate::agent::destroy(context.raw(), None).unwrap() };
+        assert_eq!(budget.held.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_network_policy_serves_one_isolate() {
+        let policy = NetworkPolicy::new(Some(&["https://example.test/*".into()]), None).unwrap();
+        let io = Io {
+            network: Some(&policy),
+            streams: false,
+            budget: Arc::new(Counted::default()),
+        };
+        let (first, second) = (Context::new(), Context::new());
+        unsafe {
+            install_with_grants(first.raw(), &spec(false), &io).unwrap();
+            assert!(install_with_grants(second.raw(), &spec(false), &io).is_err());
+            crate::agent::destroy(first.raw(), None).unwrap();
+            crate::agent::destroy(second.raw(), None).unwrap();
         }
     }
 

@@ -160,7 +160,10 @@ unsafe fn file_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             last_modified = to_long_long(d);
         }
     }
-    let range = blob::assemble(parts, native, "the File constructor");
+    let Ok((range, charge)) = blob::assemble_charged(g, parts, native, "the File constructor")
+    else {
+        return UNDEF;
+    };
     let proto = {
         let nt = cf_new_target(cf);
         let p = if is_cell(nt) {
@@ -190,6 +193,7 @@ unsafe fn file_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             len: range.len,
             mime,
             file: Some(file),
+            charge,
         },
     )
 }
@@ -273,19 +277,64 @@ pub unsafe fn create_file(
     mtime: Option<SystemTime>,
     relative_path: &str,
 ) -> u64 {
+    let disk = DiskFile {
+        path: path.into(),
+        size,
+        mtime,
+    };
+    file_with_source(
+        g,
+        Source::Disk(Arc::new(disk)),
+        name,
+        mime,
+        size,
+        mtime,
+        relative_path,
+    )
+}
+
+/// A lazy File whose reads must reopen through the supplied capability.
+///
+/// # Safety
+/// The caller owns the context and has installed its File class.
+pub unsafe fn create_scoped_file(
+    g: *mut c_void,
+    disk: DiskFile,
+    name: &str,
+    open: blob::FileOpener,
+) -> u64 {
+    let (size, mtime) = (disk.size, disk.mtime);
+    file_with_source(
+        g,
+        Source::Scoped(Arc::new(blob::ScopedFile {
+            snapshot: disk,
+            open,
+        })),
+        name,
+        None,
+        size,
+        mtime,
+        "",
+    )
+}
+
+unsafe fn file_with_source(
+    g: *mut c_void,
+    source: Source,
+    name: &str,
+    mime: Option<&str>,
+    size: u64,
+    mtime: Option<SystemTime>,
+    relative_path: &str,
+) -> u64 {
     let Some(c) = classes(g) else { return UNDEF };
     let mime = match mime {
         Some(m) => m.to_ascii_lowercase(),
         None => super::mime::type_for_name(name).unwrap_or("").to_string(),
     };
     let last_modified = epoch_ms(mtime.unwrap_or_else(SystemTime::now));
-    let disk = DiskFile {
-        path: path.to_path_buf(),
-        size,
-        mtime,
-    };
     let data = BlobData {
-        source: Source::Disk(Arc::new(disk)),
+        source,
         offset: 0,
         len: size,
         mime,
@@ -295,6 +344,7 @@ pub unsafe fn create_file(
             relative_path: relative_path.to_string(),
             backed: true,
         }),
+        charge: None,
     };
     host_create(g, c.file_cls, c.file.proto, data)
 }
