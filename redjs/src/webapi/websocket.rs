@@ -1640,6 +1640,7 @@ unsafe fn ws_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
 
     if let Err(e) = spawned {
         conns().lock().unwrap().remove(&id);
+        sh.cancel.finished();
         return throw_named(
             g,
             "InvalidStateError",

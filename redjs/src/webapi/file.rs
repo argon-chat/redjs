@@ -160,9 +160,9 @@ unsafe fn file_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             last_modified = to_long_long(d);
         }
     }
-    let range = blob::assemble(parts, native, "the File constructor");
-    let Ok(charge) = super::isolate::charged(g, blob::made_bytes(&range)) else {
-        return throw_error(g, 2, super::isolate::OVER_BUDGET);
+    let Ok((range, charge)) = blob::assemble_charged(g, parts, native, "the File constructor")
+    else {
+        return UNDEF;
     };
     let proto = {
         let nt = cf_new_target(cf);

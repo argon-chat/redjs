@@ -188,6 +188,7 @@ pub const PROTO_H2: &str = "h2";
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The request was never attempted — a shape this client refuses.
     Refused,
@@ -197,6 +198,8 @@ pub enum ErrorKind {
     Protocol,
     /// An `AbortSignal` fired.
     Aborted,
+    /// The body does not fit the isolate's byte budget.
+    OverBudget,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +223,14 @@ impl HttpError {
     }
     fn protocol(m: impl Into<String>) -> Self {
         Self::new(ErrorKind::Protocol, m)
+    }
+    /// `Protocol` for a decoding failure, `OverBudget` when the budget stopped it.
+    pub(crate) fn from_io(e: &std::io::Error, protocol: impl FnOnce() -> String) -> Self {
+        if e.kind() == std::io::ErrorKind::OutOfMemory {
+            Self::new(ErrorKind::OverBudget, e.to_string())
+        } else {
+            Self::protocol(protocol())
+        }
     }
 }
 
@@ -965,11 +976,15 @@ fn decode_charged(
             "unsupported Content-Encoding: {enc:?}"
         )));
     };
-    r.map_err(|e| HttpError::protocol(format!("Content-Encoding {enc} failed to decode: {e}")))?;
+    r.map_err(|e| {
+        HttpError::from_io(&e, || {
+            format!("Content-Encoding {enc} failed to decode: {e}")
+        })
+    })?;
     if let Some(charge) = charge {
         charge
             .resize(out.len())
-            .map_err(|e| HttpError::refused(e.to_string()))?;
+            .map_err(|e| HttpError::new(ErrorKind::OverBudget, e.to_string()))?;
     }
     Ok(out)
 }
@@ -1664,9 +1679,14 @@ fn round_trip(
     let raw = if let Some(charge) = &cancel.charge {
         let mut bytes = Vec::new();
         stream_body(&mut stream, framing, &rest, &mut |piece| {
+            if bytes.len() + piece.len() > MAX_BODY {
+                return Err(HttpError::refused(format!(
+                    "response body exceeds the {MAX_BODY}-byte limit"
+                )));
+            }
             charge
                 .resize(bytes.len() + piece.len())
-                .map_err(|e| HttpError::refused(e.to_string()))?;
+                .map_err(|e| HttpError::new(ErrorKind::OverBudget, e.to_string()))?;
             bytes.extend_from_slice(piece);
             Ok(())
         })?;

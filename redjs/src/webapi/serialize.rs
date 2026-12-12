@@ -2339,7 +2339,7 @@ impl<'a> Dec<'a> {
                 let mime = self.rust_string()?;
                 let n = self.varint()?;
                 let bytes = self.bytes(n)?.to_vec();
-                let b = super::blob::create(g, UNDEF, bytes, mime);
+                let b = super::blob::try_create(g, UNDEF, bytes, mime)?;
                 self.memo(b);
                 Ok(b)
             }
@@ -2357,7 +2357,7 @@ impl<'a> Dec<'a> {
                 }
                 let len = bytes.len() as u64;
                 let Ok(charge) = super::isolate::charged(g, bytes.len()) else {
-                    return self.bad();
+                    return Err(error_value(g, 2, super::isolate::OVER_BUDGET));
                 };
                 let data = super::blob::BlobData {
                     source: super::blob::Source::Memory(Arc::new(bytes)),

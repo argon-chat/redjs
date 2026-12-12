@@ -24,6 +24,7 @@ pub struct NetworkPolicy {
     websocket: Option<Vec<UrlPattern>>,
     requests: Mutex<Vec<Weak<Cancel>>>,
     partition: u64,
+    installed: std::sync::atomic::AtomicBool,
 }
 
 impl NetworkPolicy {
@@ -48,6 +49,7 @@ impl NetworkPolicy {
             websocket: websocket.map(compile).transpose()?,
             requests: Mutex::default(),
             partition: NEXT.fetch_add(1, Ordering::Relaxed),
+            installed: Default::default(),
         }))
     }
 
@@ -120,6 +122,12 @@ impl NetworkPolicy {
         let before = requests.len();
         requests.retain(|r| r.as_ptr() != Arc::as_ptr(cancel));
         released(before - requests.len());
+    }
+
+    /// `false` when another context already has this policy: each isolate needs its own.
+    #[cfg_attr(not(feature = "workers"), allow(dead_code))]
+    pub(super) fn claim(&self) -> bool {
+        !self.installed.swap(true, Ordering::AcqRel)
     }
 
     pub(super) fn close(&self) {

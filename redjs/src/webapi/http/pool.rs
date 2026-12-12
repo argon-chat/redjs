@@ -1616,7 +1616,7 @@ async fn attempt(
                     }
                     if let Some(charge) = &cancel.charge {
                         charge.resize(body.len() + d.len()).map_err(|e| Failure {
-                            error: HttpError::refused(e.to_string()),
+                            error: HttpError::new(ErrorKind::OverBudget, e.to_string()),
                             unsent: false,
                             answered: true,
                         })?;

@@ -760,12 +760,39 @@ pub(crate) unsafe fn is_object(g: *mut c_void, v: u64) -> bool {
 /// browser): each element a Blob (shared, never read here), a BufferSource
 /// (copied now — it is mutable) or a USVString. Elements are converted as
 /// they come, so no JS value is held where the collector cannot see it.
-pub(crate) unsafe fn convert_parts(g: *mut c_void, parts: u64, who: &str) -> Result<Vec<Part>, ()> {
+/// What converted parts hold against an isolate's byte budget.
+#[derive(Default)]
+pub(crate) struct Held {
+    _copies: Option<Arc<super::isolate::Charge>>,
+    /// The charge of the last Blob part, which a single shared part keeps.
+    shared: Option<Arc<super::isolate::Charge>>,
+}
+
+pub(crate) unsafe fn convert_parts(
+    g: *mut c_void,
+    parts: u64,
+    who: &str,
+) -> Result<(Vec<Part>, Held), ()> {
     let st = with_state(g, |s| *s);
     let mut out = Vec::new();
+    let copies = super::isolate::charge(g);
+    let mut shared = None;
     if parts == UNDEF {
-        return Ok(out);
+        return Ok((
+            out,
+            Held {
+                _copies: copies,
+                shared,
+            },
+        ));
     }
+    let fits = |bytes: usize| {
+        if copies.as_ref().is_none_or(|c| c.grow(bytes)) {
+            return true;
+        }
+        throw_error(g, 2, super::isolate::OVER_BUDGET);
+        false
+    };
     let not_a_sequence = || {
         throw_type_error(g, &format!("Failed to construct '{who}': The provided value cannot be converted to a sequence."));
     };
@@ -802,15 +829,92 @@ pub(crate) unsafe fn convert_parts(g: *mut c_void, parts: u64, who: &str) -> Res
         }
         let p = try_get(g, r, "value")?;
         if let Some(b) = host_data::<BlobData>(g, st.blob_class, p) {
+            shared = b.charge.clone();
             out.push(Part::Blob(b.range()));
         } else if let Some(b) = bufferish(g, p) {
+            if !fits(b.len()) {
+                return Err(());
+            }
             out.push(Part::Bytes(b.to_vec()));
         } else {
             let s = to_js_string(g, p)?;
-            out.push(Part::Text(read_string(g, s).unwrap_or_default()));
+            let text = read_string(g, s).unwrap_or_default();
+            if !fits(text.len()) {
+                return Err(());
+            }
+            out.push(Part::Text(text));
         }
     }
-    Ok(out)
+    Ok((
+        out,
+        Held {
+            _copies: copies,
+            shared,
+        },
+    ))
+}
+
+/// [`assemble`], with the joined bytes reserved against the isolate's budget before they are
+/// made. A single shared part keeps the charge it already has.
+pub(crate) unsafe fn assemble_charged(
+    g: *mut c_void,
+    (parts, held): (Vec<Part>, Held),
+    native: bool,
+    consumer: &str,
+) -> Result<(Range, Option<Arc<super::isolate::Charge>>), ()> {
+    if parts.len() == 1 && matches!(parts[0], Part::Blob(_)) {
+        return Ok((assemble(parts, false, consumer), held.shared));
+    }
+    let parts: Vec<Part> = parts
+        .into_iter()
+        .map(|p| match p {
+            Part::Text(s) if native => Part::Text(native_line_endings(&s)),
+            p => p,
+        })
+        .collect();
+    if let [Part::Bytes(_) | Part::Text(_)] = &parts[..] {
+        let bytes = match parts.into_iter().next() {
+            Some(Part::Bytes(b)) => b,
+            Some(Part::Text(s)) => s.into_bytes(),
+            _ => unreachable!(),
+        };
+        let charge = held._copies;
+        if charge
+            .as_ref()
+            .is_some_and(|c| c.resize(bytes.len()).is_err())
+        {
+            throw_error(g, 2, super::isolate::OVER_BUDGET);
+            return Err(());
+        }
+        let len = bytes.len() as u64;
+        let source = Source::Memory(Arc::new(bytes));
+        return Ok((
+            Range {
+                source,
+                offset: 0,
+                len,
+            },
+            charge,
+        ));
+    }
+    let total: u64 = parts
+        .iter()
+        .map(|p| match p {
+            Part::Blob(r) => r.len,
+            Part::Bytes(b) => b.len() as u64,
+            Part::Text(s) => s.len() as u64,
+        })
+        .sum();
+    let Ok(charge) = super::isolate::charged(g, total as usize) else {
+        throw_error(g, 2, super::isolate::OVER_BUDGET);
+        return Err(());
+    };
+    let range = assemble(parts, false, consumer);
+    drop(held);
+    if let Some(c) = &charge {
+        c.shrink(total as usize - made_bytes(&range));
+    }
+    Ok((range, charge))
 }
 
 /// `BlobPropertyBag`, members in WebIDL order (`endings`, then `type`):
@@ -973,13 +1077,29 @@ unsafe fn this_blob<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut BlobD
 
 /// A memory Blob over `bytes` (fetch/Response internals, IndexedDB reads).
 pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -> u64 {
+    match try_create(g, proto, bytes, mime) {
+        Ok(blob) => blob,
+        Err(error) => {
+            glue::rjs_throw(g, error);
+            UNDEF
+        }
+    }
+}
+
+/// [`create`], with the RangeError of an isolate over its byte budget returned, not thrown.
+pub(crate) unsafe fn try_create(
+    g: *mut c_void,
+    proto: u64,
+    bytes: Vec<u8>,
+    mime: String,
+) -> Result<u64, u64> {
     let st = with_state(g, |s| *s);
     let proto = if is_cell(proto) { proto } else { st.blob.proto };
     let len = bytes.len() as u64;
     let Ok(charge) = super::isolate::charged(g, bytes.len()) else {
-        return throw_error(g, 2, super::isolate::OVER_BUDGET);
+        return Err(error_value(g, 2, super::isolate::OVER_BUDGET));
     };
-    host_create(
+    Ok(host_create(
         g,
         st.blob_class,
         proto,
@@ -991,7 +1111,7 @@ pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -
             file: None,
             charge,
         },
-    )
+    ))
 }
 
 #[crate::host_fn]
@@ -1003,9 +1123,8 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Ok((mime, native)) = convert_bag(g, cf_arg(cf, 1), "Blob") else {
         return UNDEF;
     };
-    let range = assemble(parts, native, "the Blob constructor");
-    let Ok(charge) = super::isolate::charged(g, made_bytes(&range)) else {
-        return throw_error(g, 2, super::isolate::OVER_BUDGET);
+    let Ok((range, charge)) = assemble_charged(g, parts, native, "the Blob constructor") else {
+        return UNDEF;
     };
     let proto = {
         let nt = cf_new_target(cf);
@@ -1248,6 +1367,10 @@ struct StreamSource {
     remaining: Option<Range>,
     // At most one disk read per reader. Keep the last block only while serving its chunks.
     buffered: Option<Range>,
+    // The Blob's charge, held while the stream can still reach its bytes.
+    charge: Option<Arc<super::isolate::Charge>>,
+    // The charge for `buffered`.
+    block: Option<Arc<super::isolate::Charge>>,
 }
 
 fn stream_source_class() -> crate::capi::JSClassRef {
@@ -1282,10 +1405,12 @@ unsafe fn deliver_chunk(g: *mut c_void, source: u64, controller: u64) -> Result<
         range.len -= chunk.len;
         if range.len == 0 {
             state.buffered = None;
+            state.block = None;
         }
         let last = state.buffered.is_none() && state.remaining.as_ref().unwrap().len == 0;
         if last {
             state.remaining = None;
+            state.charge = None;
         }
         let bytes = chunk.read_in_place().map_err(|e| e.to_js(g))?;
         let value = convert(g, As::Bytes, bytes)?;
@@ -1295,6 +1420,7 @@ unsafe fn deliver_chunk(g: *mut c_void, source: u64, controller: u64) -> Result<
         }
     } else {
         state.remaining = None;
+        state.charge = None;
     }
     controller_method(g, controller, "close", &[])?;
     Ok(UNDEF)
@@ -1346,6 +1472,12 @@ unsafe fn stream_pull(g: *mut c_void, cf: *mut c_void) -> u64 {
     );
     if matches!(range.source, Source::Disk(_) | Source::Scoped(_)) {
         range.len = range.len.min(STREAM_DISK_BLOCK);
+        let Ok(block) = super::isolate::charged(g, range.len as usize) else {
+            let error = error_value(g, 2, super::isolate::OVER_BUDGET);
+            let _ = call(g, reject, UNDEF, &[error]);
+            return promise;
+        };
+        cursor.block = block;
         crate::ffi::redjs_protect(g, job);
         read_async(
             g,
@@ -1365,7 +1497,10 @@ unsafe fn stream_pull(g: *mut c_void, cf: *mut c_void) -> u64 {
                                 source: Source::Memory(Arc::new(bytes)),
                             });
                         }
-                        Err(e) => remaining.source = Source::Unreadable(e),
+                        Err(e) => {
+                            remaining.source = Source::Unreadable(e);
+                            cursor.block = None;
+                        }
                     }
                 }
                 glue::rjs_queue_microtask(g, job);
@@ -1384,6 +1519,8 @@ unsafe fn stream_cancel(g: *mut c_void, cf: *mut c_void) -> u64 {
     if let Some(cursor) = host_data::<StreamSource>(g, stream_source_class(), cf_this(cf)) {
         cursor.remaining = None;
         cursor.buffered = None;
+        cursor.charge = None;
+        cursor.block = None;
     }
     UNDEF
 }
@@ -1414,6 +1551,8 @@ unsafe fn stream(g: *mut c_void, cf: *mut c_void) -> u64 {
         StreamSource {
             remaining: Some(range),
             buffered: None,
+            charge: b.charge.clone(),
+            block: None,
         },
     );
     define(g, source, "pull", make_fn(g, "pull", 1, stream_pull), 0);

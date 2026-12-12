@@ -729,6 +729,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
                 http::ErrorKind::Aborted => {
                     super::domexception::create(g, "AbortError", "The operation was aborted")
                 }
+                http::ErrorKind::OverBudget => error_value(g, 2, super::isolate::OVER_BUDGET),
                 _ => make_error(g, TYPE_ERR, "", &format!("Failed to fetch {}", e.message)),
             };
             let _ = call(g, d.reject, UNDEF, &[err]);
@@ -770,6 +771,13 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
         return promise;
     }
 
+    // The transport keeps copies of the body until the request is done.
+    let upload_bytes = plan.body.as_ref().map_or(0, Vec::len);
+    let Ok(upload) = super::isolate::charged(g, upload_bytes * 2) else {
+        let e = error_value(g, 2, super::isolate::OVER_BUDGET);
+        let _ = call(g, reject, UNDEF, &[e]);
+        return promise;
+    };
     let cancel = match http::Cancel::for_context(g) {
         Ok(c) => c,
         Err(e) => return reject_refusal(g, e),
@@ -825,6 +833,7 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
         "fetch",
         &req,
         Box::new(move |result| {
+            drop(upload);
             worker_cancel.finished();
             let delivery = Delivery {
                 resolve,

@@ -58,7 +58,10 @@ impl Charge {
     pub(crate) fn resize(&self, size: usize) -> std::io::Result<()> {
         let held = self.bytes.load(Ordering::Acquire);
         if size > held && !self.grow(size - held) {
-            return Err(std::io::Error::other(OVER_BUDGET));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                OVER_BUDGET,
+            ));
         }
         if size < held {
             self.shrink(held - size);
@@ -172,6 +175,9 @@ unsafe fn install(
     let streams = io.is_some_and(|io| io.streams);
     if has_state(g) || crate::web::has_scheduler(g) {
         return Err("The isolate requires a fresh VM");
+    }
+    if network.is_some_and(|p| !p.claim()) {
+        return Err("Another isolate already has this network policy; make one for each isolate");
     }
     let global = glue::rjs_global(g);
     for &name in SUPPRESSED
@@ -448,6 +454,50 @@ mod tests {
         }
         unsafe { crate::agent::destroy(context.raw(), None).unwrap() };
         assert_eq!(budget.held.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_shared_part_keeps_its_charge_and_an_over_budget_clone_throws_range_error() {
+        let budget = Arc::new(Counted {
+            limit: 4096,
+            ..Counted::default()
+        });
+        let context = granted(budget.clone());
+        ok(
+            &context,
+            "globalThis.full = new Blob([new Uint8Array(4096)]); new Blob([full]).size === 4096 && new File([full], 'f').size === 4096",
+        );
+        unsafe {
+            let g = context.raw();
+            let value = context.eval("({ inner: [full] })").unwrap();
+            let options = super::super::serialize::Options {
+                for_storage: true,
+                transfer: &[],
+            };
+            let stored = super::super::serialize::serialize(g, value.0, &options).unwrap();
+            let error = super::super::serialize::deserialize_storage(g, &stored.bytes).unwrap_err();
+            define(g, glue::rjs_global(g), "decodeError", error, 0);
+        }
+        ok(&context, "decodeError instanceof RangeError");
+        unsafe { crate::agent::destroy(context.raw(), None).unwrap() };
+        assert_eq!(budget.held.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_network_policy_serves_one_isolate() {
+        let policy = NetworkPolicy::new(Some(&["https://example.test/*".into()]), None).unwrap();
+        let io = Io {
+            network: Some(&policy),
+            streams: false,
+            budget: Arc::new(Counted::default()),
+        };
+        let (first, second) = (Context::new(), Context::new());
+        unsafe {
+            install_with_grants(first.raw(), &spec(false), &io).unwrap();
+            assert!(install_with_grants(second.raw(), &spec(false), &io).is_err());
+            crate::agent::destroy(first.raw(), None).unwrap();
+            crate::agent::destroy(second.raw(), None).unwrap();
+        }
     }
 
     #[test]
