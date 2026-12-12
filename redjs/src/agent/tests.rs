@@ -44,6 +44,7 @@ fn probe(c: &Context) -> Arc<AtomicBool> {
         let class = crate::webapi::util::make_host_class::<Probe>("Probe");
         let object =
             crate::webapi::util::host_create(c.raw(), class, 0, Probe(Arc::clone(&finalized)));
+        crate::capi::JSClassRelease(class);
         c.global_set("probe", Value(object)).unwrap();
     }
     finalized
@@ -123,34 +124,31 @@ fn a_collection_over_the_agent_heap_limit_terminates_only_its_vm() {
     assert_eq!(testing::s(&main, "6 * 7"), "42");
 }
 
-/// Bytes of private memory per cycle once warm, with `threads` threads at a time doing
-/// `cycles` cycles each, one thread per cycle, while a context on this thread keeps working.
-fn growth_per_cycle(threads: usize, cycles: usize, cycle: fn()) -> Option<f64> {
-    let main = testing::ctx();
-    let busy = |c: &Context| {
+fn run_round(main: &Context, threads: usize, rounds: usize, cycle: fn()) {
+    for _ in 0..rounds {
+        let workers: Vec<_> = (0..threads).map(|_| on_thread(cycle)).collect();
         testing::s(
-            c,
+            main,
             "globalThis.m = []; for (let i = 0; i < 5000; i++) m.push({ i }); m.length",
         );
-        c.gc();
-    };
-    let round = |count: usize| {
-        for _ in 0..count {
-            let workers: Vec<_> = (0..threads).map(|_| on_thread(cycle)).collect();
-            while workers.iter().any(|w| !w.is_finished()) {
-                busy(&main);
-            }
-            for w in workers {
-                w.join().unwrap();
-            }
+        main.gc();
+        for w in workers {
+            w.join().unwrap();
         }
-    };
-    round(4);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn growth_per_cycle(threads: usize, cycles: usize, cycle: fn()) -> Option<f64> {
+    let main = testing::ctx();
+    run_round(&main, threads, 4, cycle);
     unsafe { glue::rjs_release_memory(main.raw()) };
-    let before = private_bytes()?;
-    round(cycles);
+    let before = private_bytes();
+    run_round(&main, threads, cycles, cycle);
     unsafe { glue::rjs_release_memory(main.raw()) };
-    let after = private_bytes()?;
+    let after = private_bytes();
+    unsafe { destroy(main.raw(), None).unwrap() };
+    let (before, after) = (before?, after?);
     let per = (after as f64 - before as f64) / (threads * cycles) as f64;
     eprintln!(
         "{threads} thread(s) x {cycles}: {:.1} MiB -> {:.1} MiB, {per:.0} bytes per cycle",
@@ -160,10 +158,6 @@ fn growth_per_cycle(threads: usize, cycles: usize, cycle: fn()) -> Option<f64> {
     Some(per)
 }
 
-/// A leaked VM with this workload holds about 6 MiB; what remains per cycle is the web layer's
-/// per-context registrations, which are leaked by design.
-const LEAK_BOUND: f64 = 1024.0 * 1024.0;
-
 #[test]
 fn a_worker_vm_is_destroyed_on_its_thread() {
     for cycle in [bare_cycle, worker_cycle, worker_cycle] {
@@ -171,16 +165,109 @@ fn a_worker_vm_is_destroyed_on_its_thread() {
     }
 }
 
+#[cfg(feature = "audio")]
+#[test]
+fn the_global_releases_its_weak_track_map() {
+    unsafe extern "C" fn destroyed(_: *mut core::ffi::c_void, data: *mut core::ffi::c_void) {
+        drop(unsafe { Box::from_raw(data.cast::<Probe>()) });
+    }
+    on_thread(|| {
+        let c = Context::new();
+        let finalized = Arc::new(AtomicBool::new(false));
+        let data = Box::into_raw(Box::new(Probe(finalized.clone())));
+        unsafe {
+            glue::rjs_global_weak_object_map(c.raw(), data.cast(), destroyed);
+            c.gc();
+            assert!(!finalized.load(Ordering::SeqCst));
+            destroy(c.raw(), None).unwrap();
+        }
+        assert!(finalized.load(Ordering::SeqCst));
+    })
+    .join()
+    .unwrap();
+}
+
 /// Measures the whole process: run it alone.
 #[test]
+#[cfg(not(target_os = "linux"))]
 #[ignore = "soak: 200 sequential cycles, then 4 threads at once"]
 fn soak_worker_vm_teardown() {
     let bare = growth_per_cycle(1, 200, bare_cycle);
     let sequential = growth_per_cycle(1, 200, worker_cycle);
     let parallel = growth_per_cycle(4, 50, worker_cycle);
     for per in [bare, sequential, parallel].into_iter().flatten() {
-        assert!(per < LEAK_BOUND, "{per} bytes per cycle");
+        assert!(per < 1024.0 * 1024.0, "{per} bytes per cycle");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn idle_memory(main: &Context) -> (usize, usize) {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    unsafe { glue::rjs_release_memory(main.raw()) };
+    // The JSC helper and prefault threads retire after up to two ten-second idle periods.
+    std::thread::sleep(Duration::from_secs(25));
+    unsafe { mi_collect(true) };
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0)
+    };
+    let smaps = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+    let mut kb = 0;
+    for line in smaps.lines() {
+        let mut fields = line.split_whitespace();
+        if matches!(
+            fields.next(),
+            Some("Anonymous:" | "Swap:" | "Private_Hugetlb:")
+        ) {
+            kb += fields.next().unwrap().parse::<usize>().unwrap();
+        }
+    }
+    assert!(kb > 0);
+    let threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+    (threads, kb * 1024)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(not(feature = "workers"), ignore = "VM teardown soak")]
+fn soak_worker_vm_teardown() {
+    if std::env::var_os("REDJS_TEARDOWN_GUEST").is_none() {
+        let test = std::thread::current();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                test.name().unwrap(),
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("REDJS_TEARDOWN_GUEST", "1")
+            .env("MIMALLOC_ALLOW_THP", "0")
+            .status()
+            .unwrap();
+        assert!(status.success(), "VM teardown soak exited with {status}");
+        return;
+    }
+    let main = testing::ctx();
+    let thousand = || {
+        run_round(&main, 1, 100, bare_cycle);
+        run_round(&main, 1, 100, worker_cycle);
+        run_round(&main, 4, 200, worker_cycle);
+    };
+    thousand();
+    let (threads, before) = idle_memory(&main);
+    for _ in 0..8 {
+        thousand();
+    }
+    let (end_threads, after) = idle_memory(&main);
+    unsafe { destroy(main.raw(), None).unwrap() };
+    eprintln!("8,000 VM lifetimes: {before} -> {after} anonymous plus swapped bytes, {threads} -> {end_threads} threads");
+    assert_eq!(threads, end_threads);
+    assert!(
+        after.saturating_sub(before) <= 1536 * 1024,
+        "VM teardown grew from {before} to {after} bytes"
+    );
 }
 
 #[test]

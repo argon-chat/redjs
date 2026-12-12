@@ -422,6 +422,12 @@ extern "C" {
         index: usize,
         done: unsafe extern "C" fn(usize),
     );
+    #[cfg(feature = "audio")]
+    pub(crate) fn rjs_global_weak_object_map(
+        g: *mut c_void,
+        data: *mut c_void,
+        destroyed: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    ) -> *mut c_void;
     /// Constructable function: `ctor_fn` runs for `new F()`. Inside it the
     /// CallFrame's THIS slot holds new.target (JSC C++-constructor convention).
     pub fn rjs_function_create_full(
