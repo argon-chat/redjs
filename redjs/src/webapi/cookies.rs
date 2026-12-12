@@ -101,7 +101,8 @@
 //! process, which is what "session" means in a browser. Without a host the jar
 //! works and says once that nothing survives a restart.
 
-use std::sync::{Mutex, OnceLock, RwLock};
+use super::isolate::network::NetworkPolicy;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
@@ -266,7 +267,7 @@ static HOST: RwLock<Option<&'static dyn CookieHost>> = RwLock::new(None);
 /// disk under what is already in memory, so nothing is lost either way.
 pub fn set_host(host: &'static dyn CookieHost) {
     *HOST.write().unwrap() = Some(host);
-    let mut jar = jar().lock().unwrap();
+    let mut jar = jar().0.lock().unwrap();
     if jar.loaded {
         let now = now_s();
         for c in host.load() {
@@ -295,8 +296,26 @@ const MAX_AGE_CAP_S: i64 = 400 * 24 * 60 * 60;
 const MAX_NAME_VALUE: usize = 4096;
 const MAX_ATTRIBUTE_VALUE: usize = 1024;
 
+/// Maximum retained record bytes per private jar, including names, values, domains and paths.
+pub const PRIVATE_JAR_BYTES: usize = 4 << 20;
+const MAX_RECORD: usize = 8192;
+
+impl Cookie {
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.name.len() + self.value.len() + self.domain.len() + self.path.len()
+    }
+}
+
+#[derive(Default)]
+enum Backend {
+    #[default]
+    App,
+    Private(Option<Arc<dyn CookieHost>>),
+}
+
 #[derive(Default)]
 struct Jar {
+    backend: Backend,
     cookies: Vec<Cookie>,
     loaded: bool,
     /// The last creation stamp handed out, so two cookies set in the same
@@ -305,14 +324,35 @@ struct Jar {
 }
 
 impl Jar {
+    fn host(&self) -> Option<&dyn CookieHost> {
+        match &self.backend {
+            Backend::App => host(),
+            Backend::Private(backend) => backend.as_deref(),
+        }
+    }
+
     fn ensure_loaded(&mut self) {
         if self.loaded {
             return;
         }
         self.loaded = true;
-        if let Some(h) = host() {
+        if let Some(h) = self.host() {
             let now = now_s();
-            self.cookies = h.load().into_iter().filter(|c| !c.expired(now)).collect();
+            let loaded = h.load();
+            let private = matches!(self.backend, Backend::Private(_));
+            self.cookies = loaded
+                .into_iter()
+                .filter(|c| {
+                    !c.expired(now)
+                        && (!private
+                            || (c.expires.is_some()
+                                && c.bytes() <= MAX_RECORD
+                                && c.name.len() + c.value.len() <= MAX_NAME_VALUE))
+                })
+                .collect();
+            if private {
+                self.evict(now);
+            }
             self.last_stamp = self.cookies.iter().map(|c| c.creation).max().unwrap_or(0);
         }
     }
@@ -329,7 +369,7 @@ impl Jar {
 
     /// Hands the persistent cookies to the host.
     fn persist(&self) {
-        match host() {
+        match self.host() {
             Some(h) => {
                 let keep: Vec<Cookie> = self
                     .cookies
@@ -339,19 +379,30 @@ impl Jar {
                     .collect();
                 h.store(&keep);
             }
-            None => advise_no_host(),
+            None if matches!(self.backend, Backend::App) => advise_no_host(),
+            None => (),
         }
     }
 
     fn evict(&mut self, now: i64) {
         self.cookies.retain(|c| !c.expired(now));
-        let domain_counts = |cs: &Vec<Cookie>, d: &str| cs.iter().filter(|c| c.domain == d).count();
-        let mut domains: Vec<String> = self.cookies.iter().map(|c| c.domain.clone()).collect();
-        domains.sort();
-        domains.dedup();
-        for d in domains {
-            while domain_counts(&self.cookies, &d) > MAX_PER_DOMAIN {
-                self.drop_lru(|c| c.domain == d);
+        let mut counts = std::collections::HashMap::new();
+        for c in &self.cookies {
+            *counts.entry(c.domain.as_str()).or_insert(0usize) += 1;
+        }
+        let excess: Vec<_> = counts
+            .into_iter()
+            .filter(|(_, n)| *n > MAX_PER_DOMAIN)
+            .map(|(d, n)| (d.to_owned(), n - MAX_PER_DOMAIN))
+            .collect();
+        for (domain, n) in excess {
+            for _ in 0..n {
+                self.drop_lru(|c| c.domain == domain);
+            }
+        }
+        if matches!(self.backend, Backend::Private(_)) {
+            while self.cookies.iter().map(Cookie::bytes).sum::<usize>() > PRIVATE_JAR_BYTES {
+                self.drop_lru(|_| true);
             }
         }
         while self.cookies.len() > MAX_TOTAL {
@@ -372,9 +423,22 @@ impl Jar {
     }
 }
 
-fn jar() -> &'static Mutex<Jar> {
-    static J: OnceLock<Mutex<Jar>> = OnceLock::new();
-    J.get_or_init(|| Mutex::new(Jar::default()))
+/// A bounded HTTP cookie store independent of the page and its storage backend.
+pub struct CookieJar(Mutex<Jar>);
+
+impl CookieJar {
+    /// Only persistent cookies reach the optional host.
+    pub fn new(host: Option<Arc<dyn CookieHost>>) -> Self {
+        Self(Mutex::new(Jar {
+            backend: Backend::Private(host),
+            ..Jar::default()
+        }))
+    }
+}
+
+fn jar() -> &'static CookieJar {
+    static J: OnceLock<CookieJar> = OnceLock::new();
+    J.get_or_init(|| CookieJar(Mutex::new(Jar::default())))
 }
 
 fn advise_no_host() {
@@ -861,7 +925,14 @@ fn parse_set_cookie(header: &str, now: i64) -> Result<Parsed, Ignored> {
 }
 
 /// The store algorithm (§5.7) for one parsed cookie arriving from `u`.
-fn store_parsed(jar: &mut Jar, u: &url::Url, p: Parsed, api: Api, now: i64) -> Result<(), Ignored> {
+fn store_parsed(
+    jar: &mut Jar,
+    u: &url::Url,
+    p: Parsed,
+    api: Api,
+    now: i64,
+    policy: Option<&NetworkPolicy>,
+) -> Result<(), Ignored> {
     let host = canonical_host(u).ok_or("the URL has no host")?;
     let secure_origin = is_secure_transport(u);
 
@@ -875,15 +946,19 @@ fn store_parsed(jar: &mut Jar, u: &url::Url, p: Parsed, api: Api, now: i64) -> R
                 Ok(url::Host::Ipv6(ip)) => format!("[{ip}]"),
                 Err(_) => return Err(format!("Domain={raw:?} is not a host name")),
             };
-            if is_public_suffix(&d) && d != host {
+            if policy.is_none() && is_public_suffix(&d) && d != host {
                 return Err(format!("Domain={d:?} is a public suffix"));
             }
-            if is_public_suffix(&d) {
-                (host.clone(), true)
-            } else if !domain_match(&host, &d) {
+            if !domain_match(&host, &d) {
                 return Err(format!(
                     "Domain={d:?} does not domain-match the host {host:?}"
                 ));
+            }
+            if is_public_suffix(&d) || policy.is_some_and(|p| !p.allows_domain(&d)) {
+                if policy.is_some() && p.name.to_ascii_lowercase().starts_with("__host-") {
+                    return Err("a __Host- cookie cannot specify a domain".into());
+                }
+                (host.clone(), true)
             } else {
                 (d, false)
             }
@@ -941,6 +1016,13 @@ fn store_parsed(jar: &mut Jar, u: &url::Url, p: Parsed, api: Api, now: i64) -> R
         last_access: 0,
     };
 
+    if matches!(jar.backend, Backend::Private(_))
+        && (cookie.bytes() > MAX_RECORD || cookie.name.len() + cookie.value.len() > MAX_NAME_VALUE)
+    {
+        return Err(
+            "Use at most 4096 bytes for name and value and 8192 bytes for the cookie record".into(),
+        );
+    }
     if let Some(i) = jar.cookies.iter().position(|c| c.same_key(&cookie)) {
         if jar.cookies[i].http_only && api == Api::NonHttp {
             return Err("script cannot overwrite an HttpOnly cookie".into());
@@ -956,26 +1038,59 @@ fn store_parsed(jar: &mut Jar, u: &url::Url, p: Parsed, api: Api, now: i64) -> R
     if !cookie.expired(now) {
         jar.cookies.push(cookie);
     }
-    jar.evict(now);
+    if policy.is_none() {
+        jar.evict(now);
+    }
     Ok(())
 }
 
 /// Stores one `Set-Cookie` header value received from `u`.
 pub fn set_from_header(u: &url::Url, header: &str, api: Api) -> Result<(), Ignored> {
-    if !cookie_scheme(u) {
-        return Err(format!("{}: URLs have no cookies", u.scheme()));
+    jar().set_from_header(u, header, api)
+}
+
+impl CookieJar {
+    pub(crate) fn store_fields(&self, u: &url::Url, values: &[&str], policy: &NetworkPolicy) {
+        if !cookie_scheme(u) {
+            return;
+        }
+        let mut jar = self.0.lock().unwrap();
+        // Test revocation under the same lock as clear so a late response cannot restore a session.
+        if policy.closed() {
+            return;
+        }
+        jar.ensure_loaded();
+        let now = now_s();
+        let mut changed = false;
+        for value in values {
+            if let Ok(parsed) = parse_set_cookie(value, now) {
+                changed |= store_parsed(&mut jar, u, parsed, Api::Http, now, Some(policy)).is_ok();
+            }
+        }
+        if changed {
+            jar.evict(now);
+            jar.persist();
+        }
     }
-    let now = now_s();
-    let parsed = parse_set_cookie(header, now)?;
-    let mut jar = jar().lock().unwrap();
-    jar.ensure_loaded();
-    let persistent_before = jar.cookies.iter().filter(|c| c.expires.is_some()).count();
-    let r = store_parsed(&mut jar, u, parsed, api, now);
-    if r.is_ok() || persistent_before != jar.cookies.iter().filter(|c| c.expires.is_some()).count()
-    {
-        jar.persist();
+
+    /// Stores a Set-Cookie field for this URL.
+    pub fn set_from_header(&self, u: &url::Url, header: &str, api: Api) -> Result<(), Ignored> {
+        if !cookie_scheme(u) {
+            return Err(format!("{}: URLs have no cookies", u.scheme()));
+        }
+        let now = now_s();
+        let parsed = parse_set_cookie(header, now)?;
+        let mut jar = self.0.lock().unwrap();
+        jar.ensure_loaded();
+        let persistent_before = jar.cookies.iter().filter(|c| c.expires.is_some()).count();
+        let r = store_parsed(&mut jar, u, parsed, api, now, None);
+        if r.is_ok()
+            || persistent_before != jar.cookies.iter().filter(|c| c.expires.is_some()).count()
+        {
+            jar.persist();
+        }
+        r
     }
-    r
 }
 
 /// Every `Set-Cookie` in a response head (names lower-case, as
@@ -996,56 +1111,63 @@ pub fn store_response(u: &url::Url, headers: &[(String, String)]) {
 /// The `Cookie` header value for a request to `u`, or `None` when no cookie
 /// applies. Updates each sent cookie's last-access time.
 pub fn header_for(u: &url::Url, api: Api) -> Option<String> {
-    if !cookie_scheme(u) {
-        return None;
-    }
-    let host = canonical_host(u)?;
-    let path = request_path(u).to_string();
-    let secure = is_secure_transport(u);
-    let now = now_s();
-    let stamp = now_us();
-    let mut jar = jar().lock().unwrap();
-    jar.ensure_loaded();
-    let mut hits: Vec<&mut Cookie> = jar
-        .cookies
-        .iter_mut()
-        .filter(|c| {
-            !c.expired(now)
-                && if c.host_only {
-                    host == c.domain
-                } else {
-                    domain_match(&host, &c.domain)
-                }
-                && path_match(&path, &c.path)
-                && (!c.secure || secure)
-                && (!c.http_only || api == Api::Http)
-        })
-        .collect();
-    if hits.is_empty() {
-        return None;
-    }
-    hits.sort_by(|a, b| {
-        b.path
-            .len()
-            .cmp(&a.path.len())
-            .then(a.creation.cmp(&b.creation))
-    });
-    let mut out = String::new();
-    for c in hits {
-        c.last_access = stamp;
-        if c.same_site != SameSite::None {
-            advise_same_site(c, &host);
+    jar().header_for(u, api)
+}
+
+impl CookieJar {
+    /// Returns cookies in request order.
+    pub fn header_for(&self, u: &url::Url, api: Api) -> Option<String> {
+        if !cookie_scheme(u) {
+            return None;
         }
-        if !out.is_empty() {
-            out.push_str("; ");
+        let host = canonical_host(u)?;
+        let path = request_path(u).to_string();
+        let secure = is_secure_transport(u);
+        let now = now_s();
+        let stamp = now_us();
+        let mut jar = self.0.lock().unwrap();
+        jar.ensure_loaded();
+        let mut hits: Vec<&mut Cookie> = jar
+            .cookies
+            .iter_mut()
+            .filter(|c| {
+                !c.expired(now)
+                    && if c.host_only {
+                        host == c.domain
+                    } else {
+                        domain_match(&host, &c.domain)
+                    }
+                    && path_match(&path, &c.path)
+                    && (!c.secure || secure)
+                    && (!c.http_only || api == Api::Http)
+            })
+            .collect();
+        if hits.is_empty() {
+            return None;
         }
-        if !c.name.is_empty() {
-            out.push_str(&c.name);
-            out.push('=');
+        hits.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then(a.creation.cmp(&b.creation))
+        });
+        let mut out = String::new();
+        for c in hits {
+            c.last_access = stamp;
+            if c.same_site != SameSite::None {
+                advise_same_site(c, &host);
+            }
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            if !c.name.is_empty() {
+                out.push_str(&c.name);
+                out.push('=');
+            }
+            out.push_str(&c.value);
         }
-        out.push_str(&c.value);
+        Some(out)
     }
-    Some(out)
 }
 
 /// `headers` with the jar's cookies for `u` folded in (C-5: after a
@@ -1094,121 +1216,160 @@ pub struct HostCookie {
 /// host cannot provision a cookie a server could not have set — except that
 /// the embedder is an HTTP API, so `HttpOnly` is allowed.
 pub fn set(c: HostCookie) -> Result<(), Ignored> {
-    let u = url::Url::parse(&c.url)
-        .map_err(|e| format!("cookies::set: invalid url {:?}: {e}", c.url))?;
-    if !cookie_scheme(&u) {
-        return Err(format!(
-            "cookies::set: {}: URLs have no cookies",
-            u.scheme()
-        ));
+    jar().set(c)
+}
+
+impl CookieJar {
+    /// Seeds an HTTP cookie, including HttpOnly.
+    pub fn set(&self, c: HostCookie) -> Result<(), Ignored> {
+        let u = url::Url::parse(&c.url)
+            .map_err(|e| format!("cookies::set: invalid url {:?}: {e}", c.url))?;
+        if !cookie_scheme(&u) {
+            return Err(format!(
+                "cookies::set: {}: URLs have no cookies",
+                u.scheme()
+            ));
+        }
+        if c.name.contains(['=', ';'])
+            || has_ctl(&c.name)
+            || c.value.contains(';')
+            || has_ctl(&c.value)
+        {
+            return Err(
+                "cookies::set: the name or value contains '=', ';' or a control character".into(),
+            );
+        }
+        let bad = |s: &Option<String>| s.as_deref().is_some_and(|s| s.contains(';') || has_ctl(s));
+        if bad(&c.domain) || bad(&c.path) {
+            return Err(
+                "cookies::set: the domain or path contains ';' or a control character".into(),
+            );
+        }
+        let now = now_s();
+        let p = Parsed {
+            name: c.name,
+            value: c.value,
+            expires: c.expires.map(|t| {
+                let s = t
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                s.min(now + MAX_AGE_CAP_S)
+            }),
+            max_age: None,
+            domain: c
+                .domain
+                .map(|d| d.trim_start_matches('.').to_string())
+                .filter(|d| !d.is_empty()),
+            path: c.path.filter(|p| p.starts_with('/')),
+            secure: c.secure,
+            http_only: c.http_only,
+            same_site: c.same_site,
+        };
+        let mut jar = self.0.lock().unwrap();
+        jar.ensure_loaded();
+        let r = store_parsed(&mut jar, &u, p, Api::Http, now, None);
+        jar.persist();
+        r.map_err(|e| format!("cookies::set: {e}"))
     }
-    if c.name.contains(['=', ';']) || has_ctl(&c.name) || c.value.contains(';') || has_ctl(&c.value)
-    {
-        return Err(
-            "cookies::set: the name or value contains '=', ';' or a control character".into(),
-        );
-    }
-    let bad = |s: &Option<String>| s.as_deref().is_some_and(|s| s.contains(';') || has_ctl(s));
-    if bad(&c.domain) || bad(&c.path) {
-        return Err("cookies::set: the domain or path contains ';' or a control character".into());
-    }
-    let now = now_s();
-    let p = Parsed {
-        name: c.name,
-        value: c.value,
-        expires: c.expires.map(|t| {
-            let s = t
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            s.min(now + MAX_AGE_CAP_S)
-        }),
-        max_age: None,
-        domain: c
-            .domain
-            .map(|d| d.trim_start_matches('.').to_string())
-            .filter(|d| !d.is_empty()),
-        path: c.path.filter(|p| p.starts_with('/')),
-        secure: c.secure,
-        http_only: c.http_only,
-        same_site: c.same_site,
-    };
-    let mut jar = jar().lock().unwrap();
-    jar.ensure_loaded();
-    let r = store_parsed(&mut jar, &u, p, Api::Http, now);
-    jar.persist();
-    r.map_err(|e| format!("cookies::set: {e}"))
 }
 
 /// `session.cookies.remove(url, name)`: every cookie named `name` that a
 /// request to `url` would carry, whatever its `Secure` flag or expiry.
 /// Returns how many went.
 pub fn remove(url: &str, name: &str) -> usize {
-    let Ok(u) = url::Url::parse(url) else {
-        return 0;
-    };
-    let Some(host) = canonical_host(&u) else {
-        return 0;
-    };
-    let path = request_path(&u).to_string();
-    let mut jar = jar().lock().unwrap();
-    jar.ensure_loaded();
-    let before = jar.cookies.len();
-    jar.cookies.retain(|c| {
-        let applies = (if c.host_only {
-            host == c.domain
-        } else {
-            domain_match(&host, &c.domain)
-        }) && path_match(&path, &c.path);
-        !(c.name == name && applies)
-    });
-    let gone = before - jar.cookies.len();
-    if gone > 0 {
-        jar.persist();
+    jar().remove(url, name)
+}
+
+impl CookieJar {
+    /// Removes matching cookies with this name.
+    pub fn remove(&self, url: &str, name: &str) -> usize {
+        let Ok(u) = url::Url::parse(url) else {
+            return 0;
+        };
+        let Some(host) = canonical_host(&u) else {
+            return 0;
+        };
+        let path = request_path(&u).to_string();
+        let mut jar = self.0.lock().unwrap();
+        jar.ensure_loaded();
+        let before = jar.cookies.len();
+        jar.cookies.retain(|c| {
+            let applies = (if c.host_only {
+                host == c.domain
+            } else {
+                domain_match(&host, &c.domain)
+            }) && path_match(&path, &c.path);
+            !(c.name == name && applies)
+        });
+        let gone = before - jar.cookies.len();
+        if gone > 0 {
+            jar.persist();
+        }
+        gone
     }
-    gone
 }
 
 /// `session.cookies.get(...)`: a snapshot for the EMBEDDER — every live
 /// cookie, or the ones a request to `url` would carry (HttpOnly included).
 /// Never exposed to script.
 pub fn get(url: Option<&str>) -> Vec<Cookie> {
-    let now = now_s();
-    let mut jar = jar().lock().unwrap();
-    jar.ensure_loaded();
-    let target = url.and_then(|s| url::Url::parse(s).ok());
-    jar.cookies
-        .iter()
-        .filter(|c| !c.expired(now))
-        .filter(|c| match &target {
-            None => true,
-            Some(u) => {
-                let host = canonical_host(u).unwrap_or_default();
-                (if c.host_only {
-                    host == c.domain
-                } else {
-                    domain_match(&host, &c.domain)
-                }) && path_match(request_path(u), &c.path)
-                    && (!c.secure || is_secure_transport(u))
-            }
-        })
-        .cloned()
-        .collect()
+    jar().get(url)
+}
+
+impl CookieJar {
+    /// Returns live cookies, optionally scoped to a URL.
+    pub fn get(&self, url: Option<&str>) -> Vec<Cookie> {
+        let now = now_s();
+        let mut jar = self.0.lock().unwrap();
+        jar.ensure_loaded();
+        let target = url.and_then(|s| url::Url::parse(s).ok());
+        if matches!(jar.backend, Backend::Private(_))
+            && url.is_some()
+            && !target.as_ref().is_some_and(cookie_scheme)
+        {
+            return vec![];
+        }
+        jar.cookies
+            .iter()
+            .filter(|c| !c.expired(now))
+            .filter(|c| match &target {
+                None => true,
+                Some(u) => {
+                    let host = canonical_host(u).unwrap_or_default();
+                    (if c.host_only {
+                        host == c.domain
+                    } else {
+                        domain_match(&host, &c.domain)
+                    }) && path_match(request_path(u), &c.path)
+                        && (!c.secure || is_secure_transport(u))
+                }
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// Empties the jar (and the host's copy).
 pub fn clear() {
-    let mut jar = jar().lock().unwrap();
-    jar.ensure_loaded();
-    jar.cookies.clear();
-    jar.persist();
+    jar().clear()
+}
+
+impl CookieJar {
+    /// Clears session and persistent cookies.
+    pub fn clear(&self) {
+        let mut jar = self.0.lock().unwrap();
+        jar.ensure_loaded();
+        jar.cookies.clear();
+        jar.persist();
+    }
 }
 
 /// Test-only: an unloaded, empty jar. Process-global state, so the tests
 /// that use it serialise on [`test_lock`].
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
-    let mut jar = jar().lock().unwrap();
+    let mut jar = jar().0.lock().unwrap();
     *jar = Jar::default();
 }
 
@@ -1622,6 +1783,90 @@ mod tests {
         );
         *HOST.write().unwrap() = prev;
         reset_for_tests();
+    }
+
+    #[test]
+    fn private_jars_only_persist_their_own_live_http_cookies() {
+        #[derive(Default)]
+        struct Memory(Mutex<Vec<Cookie>>);
+        impl CookieHost for Memory {
+            fn load(&self) -> Vec<Cookie> {
+                self.0.lock().unwrap().clone()
+            }
+            fn store(&self, cookies: &[Cookie]) {
+                *self.0.lock().unwrap() = cookies.to_vec();
+            }
+        }
+        let _guard = test_lock();
+        reset_for_tests();
+        let host = Arc::new(Memory::default());
+        let a = CookieJar::new(Some(host.clone()));
+        let b = CookieJar::new(None);
+        let url = url::Url::parse("https://a.example.test/login").unwrap();
+        set_from_header(&url, "app=1", Api::Http).unwrap();
+        b.set_from_header(&url, "other=1", Api::Http).unwrap();
+        for field in [
+            "sid=1; Domain=example.test; Secure; HttpOnly; SameSite=Strict; Max-Age=600",
+            "session=2",
+            "old=3; Max-Age=200",
+            "old=4; Max-Age=0",
+            "gone=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT",
+        ] {
+            a.set_from_header(&url, field, Api::Http).unwrap();
+        }
+        assert_eq!(
+            a.header_for(&url, Api::Http).as_deref(),
+            Some("sid=1; session=2")
+        );
+        assert_eq!(
+            a.header_for(&url, Api::NonHttp).as_deref(),
+            Some("session=2")
+        );
+        assert_eq!(b.header_for(&url, Api::Http).as_deref(), Some("other=1"));
+        assert_eq!(header_for(&url, Api::Http).as_deref(), Some("app=1"));
+        let ws = url::Url::parse("wss://b.example.test/socket").unwrap();
+        assert_eq!(a.header_for(&ws, Api::Http).as_deref(), Some("sid=1"));
+        assert!(a.get(Some("http://b.example.test/")).is_empty());
+        assert!(a.get(Some("invalid")).is_empty());
+        drop(a);
+        let restored = CookieJar::new(Some(host.clone()));
+        assert_eq!(
+            restored.header_for(&url, Api::Http).as_deref(),
+            Some("sid=1")
+        );
+        restored.clear();
+        assert!(host.load().is_empty());
+        reset_for_tests();
+    }
+
+    #[test]
+    fn private_jar_counts_records_and_bytes_including_the_default_path() {
+        let jar = CookieJar::new(None);
+        let url = url::Url::parse("https://many.example/").unwrap();
+        assert!(jar
+            .set_from_header(&url, &format!("c={}", "x".repeat(4096)), Api::Http)
+            .is_err());
+        let long = url.join(&format!("/{}/a", "x".repeat(MAX_RECORD))).unwrap();
+        assert!(jar.set_from_header(&long, "c=1", Api::Http).is_err());
+        for i in 0..=MAX_PER_DOMAIN {
+            jar.set_from_header(&url, &format!("c{i}=1"), Api::Http)
+                .unwrap();
+        }
+        assert_eq!(jar.get(None).len(), MAX_PER_DOMAIN);
+        for i in 0..=MAX_TOTAL {
+            let url = url::Url::parse(&format!("https://{}.example/", i / MAX_PER_DOMAIN)).unwrap();
+            jar.set_from_header(&url, &format!("c{i}=1"), Api::Http)
+                .unwrap();
+        }
+        assert_eq!(jar.get(None).len(), MAX_TOTAL);
+        for i in 0..1200 {
+            let url = url::Url::parse(&format!("https://{}.example/", i / MAX_PER_DOMAIN)).unwrap();
+            jar.set_from_header(&url, &format!("large{i}={}", "v".repeat(4000)), Api::Http)
+                .unwrap();
+        }
+        let records = jar.get(None);
+        assert!(records.len() < 1200);
+        assert!(records.iter().map(Cookie::bytes).sum::<usize>() <= PRIVATE_JAR_BYTES);
     }
 
     #[test]

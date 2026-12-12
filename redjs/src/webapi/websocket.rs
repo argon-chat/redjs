@@ -880,12 +880,13 @@ fn connect_and_run(
     let _ = getrandom::fill(&mut key);
     let key_b64 = b64_encode(&key);
     // The jar is asked with the ws(s) URL itself, so `Secure` follows `wss:`.
-    let cookie = sh
-        .cancel
-        .policy
-        .is_none()
-        .then(|| cookies::header_for(&ws_url, cookies::Api::Http))
-        .flatten();
+    let cookie = match &sh.cancel.policy {
+        Some(policy) => policy
+            .cookies
+            .as_ref()
+            .and_then(|jar| jar.header(ws_url.as_str())),
+        None => cookies::header_for(&ws_url, cookies::Api::Http),
+    };
     let req = handshake_request(&http_url, &key_b64, &protocols, cookie.as_deref());
 
     // The upgrade is an ordinary request: block (in readiness waits, abortable)
@@ -902,8 +903,9 @@ fn connect_and_run(
     let (head, rest) = http::read_head(&mut stream, &sh.cancel).map_err(|e| e.message)?;
     // The handshake response's Set-Cookie is stored whatever its status, as a
     // browser stores it.
-    if sh.cancel.policy.is_none() {
-        cookies::store_response(&ws_url, &head.headers);
+    match &sh.cancel.policy {
+        Some(policy) => policy.store_cookies(&ws_url, &head.headers),
+        None => cookies::store_response(&ws_url, &head.headers),
     }
     let (protocol, extensions) = validate_handshake(&head, &key_b64, &protocols)?;
 
