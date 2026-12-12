@@ -142,6 +142,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::isolate::network::{AddressPolicy, NetworkPolicy};
 mod sock;
 use sock::Polled;
 pub(crate) use sock::Wait;
@@ -251,28 +252,63 @@ struct CancelState {
 /// A cheap handle (`Clone` shares the one state): the transports keep their
 /// own copy, so a request can be cancelled from anywhere that holds one.
 #[derive(Default, Clone)]
-pub struct Cancel(Arc<CancelState>);
+pub struct Cancel {
+    state: Arc<CancelState>,
+    pub(crate) policy: Option<Arc<NetworkPolicy>>,
+    pub(crate) charge: Option<Arc<super::isolate::Charge>>,
+}
 
 impl Cancel {
     pub fn new() -> Arc<Cancel> {
         Arc::new(Cancel::default())
     }
 
+    pub(crate) fn for_context(g: *mut core::ffi::c_void) -> Result<Arc<Self>, &'static str> {
+        let policy = super::isolate::network_policy(g);
+        let charge = policy.as_ref().and_then(|_| super::isolate::charge(g));
+        let cancel = Arc::new(Self {
+            state: Arc::default(),
+            policy,
+            charge,
+        });
+        if let Some(policy) = &cancel.policy {
+            policy.start(&cancel)?;
+        }
+        Ok(cancel)
+    }
+
+    pub(crate) fn finished(self: &Arc<Self>) {
+        if let Some(policy) = &self.policy {
+            policy.finish(self);
+        }
+    }
+
+    pub(crate) fn abort_handle(self: &Arc<Self>) -> Arc<Self> {
+        if self.policy.is_none() {
+            return self.clone();
+        }
+        Arc::new(Self {
+            state: self.state.clone(),
+            policy: None,
+            charge: None,
+        })
+    }
+
     /// Idempotent. Safe to call before the socket exists (the flag is checked
     /// at every step) and after it is gone.
     pub fn abort(&self) {
-        self.0.aborted.store(true, Ordering::SeqCst);
+        self.state.aborted.store(true, Ordering::SeqCst);
         // Ends the blocking path's readiness wait at once (POLLHUP); without
         // it, the next `POLL` slice notices the flag.
-        if let Some(s) = self.0.socket.lock().unwrap().as_ref() {
+        if let Some(s) = self.state.socket.lock().unwrap().as_ref() {
             let _ = s.shutdown(Shutdown::Both);
         }
         #[cfg(feature = "net-h2")]
-        self.0.wake.notify_waiters();
+        self.state.wake.notify_waiters();
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.0.aborted.load(Ordering::SeqCst)
+        self.state.aborted.load(Ordering::SeqCst)
     }
 
     fn check(&self) -> Result<(), HttpError> {
@@ -290,7 +326,7 @@ impl Cancel {
     #[cfg(feature = "net-h2")]
     pub(crate) async fn aborted(&self) {
         loop {
-            let notified = self.0.wake.notified();
+            let notified = self.state.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.is_aborted() {
@@ -304,7 +340,7 @@ impl Cancel {
     /// that landed between the connect and here is caught by the re-check.
     fn arm(&self, s: &TcpStream) -> Result<(), HttpError> {
         match s.try_clone() {
-            Ok(dup) => *self.0.socket.lock().unwrap() = Some(dup),
+            Ok(dup) => *self.state.socket.lock().unwrap() = Some(dup),
             // Without a handle the wait slice is the backstop. Not fatal.
             Err(_) => {}
         }
@@ -313,7 +349,7 @@ impl Cancel {
 
     #[cfg_attr(feature = "net-h2", allow(dead_code))]
     fn disarm(&self) {
-        *self.0.socket.lock().unwrap() = None;
+        *self.state.socket.lock().unwrap() = None;
     }
 }
 
@@ -722,7 +758,7 @@ fn stream_body<R: Read>(
     r: &mut R,
     framing: Framing,
     prefix: &[u8],
-    sink: &mut dyn FnMut(&[u8]),
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), HttpError>,
 ) -> Result<(), HttpError> {
     let mut buf = [0u8; 16 * 1024];
     let read = |r: &mut R, buf: &mut [u8]| {
@@ -734,7 +770,7 @@ fn stream_body<R: Read>(
         Framing::Length(n) => {
             let first = &prefix[..prefix.len().min(n)];
             if !first.is_empty() {
-                sink(first);
+                sink(first)?;
             }
             let mut left = n - first.len();
             while left > 0 {
@@ -746,21 +782,21 @@ fn stream_body<R: Read>(
                         n - left
                     )));
                 }
-                sink(&buf[..got]);
+                sink(&buf[..got])?;
                 left -= got;
             }
             Ok(())
         }
         Framing::UntilClose => {
             if !prefix.is_empty() {
-                sink(prefix);
+                sink(prefix)?;
             }
             loop {
                 let got = read(r, &mut buf)?;
                 if got == 0 {
                     return Ok(());
                 }
-                sink(&buf[..got]);
+                sink(&buf[..got])?;
             }
         }
         Framing::Chunked => {
@@ -778,7 +814,7 @@ fn stream_body<R: Read>(
                 while size > 0 {
                     let take = size.min(buf.len() as u64) as usize;
                     src.read_exact_into(&mut buf[..take])?;
-                    sink(&buf[..take]);
+                    sink(&buf[..take])?;
                     size -= take as u64;
                 }
                 if !src.read_line()?.is_empty() {
@@ -876,6 +912,14 @@ impl<'a, R: Read> Prefixed<'a, R> {
 /// is NOT advertised, and a server that sends it anyway is refused by name
 /// rather than handed to JS as bytes that look like garbage.
 pub fn decode_content_encoding(enc: Option<&str>, bytes: Vec<u8>) -> Result<Vec<u8>, HttpError> {
+    decode_charged(enc, bytes, None)
+}
+
+fn decode_charged(
+    enc: Option<&str>,
+    bytes: Vec<u8>,
+    charge: Option<&super::isolate::Charge>,
+) -> Result<Vec<u8>, HttpError> {
     let Some(enc) = enc else { return Ok(bytes) };
     let enc = enc.trim();
     if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
@@ -891,15 +935,29 @@ pub fn decode_content_encoding(enc: Option<&str>, bytes: Vec<u8>) -> Result<Vec<
         return Ok(bytes);
     }
     let mut out = Vec::new();
+    let decode = |reader: &mut dyn Read, out: &mut Vec<u8>| -> std::io::Result<usize> {
+        let Some(charge) = charge else {
+            return reader.read_to_end(out);
+        };
+        let mut buf = [0; 16384];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                return Ok(out.len());
+            }
+            charge.resize(bytes.len() + out.len() + n)?;
+            out.extend_from_slice(&buf[..n]);
+        }
+    };
     let r = if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
-        flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out)
+        decode(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut out)
     } else if enc.eq_ignore_ascii_case("deflate") {
         // "deflate" on the wire is zlib in practice, raw deflate in the wild.
-        match flate2::read::ZlibDecoder::new(&bytes[..]).read_to_end(&mut out) {
+        match decode(&mut flate2::read::ZlibDecoder::new(&bytes[..]), &mut out) {
             Ok(n) => Ok(n),
             Err(_) => {
                 out.clear();
-                flate2::read::DeflateDecoder::new(&bytes[..]).read_to_end(&mut out)
+                decode(&mut flate2::read::DeflateDecoder::new(&bytes[..]), &mut out)
             }
         }
     } else {
@@ -908,6 +966,11 @@ pub fn decode_content_encoding(enc: Option<&str>, bytes: Vec<u8>) -> Result<Vec<
         )));
     };
     r.map_err(|e| HttpError::protocol(format!("Content-Encoding {enc} failed to decode: {e}")))?;
+    if let Some(charge) = charge {
+        charge
+            .resize(out.len())
+            .map_err(|e| HttpError::refused(e.to_string()))?;
+    }
     Ok(out)
 }
 
@@ -981,6 +1044,7 @@ pub(crate) fn is_transport_header(lower: &str) -> bool {
 /// headers the next hop carries, the jar applied per hop.
 pub(crate) struct Hops<'a> {
     req: &'a Request,
+    policy: Option<&'a NetworkPolicy>,
     pub(crate) current: String,
     pub(crate) method: String,
     pub(crate) body: Option<Vec<u8>>,
@@ -992,6 +1056,7 @@ pub(crate) struct Hops<'a> {
 /// One hop to make.
 pub(crate) struct Hop {
     pub(crate) url: url::Url,
+    pub(crate) address: AddressPolicy,
     /// The request's headers with this hop's `Cookie` applied (when the
     /// credentials mode says so).
     pub(crate) headers: Vec<(String, String)>,
@@ -999,12 +1064,13 @@ pub(crate) struct Hop {
 }
 
 impl<'a> Hops<'a> {
-    pub(crate) fn new(req: &'a Request) -> Self {
+    pub(crate) fn new(req: &'a Request, cancel: &'a Cancel) -> Self {
         let mut headers = req.headers.clone();
         // Fetch's headers for an explicit cache mode (`Pragma: no-cache` & co).
         cache::add_mode_headers(req.cache, &mut headers);
         Hops {
             req,
+            policy: cancel.policy.as_deref(),
             current: req.url.clone(),
             method: req.method.to_ascii_uppercase(),
             body: req.body.clone(),
@@ -1032,7 +1098,13 @@ impl<'a> Hops<'a> {
         // The jar, per hop: this hop's cookies on the way out, this hop's
         // Set-Cookie on the way back — before the redirect is followed, so the
         // next hop already sees what this one set.
-        let cookies = self.req.credentials.applies(&u);
+        let address = self
+            .policy
+            .map(|p| p.check(&self.current, false))
+            .transpose()
+            .map_err(HttpError::refused)?
+            .unwrap_or_default();
+        let cookies = self.policy.is_none() && self.req.credentials.applies(&u);
         let headers = if cookies {
             super::cookies::with_cookies(&u, &self.headers)
         } else {
@@ -1041,6 +1113,7 @@ impl<'a> Hops<'a> {
         .unwrap_or_else(|| self.headers.clone());
         Ok(Hop {
             url: u,
+            address,
             headers,
             cookies,
         })
@@ -1084,6 +1157,11 @@ impl<'a> Hops<'a> {
             return Err(HttpError::network(format!(
                 "redirect to {loc:?} refused: the request set redirect: \"error\""
             )));
+        }
+        if self.policy.is_some() && super::isolate::network::encoded_path(loc) {
+            return Err(HttpError::refused(
+                "The redirect contains an encoded path separator or dot",
+            ));
         }
         let next = resolve_location(&self.current, loc)?;
         let (next_method, keep_body) = redirect_method(status, &self.method);
@@ -1294,6 +1372,7 @@ pub(crate) fn connect(
     u: &url::Url,
     connect_timeout: Duration,
     cancel: &Cancel,
+    address: AddressPolicy,
 ) -> Result<Stream, HttpError> {
     let host = dial_host(u)?;
     let port = u
@@ -1305,6 +1384,7 @@ pub(crate) fn connect(
     let addrs: Vec<_> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| HttpError::network(format!("could not resolve {host}: {e}")))?
+        .filter(|a| address.allows(a.ip()))
         .collect();
     if addrs.is_empty() {
         return Err(HttpError::network(format!("could not resolve {host}")));
@@ -1511,6 +1591,7 @@ pub(crate) fn read_head<R: Read>(r: &mut R, cancel: &Cancel) -> Result<(Head, Ve
 #[cfg_attr(feature = "net-h2", allow(dead_code))]
 fn round_trip(
     u: &url::Url,
+    address: AddressPolicy,
     method: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
@@ -1519,7 +1600,7 @@ fn round_trip(
     url_now: &str,
     redirected: bool,
 ) -> Result<(Head, Vec<u8>, Option<std::net::SocketAddr>), HttpError> {
-    let mut stream = connect(u, req.connect_timeout, cancel)?;
+    let mut stream = connect(u, req.connect_timeout, cancel, address)?;
     stream.set_wait(Wait::Block {
         budget: req.io_timeout,
     });
@@ -1575,18 +1656,33 @@ fn round_trip(
         let mut sink = |piece: &[u8]| {
             received += piece.len() as u64;
             o.0.body(piece, received, None);
+            Ok(())
         };
         stream_body(&mut stream, framing, &rest, &mut sink).map_err(|e| reclassify(e, cancel))?;
         return Ok((head, Vec::new(), remote));
     }
-    let raw = match framing {
-        Framing::None => Vec::new(),
-        Framing::Length(n) => {
-            read_exact_body(&mut stream, n, &rest).map_err(|e| reclassify(e, cancel))?
-        }
-        Framing::Chunked => read_chunked(&mut stream, &rest).map_err(|e| reclassify(e, cancel))?,
-        Framing::UntilClose => {
-            read_until_close(&mut stream, &rest).map_err(|e| reclassify(e, cancel))?
+    let raw = if let Some(charge) = &cancel.charge {
+        let mut bytes = Vec::new();
+        stream_body(&mut stream, framing, &rest, &mut |piece| {
+            charge
+                .resize(bytes.len() + piece.len())
+                .map_err(|e| HttpError::refused(e.to_string()))?;
+            bytes.extend_from_slice(piece);
+            Ok(())
+        })?;
+        bytes
+    } else {
+        match framing {
+            Framing::None => Vec::new(),
+            Framing::Length(n) => {
+                read_exact_body(&mut stream, n, &rest).map_err(|e| reclassify(e, cancel))?
+            }
+            Framing::Chunked => {
+                read_chunked(&mut stream, &rest).map_err(|e| reclassify(e, cancel))?
+            }
+            Framing::UntilClose => {
+                read_until_close(&mut stream, &rest).map_err(|e| reclassify(e, cancel))?
+            }
         }
     };
     if let Some(o) = observed {
@@ -1598,7 +1694,11 @@ fn round_trip(
             o.0.body(&raw, raw.len() as u64, declared);
         }
     }
-    let decoded = decode_content_encoding(header(&head.headers, "content-encoding"), raw)?;
+    let decoded = decode_charged(
+        header(&head.headers, "content-encoding"),
+        raw,
+        cancel.charge.as_deref(),
+    )?;
     Ok((head, decoded, remote))
 }
 
@@ -1652,12 +1752,19 @@ fn reclassify(e: HttpError, cancel: &Cancel) -> HttpError {
 #[cfg_attr(feature = "net-h2", allow(dead_code))]
 pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
     use cache::{Action, Outcome, Settled};
-    let mut hops = Hops::new(req);
+    let mut hops = Hops::new(req, cancel);
     loop {
         cancel.check()?;
+        if let Some(c) = &cancel.charge {
+            c.resize(0).expect("releasing a reservation");
+        }
         let hop = hops.next()?;
-        let (action, ctx) =
-            cache::plan(&hops.method, hop.url.as_str(), &hop.headers, req.cache).into_parts();
+        let (action, ctx) = if cancel.policy.is_some() {
+            cache::Planned::off()
+        } else {
+            cache::plan(&hops.method, hop.url.as_str(), &hop.headers, req.cache)
+        }
+        .into_parts();
         let (validating, conditional) = match action {
             Action::Fail(e) => return Err(e),
             Action::Serve { entry, revalidate } => {
@@ -1688,6 +1795,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
         };
         let result = round_trip(
             &hop.url,
+            hop.address,
             &hops.method,
             &headers,
             hops.body.as_deref(),
@@ -2082,6 +2190,34 @@ mod tests {
         assert!(!text.contains("chunked"), "{text}");
         assert!(text.contains("Host: example.com\r\n"), "{text}");
         assert!(!text.contains("evil.example"), "{text}");
+    }
+
+    #[test]
+    fn isolate_redirects_are_checked_before_the_next_request() {
+        let url = "https://api.example.test/v1/first";
+        let request = req(url);
+        let cancel = Cancel {
+            policy: Some(
+                NetworkPolicy::new(Some(&["https://api.example.test/v1/*".into()]), None).unwrap(),
+            ),
+            ..Default::default()
+        };
+        let mut hops = Hops::new(&request, &cancel);
+        assert!(!hops.next().unwrap().cookies);
+        assert!(hops
+            .follow(302, &[("location".into(), "second".into())])
+            .unwrap());
+        assert_eq!(hops.next().unwrap().url.path(), "/v1/second");
+        assert!(hops
+            .follow(302, &[("location".into(), "/v1/%2e%2e/other".into())])
+            .is_err());
+        assert!(hops
+            .follow(
+                302,
+                &[("location".into(), "https://other.example.test/".into())]
+            )
+            .unwrap());
+        assert!(hops.next().is_err());
     }
 
     fn req(url: &str) -> Request {

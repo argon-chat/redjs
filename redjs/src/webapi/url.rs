@@ -507,7 +507,7 @@ pub fn resolve_blob_url(g: *mut c_void, url: &str) -> Option<BlobTarget> {
             len: e.range.len as usize,
             mime: e.mime,
         }),
-        Source::Unreadable(_) => None,
+        Source::Scoped(_) | Source::Unreadable(_) => None,
     }
 }
 

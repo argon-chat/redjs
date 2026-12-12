@@ -97,6 +97,11 @@ impl Ctx {
 // Response
 // ---------------------------------------------------------------------------
 
+struct ResponseState {
+    data: RespData,
+    charge: Option<Arc<super::isolate::Charge>>,
+}
+
 pub struct RespData {
     pub bytes: Arc<Vec<u8>>,
     pub headers: Vec<(String, String)>,
@@ -147,8 +152,8 @@ pub struct NetInfo {
 /// `g` is a live context's global object and `response` a value of its heap;
 /// call on that context's thread.
 pub unsafe fn net_info(g: *mut c_void, response: u64) -> Option<NetInfo> {
-    host_data::<RespData>(g, with_state(g, |s| s.response_class), response)
-        .and_then(|d| d.net.clone())
+    host_data::<ResponseState>(g, with_state(g, |s| s.response_class), response)
+        .and_then(|d| d.data.net.clone())
 }
 
 impl RespData {
@@ -160,12 +165,34 @@ impl RespData {
 }
 
 unsafe fn this_resp<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut RespData> {
-    host_data::<RespData>(g, with_state(g, |s| s.response_class), cf_this(cf))
+    host_data::<ResponseState>(g, with_state(g, |s| s.response_class), cf_this(cf))
+        .map(|s| &mut s.data)
 }
 
 pub unsafe fn create_response(g: *mut c_void, data: RespData) -> u64 {
+    charged_response(g, data, None)
+}
+
+/// A Response made by script; in an isolate its body counts against the byte budget.
+unsafe fn constructed_response(g: *mut c_void, data: RespData) -> u64 {
+    match super::isolate::charged(g, data.bytes.len()) {
+        Ok(charge) => charged_response(g, data, charge),
+        Err(()) => throw_error(g, 2, super::isolate::OVER_BUDGET),
+    }
+}
+
+unsafe fn charged_response(
+    g: *mut c_void,
+    data: RespData,
+    charge: Option<Arc<super::isolate::Charge>>,
+) -> u64 {
     let st = with_state(g, |s| *s);
-    host_create(g, st.response_class, st.response.proto, data)
+    host_create(
+        g,
+        st.response_class,
+        st.response.proto,
+        ResponseState { data, charge },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -417,9 +444,12 @@ unsafe fn resp_blob(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn resp_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let Some(d) = this_resp(g, cf) else {
+    let Some(state) =
+        host_data::<ResponseState>(g, with_state(g, |s| s.response_class), cf_this(cf))
+    else {
         return throw_type_error(g, "Response.clone called on a non-Response");
     };
+    let d = &state.data;
     if d.body_used {
         return throw_type_error(g, "Response.clone: body has already been consumed");
     }
@@ -435,7 +465,7 @@ unsafe fn resp_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
         body_used: false,
         net: d.net.clone(),
     };
-    create_response(g, data)
+    charged_response(g, data, state.charge.clone())
 }
 
 /// Reads a `ResponseInit` / `RequestInit` `headers` + `status` + `statusText`.
@@ -483,7 +513,7 @@ unsafe fn response_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         Ok(v) => v,
         Err(m) => return throw_type_error(g, &format!("new Response: {m}")),
     };
-    create_response(
+    constructed_response(
         g,
         RespData {
             bytes: Arc::new(bytes),
@@ -517,7 +547,7 @@ unsafe fn response_static_json(g: *mut c_void, cf: *mut c_void) -> u64 {
             Ok(v) => v,
             Err(m) => return throw_type_error(g, &format!("Response.json: {m}")),
         };
-    create_response(
+    constructed_response(
         g,
         RespData {
             bytes: Arc::new(text.into_bytes()),
@@ -667,7 +697,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
             headers.retain(|(k, _)| {
                 !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2")
             });
-            let obj = create_response(
+            let obj = charged_response(
                 g,
                 RespData {
                     bytes: Arc::new(resp.body),
@@ -679,7 +709,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
                     kind: "basic",
                     has_body,
                     body_used: false,
-                    net: Some(NetInfo {
+                    net: d.cancel.policy.is_none().then_some(NetInfo {
                         protocol: resp.protocol,
                         reused: resp.reused,
                         connection_id: resp.connection_id,
@@ -688,6 +718,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
                         cache: resp.cache,
                     }),
                 },
+                d.cancel.charge.clone(),
             );
             let _ = call(g, d.resolve, UNDEF, &[obj]);
         }
@@ -714,7 +745,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
     }
 }
 
-unsafe fn fetch_network(g: *mut c_void, plan: Plan) -> u64 {
+unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
     let (mut resolve, mut reject, mut promise) = (0u64, 0u64, 0u64);
     if crate::ffi::redjs_promise_create(g, &mut resolve, &mut reject, &mut promise) != 0 {
         return reject_refusal(g, "fetch: could not create a promise");
@@ -739,9 +770,19 @@ unsafe fn fetch_network(g: *mut c_void, plan: Plan) -> u64 {
         return promise;
     }
 
-    let cancel = http::Cancel::new();
+    let cancel = match http::Cancel::for_context(g) {
+        Ok(c) => c,
+        Err(e) => return reject_refusal(g, e),
+    };
+    if cancel.policy.is_some() {
+        plan.credentials = "omit".into();
+        plan.cache = "no-store".into();
+        plan.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("cookie2")
+        });
+    }
     let bridge = if is_cell(plan.signal) {
-        let b = make_bridge(g, Arc::clone(&cancel));
+        let b = make_bridge(g, cancel.abort_handle());
         listen(g, plan.signal, b, true);
         crate::ffi::redjs_protect(g, b);
         crate::ffi::redjs_protect(g, plan.signal);
@@ -784,6 +825,7 @@ unsafe fn fetch_network(g: *mut c_void, plan: Plan) -> u64 {
         "fetch",
         &req,
         Box::new(move |result| {
+            worker_cancel.finished();
             let delivery = Delivery {
                 resolve,
                 reject,
@@ -809,6 +851,7 @@ unsafe fn fetch_network(g: *mut c_void, plan: Plan) -> u64 {
     let started = http::start(req, (*cancel).clone(), done);
 
     if let Err(e) = started {
+        cancel.finished();
         INFLIGHT.fetch_sub(1, Ordering::SeqCst);
         let err = make_error(g, TYPE_ERR, "", &format!("Failed to fetch: {}", e.message));
         let _ = call(g, reject, UNDEF, &[err]);
@@ -874,6 +917,12 @@ unsafe fn fetch_fn(g: *mut c_void, cf: *mut c_void) -> u64 {
         Err(m) => return reject_refusal(g, &format!("Failed to fetch: {m}")),
     };
 
+    if let Some(policy) = super::isolate::network_policy(g) {
+        if let Err(e) = policy.check(&plan.url, false) {
+            return reject_refusal(g, &e);
+        }
+        return fetch_network(g, plan);
+    }
     let lower = plan.url.trim_start().to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return fetch_network(g, plan);
@@ -1144,7 +1193,7 @@ pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
     headers::install(g);
     request::install(g);
 
-    let resp_cls = context_host_class::<RespData>(g, "Response");
+    let resp_cls = context_host_class::<ResponseState>(g, "Response");
     let response = define_class(
         g,
         &ClassSpec {

@@ -98,11 +98,27 @@ impl ReadError {
     }
 }
 
+pub type FileOpener =
+    Arc<dyn Fn() -> std::io::Result<std::fs::File> + Send + Sync + std::panic::RefUnwindSafe>;
+
+pub struct ScopedFile {
+    pub snapshot: DiskFile,
+    pub open: FileOpener,
+}
+
+impl std::fmt::Debug for ScopedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot.fmt(f)
+    }
+}
+
 /// Where a Blob's bytes are.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Source {
     Memory(Arc<Vec<u8>>),
     Disk(Arc<DiskFile>),
+    Scoped(Arc<ScopedFile>),
     Unreadable(ReadError),
 }
 
@@ -128,6 +144,8 @@ pub struct BlobData {
     pub len: u64,
     pub mime: String,
     pub file: Option<FileMeta>,
+    /// In-memory bytes made in an isolate, counted against its byte budget.
+    pub(crate) charge: Option<Arc<super::isolate::Charge>>,
 }
 
 impl BlobData {
@@ -178,6 +196,7 @@ impl Range {
         match &self.source {
             Source::Memory(b) => end <= b.len() as u64,
             Source::Disk(f) => end <= f.size,
+            Source::Scoped(f) => end <= f.snapshot.size,
             Source::Unreadable(_) => true,
         }
     }
@@ -203,7 +222,10 @@ impl Range {
                 out.extend_from_slice(b);
                 Ok(())
             }
-            Source::Disk(f) => read_disk(f, self.offset, self.len, out),
+            Source::Disk(f) => {
+                read_disk(f, std::fs::File::open(&f.path), self.offset, self.len, out)
+            }
+            Source::Scoped(f) => read_disk(&f.snapshot, (f.open)(), self.offset, self.len, out),
             Source::Unreadable(e) => Err(*e),
         }
     }
@@ -223,7 +245,10 @@ impl Range {
                     .ok_or(CopyError::Read(ReadError::NotReadable))?;
                 out.write_all(b).map_err(CopyError::Write)
             }
-            Source::Disk(f) => copy_disk(f, self.offset, self.len, out),
+            Source::Disk(f) => {
+                copy_disk(f, std::fs::File::open(&f.path), self.offset, self.len, out)
+            }
+            Source::Scoped(f) => copy_disk(&f.snapshot, (f.open)(), self.offset, self.len, out),
             Source::Unreadable(e) => Err(CopyError::Read(*e)),
         }
     }
@@ -242,13 +267,14 @@ pub enum CopyError {
 /// that ends before the range does is `NotReadable`, as a short read is.
 fn copy_disk(
     f: &DiskFile,
+    opened: std::io::Result<std::fs::File>,
     offset: u64,
     len: u64,
     out: &mut dyn std::io::Write,
 ) -> Result<(), CopyError> {
     use std::io::{Read, Seek, SeekFrom};
     let read = |e: std::io::Error| CopyError::Read(io_error(e));
-    let mut file = std::fs::File::open(&f.path).map_err(read)?;
+    let mut file = opened.map_err(read)?;
     let meta = file.metadata().map_err(read)?;
     if meta.is_dir() || meta.len() != f.size || meta.modified().ok() != f.mtime {
         return Err(CopyError::Read(ReadError::NotReadable));
@@ -281,9 +307,15 @@ fn io_error(e: std::io::Error) -> ReadError {
 /// The snapshot check, then the read. The open shares read, write and delete
 /// (std's default on Windows), so a reader never blocks the app that owns the
 /// file.
-fn read_disk(f: &DiskFile, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<(), ReadError> {
+fn read_disk(
+    f: &DiskFile,
+    opened: std::io::Result<std::fs::File>,
+    offset: u64,
+    len: u64,
+    out: &mut Vec<u8>,
+) -> Result<(), ReadError> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(&f.path).map_err(io_error)?;
+    let mut file = opened.map_err(io_error)?;
     let meta = file.metadata().map_err(io_error)?;
     if meta.is_dir() || meta.len() != f.size || meta.modified().ok() != f.mtime {
         return Err(ReadError::NotReadable);
@@ -886,7 +918,7 @@ pub(crate) fn assemble(parts: Vec<Part>, native: bool, consumer: &str) -> Range 
     let disk: u64 = parts
         .iter()
         .map(|p| match p {
-            Part::Blob(r) if matches!(r.source, Source::Disk(_)) => r.len,
+            Part::Blob(r) if matches!(r.source, Source::Disk(_) | Source::Scoped(_)) => r.len,
             _ => 0,
         })
         .sum();
@@ -944,6 +976,9 @@ pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -
     let st = with_state(g, |s| *s);
     let proto = if is_cell(proto) { proto } else { st.blob.proto };
     let len = bytes.len() as u64;
+    let Ok(charge) = super::isolate::charged(g, bytes.len()) else {
+        return throw_error(g, 2, super::isolate::OVER_BUDGET);
+    };
     host_create(
         g,
         st.blob_class,
@@ -954,6 +989,7 @@ pub unsafe fn create(g: *mut c_void, proto: u64, bytes: Vec<u8>, mime: String) -
             len,
             mime,
             file: None,
+            charge,
         },
     )
 }
@@ -968,6 +1004,9 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         return UNDEF;
     };
     let range = assemble(parts, native, "the Blob constructor");
+    let Ok(charge) = super::isolate::charged(g, made_bytes(&range)) else {
+        return throw_error(g, 2, super::isolate::OVER_BUDGET);
+    };
     let proto = {
         let nt = cf_new_target(cf);
         let p = if is_cell(nt) {
@@ -991,8 +1030,17 @@ unsafe fn construct(g: *mut c_void, cf: *mut c_void) -> u64 {
             len: range.len,
             mime,
             file: None,
+            charge,
         },
     )
+}
+
+/// What [`assemble`] put in memory; a Blob over a file holds none of its bytes.
+pub(crate) fn made_bytes(range: &Range) -> usize {
+    match &range.source {
+        Source::Memory(bytes) => bytes.len(),
+        _ => 0,
+    }
 }
 
 #[crate::host_fn]
@@ -1187,6 +1235,7 @@ unsafe fn slice(g: *mut c_void, cf: *mut c_void) -> u64 {
         len: span,
         mime,
         file: None,
+        charge: b.charge.clone(),
     };
     host_create(g, st.blob_class, st.blob.proto, data)
 }
@@ -1295,7 +1344,7 @@ unsafe fn stream_pull(g: *mut c_void, cf: *mut c_void) -> u64 {
         &[source, controller, resolve, reject],
         0,
     );
-    if matches!(range.source, Source::Disk(_)) {
+    if matches!(range.source, Source::Disk(_) | Source::Scoped(_)) {
         range.len = range.len.min(STREAM_DISK_BLOCK);
         crate::ffi::redjs_protect(g, job);
         read_async(
@@ -1450,7 +1499,7 @@ pub unsafe fn bytes_of(
     let st = with_state(g, |s| *s);
     let b = host_data::<BlobData>(g, st.blob_class, v)?;
     let r = b.range();
-    if matches!(r.source, Source::Disk(_)) && r.len > SYNC_READ_ADVISORY_BYTES {
+    if matches!(r.source, Source::Disk(_) | Source::Scoped(_)) && r.len > SYNC_READ_ADVISORY_BYTES {
         advise_sync_read(consumer, r.len);
     }
     Some(r.read())

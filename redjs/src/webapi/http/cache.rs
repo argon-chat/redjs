@@ -361,7 +361,7 @@ pub(crate) struct Planned {
 }
 
 impl Planned {
-    fn off() -> Planned {
+    pub(super) fn off() -> Planned {
         Planned {
             action: Action::Network,
             ctx: None,
