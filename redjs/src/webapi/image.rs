@@ -428,9 +428,24 @@ unsafe fn image_decode_method(g: *mut c_void, cf: *mut c_void) -> u64 {
 pub type SvgImageReader =
     fn(crate::context::ContextId, Option<&fsutil::DocumentSource>, &str) -> Result<Vec<u8>, String>;
 
+/// Resolves an SVG reference to the package key passed to the image reader.
+pub type SvgImageKey =
+    fn(crate::context::ContextId, &fsutil::DocumentSource, &str) -> Option<String>;
+
 /// Installs the SVG subresource reader for a context with the Web APIs installed.
 pub fn set_svg_image_reader(g: *mut c_void, reader: SvgImageReader) {
-    update_state(g, |s| s.svg_image_reader = Some(reader));
+    update_state(g, |s| {
+        s.svg_image_reader = Some(reader);
+        s.svg_image_key = None;
+    });
+}
+
+/// Installs a package-key resolver and its bounded asset reader.
+pub fn set_svg_image_resolver(g: *mut c_void, resolve: SvgImageKey, read: SvgImageReader) {
+    update_state(g, |s| {
+        s.svg_image_reader = Some(read);
+        s.svg_image_key = Some(resolve);
+    });
 }
 
 fn closed(_: &str) -> Result<Vec<u8>, String> {
@@ -446,13 +461,21 @@ fn decode_document(
     if !is_svg(bytes, mime) {
         return decode_raster(bytes);
     }
-    let reader = with_state(g, |s| s.svg_image_reader).zip(crate::context::id_of(g));
-    svg::rasterize_at(bytes, MAX_SVG_SIDE, &|href| match reader {
-        Some((read, id)) if matches!(source, Some(fsutil::DocumentSource::Content(_))) => {
-            read(id, source, href)
-        }
-        _ => closed(href),
-    })
+    let hooks = with_state(g, |s| (s.svg_image_key, s.svg_image_reader));
+    if let (Some(origin @ fsutil::DocumentSource::Content(_)), (key, Some(read)), Some(id)) =
+        (source, hooks, crate::context::id_of(g))
+    {
+        return svg::rasterize_at(
+            bytes,
+            MAX_SVG_SIDE,
+            &|href| match key {
+                Some(resolve) => resolve(id, origin, href),
+                None => Some(href.to_owned()),
+            },
+            &|key| read(id, Some(origin), key),
+        );
+    }
+    svg::rasterize_at(bytes, MAX_SVG_SIDE, &|_| None, &closed)
 }
 
 /// An image file's bytes decoded to straight RGBA, synchronously: a raster
@@ -465,7 +488,7 @@ fn decode_document(
 /// For an embedder that holds an image's bytes and needs its pixels now
 /// (skathi's `drawImage` of an `<img>` the host loaded).
 pub fn decode(bytes: &[u8], mime: Option<&str>) -> Option<BitmapData> {
-    decode_with_reader(bytes, mime, &closed)
+    decode_with_resolver(bytes, mime, &|_| None, &closed)
 }
 
 /// Decodes with a caller-provided reader for external SVG images.
@@ -474,8 +497,18 @@ pub fn decode_with_reader(
     mime: Option<&str>,
     read: &ImageReader<'_>,
 ) -> Option<BitmapData> {
+    decode_with_resolver(bytes, mime, &|href| Some(href.to_owned()), read)
+}
+
+/// Decodes with a resolver for canonical package keys and a reader for those keys.
+pub fn decode_with_resolver(
+    bytes: &[u8],
+    mime: Option<&str>,
+    resolve: &ImageKey<'_>,
+    read: &ImageReader<'_>,
+) -> Option<BitmapData> {
     if is_svg(bytes, mime) {
-        return svg::rasterize_at(bytes, MAX_SVG_SIDE, read);
+        return svg::rasterize_at(bytes, MAX_SVG_SIDE, resolve, read);
     }
     decode_raster(bytes)
 }
@@ -504,7 +537,7 @@ fn decode_raster(bytes: &[u8]) -> Option<BitmapData> {
 /// 32 MiB of decoder allocation. No upscaling; EXIF orientation is preserved.
 /// The returned bitmap is straight RGBA, with neither dimension above `max_side`.
 pub fn decode_thumbnail(bytes: &[u8], mime: Option<&str>, max_side: u32) -> Option<BitmapData> {
-    decode_thumbnail_with_reader(bytes, mime, max_side, &closed)
+    decode_thumbnail_with_resolver(bytes, mime, max_side, &|_| None, &closed)
 }
 
 /// Reads authorized SVG images when decoding a bounded thumbnail.
@@ -514,12 +547,23 @@ pub fn decode_thumbnail_with_reader(
     max_side: u32,
     read: &ImageReader<'_>,
 ) -> Option<BitmapData> {
+    decode_thumbnail_with_resolver(bytes, mime, max_side, &|href| Some(href.to_owned()), read)
+}
+
+/// Decodes a thumbnail using canonical package keys for referenced images.
+pub fn decode_thumbnail_with_resolver(
+    bytes: &[u8],
+    mime: Option<&str>,
+    max_side: u32,
+    resolve: &ImageKey<'_>,
+    read: &ImageReader<'_>,
+) -> Option<BitmapData> {
     use image::ImageDecoder;
     if max_side == 0 || max_side > 512 || bytes.len() > 2 * 1024 * 1024 {
         return None;
     }
     if is_svg(bytes, mime) {
-        return svg::rasterize_at(bytes, max_side as f32, read);
+        return svg::rasterize_at(bytes, max_side as f32, resolve, read);
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -571,6 +615,9 @@ fn is_svg(bytes: &[u8], mime: Option<&str>) -> bool {
 /// Returns authorized image bytes or a developer-facing diagnostic.
 pub type ImageReader<'a> = dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'a;
 
+/// Resolves an external SVG reference to a canonical key without reading the image.
+pub type ImageKey<'a> = dyn Fn(&str) -> Option<String> + Send + Sync + 'a;
+
 #[cfg(feature = "svg-images")]
 mod svg {
     use super::BitmapData;
@@ -591,37 +638,38 @@ mod svg {
     pub(super) fn rasterize_at(
         bytes: &[u8],
         max_side: f32,
+        resolve: &super::ImageKey<'_>,
         read: &super::ImageReader<'_>,
     ) -> Option<BitmapData> {
         let mut opt = usvg::Options::default();
-        let state = std::sync::Mutex::new((
-            0usize,
-            std::collections::HashMap::<String, Option<usvg::ImageKind>>::new(),
-            false,
-        ));
+        let cache = std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            Option<usvg::ImageKind>,
+        >::new());
         opt.image_href_resolver.resolve_string = Box::new(move |href, opts| {
-            let mut state = state.lock().unwrap();
-            let (count, cache, reported) = &mut *state;
-            *count = count.saturating_add(1);
-            if *count <= 16 && href.len() <= 4096 {
-                if let Some(image) = cache.get(href) {
-                    return image.clone();
-                }
-                let image = read(href)
+            static CLOSED: std::sync::Once = std::sync::Once::new();
+            static PACKAGE: std::sync::Once = std::sync::Once::new();
+            let Some(key) = (href.len() <= 4096).then(|| resolve(href)).flatten() else {
+                CLOSED.call_once(|| eprintln!("[svg] The SVG references an external file. Embed images inside the SVG as data: URLs."));
+                return None;
+            };
+            let mut cache = cache.lock().unwrap();
+            if let Some(image) = cache.get(&key) {
+                return image.clone();
+            }
+            if cache.len() < 16 {
+                let image = read(&key)
                     .ok()
                     .filter(|bytes| bytes.len() <= 2 * 1024 * 1024)
                     .and_then(|bytes| {
                         (opts.image_href_resolver.resolve_data)("text/plain", Arc::new(bytes), opts)
                     });
-                cache.insert(href.to_owned(), image.clone());
+                cache.insert(key, image.clone());
                 if image.is_some() {
                     return image;
                 }
             }
-            if !*reported {
-                *reported = true;
-                eprintln!("[svg] The SVG references an external file. Embed images inside the SVG as data: URLs.");
-            }
+            PACKAGE.call_once(|| eprintln!("[svg] A referenced package image could not be loaded. Check that the asset is packaged and decodable, within 2 MiB, and among the first 16 distinct assets."));
             None
         });
         if bytes.windows(5).any(|w| w == b"<text") {
@@ -667,6 +715,7 @@ mod svg {
     pub(super) fn rasterize_at(
         _bytes: &[u8],
         _max_side: f32,
+        _resolve: &super::ImageKey<'_>,
         _read: &super::ImageReader<'_>,
     ) -> Option<BitmapData> {
         static WARNED: std::sync::Once = std::sync::Once::new();
@@ -1125,6 +1174,22 @@ mod jsc_tests {
         );
     }
 
+    #[cfg(feature = "svg-images")]
+    #[test]
+    fn path_backed_svg_images_do_not_request_package_assets() {
+        let c = file_ctx();
+        let file = TempFile::new("picture.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="1" height="1" fill="red"/><image x="1" width="1" height="1" href="photo.png"/></svg>"#);
+        let photo = TempFile(file.0.with_file_name("photo.png"));
+        std::fs::write(&photo.0, png()).unwrap();
+        file.expose(&c, "picked");
+        super::set_svg_image_resolver(
+            c.raw(),
+            |_, _, _| panic!("file entered package resolver"),
+            |_, _, _| panic!("file entered package reader"),
+        );
+        assert_eq!(run(&c, "const b = await createImageBitmap(picked); return Array.from(__rjs_sourcePixels(b)).join();"), "255,0,0,255,0,0,0,0");
+    }
+
     #[test]
     fn create_image_bitmap_takes_a_picked_file_and_a_blob_url() {
         let c = file_ctx();
@@ -1202,19 +1267,28 @@ mod decode_tests {
     #[test]
     fn document_reads_each_name_once_and_limits_external_images() {
         let image =
-            |n: usize| format!(r#"<image width="1" height="1" xlink:href="asset{n}.png"/>"#);
-        let images = (0..20).map(|i| image(i / 2)).collect::<String>();
+            |href: &str, x| format!(r#"<image x="{x}" width="1" height="1" href="{href}"/>"#);
+        let mut images = String::new();
+        for n in 0..16 {
+            images += &image(&format!("asset{n}.svg"), 0);
+        }
+        images += &image("over-budget.svg", 1);
+        for href in ["./asset0.svg", "asset0.svg?v=1", "asset0.svg"] {
+            images += &image(href, 2);
+        }
         let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1">{images}</svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="1">{images}</svg>"#
         );
         let reads = std::sync::atomic::AtomicUsize::new(0);
-        let pixels = super::decode_with_reader(svg.as_bytes(), None, &|_| {
+        let pixels = super::decode_with_resolver(svg.as_bytes(), None, &|href| {
+            Some(href.trim_start_matches("./").split('?').next().unwrap().to_owned())
+        }, &|key| {
+            assert_ne!(key, "over-budget.svg");
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(String::new())
-        })
-        .unwrap();
-        assert_eq!(pixels.rgba, [0; 4]);
-        assert_eq!(reads.into_inner(), 8);
+            Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="red"/></svg>"#.to_vec())
+        }).unwrap();
+        assert_eq!(pixels.rgba, [255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255]);
+        assert_eq!(reads.into_inner(), 16);
     }
 
     #[test]
