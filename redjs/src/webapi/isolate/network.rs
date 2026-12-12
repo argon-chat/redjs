@@ -51,9 +51,11 @@ impl NetworkPolicy {
         }))
     }
 
+    #[cfg_attr(not(feature = "workers"), allow(dead_code))]
     pub(super) fn has_fetch(&self) -> bool {
         self.fetch.is_some()
     }
+    #[cfg_attr(not(feature = "workers"), allow(dead_code))]
     pub(super) fn has_websocket(&self) -> bool {
         self.websocket.is_some()
     }

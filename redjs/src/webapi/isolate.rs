@@ -2,6 +2,7 @@
 
 pub mod network;
 use super::util::*;
+#[cfg(feature = "workers")]
 use crate::glue;
 use core::ffi::c_void;
 use network::NetworkPolicy;
@@ -136,8 +137,10 @@ pub struct ScopeSpec<'a> {
     pub on_error: Option<ErrorHandler>,
 }
 
+#[cfg(feature = "workers")]
 const SUPPRESSED: &[&str] = &["SharedArrayBuffer", "ShadowRealm", "$vm"];
 
+#[cfg(feature = "workers")]
 /// Installs the compute scope on a fresh context. Failure requires discarding the context.
 ///
 /// # Safety
@@ -146,6 +149,7 @@ pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<()
     install(g, spec, None)
 }
 
+#[cfg(feature = "workers")]
 /// [`install_isolate`] plus the I/O classes `io` grants.
 ///
 /// # Safety
@@ -158,6 +162,7 @@ pub unsafe fn install_with_grants(
     install(g, spec, Some(io))
 }
 
+#[cfg(feature = "workers")]
 unsafe fn install(
     g: *mut c_void,
     spec: &ScopeSpec<'_>,
@@ -272,7 +277,7 @@ unsafe fn install(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "workers"))]
 mod tests {
     use super::*;
     use crate::api::Context;
