@@ -242,6 +242,12 @@ pub fn resolve_local(r: &Roots, url: &str) -> Option<PathBuf> {
     Some(r.scripts.join(clean)) // useful 404 path
 }
 
+/// The source which supplied a document, for resolving its relative URLs.
+pub enum DocumentSource {
+    Content(String),
+    File(PathBuf),
+}
+
 pub struct Fetched {
     pub ok: bool,
     pub status: i32,
@@ -253,17 +259,24 @@ pub struct Fetched {
 /// Local-file / data:-URI fetch. http(s) → status 0 (network error, spec:
 /// fetch resolves, response.ok = false handled by the caller shape).
 pub fn fetch_url(g: *mut c_void, url: &str) -> Fetched {
+    fetch_document(g, url).0
+}
+
+pub(super) fn fetch_document(g: *mut c_void, url: &str) -> (Fetched, Option<DocumentSource>) {
     if let Some(rest) = url.strip_prefix("data:") {
-        return fetch_data_uri(rest);
+        return (fetch_data_uri(rest), None);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        return Fetched {
-            ok: false,
-            status: 0,
-            status_text: "",
-            mime: "text/plain".into(),
-            bytes: Vec::new(),
-        };
+        return (
+            Fetched {
+                ok: false,
+                status: 0,
+                status_text: "",
+                mime: "text/plain".into(),
+                bytes: Vec::new(),
+            },
+            None,
+        );
     }
     let base = bases().lock().unwrap().get(&(g as usize)).cloned();
     let rebased;
@@ -274,13 +287,16 @@ pub fn fetch_url(g: *mut c_void, url: &str) -> Fetched {
                 rebased.as_str()
             }
             None => {
-                return Fetched {
-                    ok: false,
-                    status: 0,
-                    status_text: "",
-                    mime: "text/plain".into(),
-                    bytes: Vec::new(),
-                }
+                return (
+                    Fetched {
+                        ok: false,
+                        status: 0,
+                        status_text: "",
+                        mime: "text/plain".into(),
+                        bytes: Vec::new(),
+                    },
+                    None,
+                );
             }
         },
         None => url,
@@ -300,32 +316,41 @@ pub fn fetch_url(g: *mut c_void, url: &str) -> Fetched {
                 )
             };
             if rc == 0 {
-                return Fetched {
-                    ok: true,
-                    status: 200,
-                    status_text: "OK",
-                    mime: guess_content_type(&key).to_string(),
-                    bytes,
-                };
+                return (
+                    Fetched {
+                        ok: true,
+                        status: 200,
+                        status_text: "OK",
+                        mime: guess_content_type(&key).to_string(),
+                        bytes,
+                    },
+                    Some(DocumentSource::Content(key)),
+                );
             }
         }
     }
     let r = get_roots(g);
     match resolve_local(&r, url).and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
-        Some((path, bytes)) => Fetched {
-            ok: true,
-            status: 200,
-            status_text: "OK",
-            mime: guess_content_type(&path.to_string_lossy()).to_string(),
-            bytes,
-        },
-        None => Fetched {
-            ok: false,
-            status: 404,
-            status_text: "Not Found",
-            mime: "text/plain".into(),
-            bytes: Vec::new(),
-        },
+        Some((path, bytes)) => (
+            Fetched {
+                ok: true,
+                status: 200,
+                status_text: "OK",
+                mime: guess_content_type(&path.to_string_lossy()).to_string(),
+                bytes,
+            },
+            Some(DocumentSource::File(path)),
+        ),
+        None => (
+            Fetched {
+                ok: false,
+                status: 404,
+                status_text: "Not Found",
+                mime: "text/plain".into(),
+                bytes: Vec::new(),
+            },
+            None,
+        ),
     }
 }
 

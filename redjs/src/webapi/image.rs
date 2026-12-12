@@ -242,7 +242,7 @@ unsafe fn set_image_source(g: *mut c_void, this: u64, src: String) -> u64 {
                     return;
                 }
                 let decoded = match r {
-                    Ok(bytes) => decode_rgba(bytes),
+                    Ok((bytes, source)) => decode_document(g, bytes, None, source),
                     Err(why) => {
                         eprintln!("[js:image] failed to load '{failed}': {why}");
                         None
@@ -261,9 +261,9 @@ unsafe fn set_image_source(g: *mut c_void, this: u64, src: String) -> u64 {
                 crate::ffi::redjs_unprotect(g, this);
                 return;
             }
-            let fetched = fsutil::fetch_url(g, &src);
+            let (fetched, origin) = fsutil::fetch_document(g, &src);
             let decoded = if fetched.ok {
-                decode_typed(&fetched.bytes, Some(&fetched.mime))
+                decode_document(g, &fetched.bytes, Some(&fetched.mime), origin.as_ref())
             } else {
                 None
             };
@@ -354,7 +354,25 @@ fn is_blob_url(s: &str) -> bool {
 }
 
 /// What a blob: load hands back on the JS thread: the bytes, or why not.
-type BlobBytes = Box<dyn FnOnce(*mut c_void, Result<&[u8], String>) + Send>;
+type BlobBytes =
+    Box<dyn FnOnce(*mut c_void, Result<(&[u8], Option<&fsutil::DocumentSource>), String>) + Send>;
+
+fn read_disk_blob(g: *mut c_void, range: super::blob::Range, done: BlobBytes) {
+    let source = match &range.source {
+        super::blob::Source::Disk(file) if range.offset == 0 && range.len == file.size => {
+            Some(fsutil::DocumentSource::File(file.path.clone()))
+        }
+        _ => None,
+    };
+    super::blob::read_async(
+        g,
+        range,
+        Box::new(move |g, result| match result {
+            Ok(bytes) => done(g, Ok((&bytes, source.as_ref()))),
+            Err(e) => done(g, Err(format!("{}: {}", e.name(), e.message()))),
+        }),
+    );
+}
 
 /// The bytes a blob: URL names, delivered to `done` as a task of its own on
 /// the JS thread (never synchronously). Memory is used where it is, with no
@@ -372,20 +390,13 @@ unsafe fn blob_bytes(g: *mut c_void, url: &str, done: BlobBytes) {
     };
     let range = entry.range;
     if matches!(range.source, super::blob::Source::Disk(_)) {
-        super::blob::read_async(
-            g,
-            range,
-            Box::new(move |g, r| match r {
-                Ok(bytes) => done(g, Ok(&bytes)),
-                Err(e) => done(g, Err(format!("{}: {}", e.name(), e.message()))),
-            }),
-        );
+        read_disk_blob(g, range, done);
         return;
     }
     super::blob::queue_task(
         g,
         Box::new(move |g| match range.read_in_place() {
-            Ok(bytes) => done(g, Ok(bytes)),
+            Ok(bytes) => done(g, Ok((bytes, None))),
             Err(e) => done(g, Err(format!("{}: {}", e.name(), e.message()))),
         }),
     );
@@ -413,15 +424,33 @@ unsafe fn image_decode_method(g: *mut c_void, cf: *mut c_void) -> u64 {
     p
 }
 
-/// Decode an image's bytes to straight RGBA: a raster format through `image`,
-/// SVG through resvg (by its type, or by its first bytes when the type is
-/// missing or generic, as a Blob's or a file's often is).
-fn decode_rgba(bytes: &[u8]) -> Option<BitmapData> {
-    decode_typed(bytes, None)
+/// Reads an SVG image reference under the calling context's authority.
+pub type SvgImageReader =
+    fn(crate::context::ContextId, Option<&fsutil::DocumentSource>, &str) -> Result<Vec<u8>, String>;
+
+/// Installs the SVG subresource reader for a context with the Web APIs installed.
+pub fn set_svg_image_reader(g: *mut c_void, reader: SvgImageReader) {
+    update_state(g, |s| s.svg_image_reader = Some(reader));
 }
 
-fn decode_typed(bytes: &[u8], mime: Option<&str>) -> Option<BitmapData> {
-    decode(bytes, mime)
+fn closed(_: &str) -> Result<Vec<u8>, String> {
+    Err("External SVG images are disabled here. Embed the image as a data: URL.".into())
+}
+
+fn decode_document(
+    g: *mut c_void,
+    bytes: &[u8],
+    mime: Option<&str>,
+    source: Option<&fsutil::DocumentSource>,
+) -> Option<BitmapData> {
+    if !is_svg(bytes, mime) {
+        return decode_raster(bytes);
+    }
+    let reader = with_state(g, |s| s.svg_image_reader).zip(crate::context::id_of(g));
+    svg::rasterize_at(bytes, MAX_SVG_SIDE, &|href| match reader {
+        Some((read, id)) => read(id, source, href),
+        None => closed(href),
+    })
 }
 
 /// An image file's bytes decoded to straight RGBA, synchronously: a raster
@@ -434,10 +463,25 @@ fn decode_typed(bytes: &[u8], mime: Option<&str>) -> Option<BitmapData> {
 /// For an embedder that holds an image's bytes and needs its pixels now
 /// (skathi's `drawImage` of an `<img>` the host loaded).
 pub fn decode(bytes: &[u8], mime: Option<&str>) -> Option<BitmapData> {
-    use image::ImageDecoder;
+    decode_with_reader(bytes, mime, &closed)
+}
+
+/// Decodes with a caller-provided reader for external SVG images.
+pub fn decode_with_reader(
+    bytes: &[u8],
+    mime: Option<&str>,
+    read: &ImageReader<'_>,
+) -> Option<BitmapData> {
     if is_svg(bytes, mime) {
-        return svg::rasterize(bytes);
+        return svg::rasterize_at(bytes, MAX_SVG_SIDE, read);
     }
+    decode_raster(bytes)
+}
+
+const MAX_SVG_SIDE: f32 = 8192.0;
+
+fn decode_raster(bytes: &[u8]) -> Option<BitmapData> {
+    use image::ImageDecoder;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -458,12 +502,22 @@ pub fn decode(bytes: &[u8], mime: Option<&str>) -> Option<BitmapData> {
 /// 32 MiB of decoder allocation. No upscaling; EXIF orientation is preserved.
 /// The returned bitmap is straight RGBA, with neither dimension above `max_side`.
 pub fn decode_thumbnail(bytes: &[u8], mime: Option<&str>, max_side: u32) -> Option<BitmapData> {
+    decode_thumbnail_with_reader(bytes, mime, max_side, &closed)
+}
+
+/// Reads authorized SVG images when decoding a bounded thumbnail.
+pub fn decode_thumbnail_with_reader(
+    bytes: &[u8],
+    mime: Option<&str>,
+    max_side: u32,
+    read: &ImageReader<'_>,
+) -> Option<BitmapData> {
     use image::ImageDecoder;
     if max_side == 0 || max_side > 512 || bytes.len() > 2 * 1024 * 1024 {
         return None;
     }
     if is_svg(bytes, mime) {
-        return svg::rasterize_at(bytes, max_side as f32);
+        return svg::rasterize_at(bytes, max_side as f32, read);
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -512,15 +566,14 @@ fn is_svg(bytes: &[u8], mime: Option<&str>) -> bool {
     head.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
 }
 
+/// Returns authorized image bytes or a developer-facing diagnostic.
+pub type ImageReader<'a> = dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'a;
+
 #[cfg(feature = "svg-images")]
 mod svg {
     use super::BitmapData;
     use resvg::{tiny_skia, usvg};
     use std::sync::{Arc, OnceLock};
-
-    /// The largest side a rasterized SVG gets; a bigger one is scaled down to
-    /// fit, keeping its aspect ratio.
-    const MAX_SIDE: f32 = 8192.0;
 
     /// System fonts, loaded once and only for an SVG with `<text>` in it: icon
     /// SVGs (paths only) never pay for the font scan.
@@ -533,14 +586,19 @@ mod svg {
         }))
     }
 
-    /// Rasterize at the SVG's intrinsic size (its `width`/`height`, else its
-    /// `viewBox`), which is what `naturalWidth`/`naturalHeight` then report.
-    pub(super) fn rasterize(bytes: &[u8]) -> Option<BitmapData> {
-        rasterize_at(bytes, MAX_SIDE)
-    }
-
-    pub(super) fn rasterize_at(bytes: &[u8], max_side: f32) -> Option<BitmapData> {
+    pub(super) fn rasterize_at(
+        bytes: &[u8],
+        max_side: f32,
+        read: &super::ImageReader<'_>,
+    ) -> Option<BitmapData> {
         let mut opt = usvg::Options::default();
+        opt.image_href_resolver.resolve_string = Box::new(|href, opts| match read(href) {
+            Ok(data) => (opts.image_href_resolver.resolve_data)("text/plain", Arc::new(data), opts),
+            Err(message) => {
+                eprintln!("[js:image] Skipped SVG image {href:?}. {message}");
+                None
+            }
+        });
         if bytes.windows(5).any(|w| w == b"<text") {
             opt.fontdb = fonts();
         }
@@ -581,11 +639,11 @@ mod svg {
 mod svg {
     use super::BitmapData;
 
-    pub(super) fn rasterize(bytes: &[u8]) -> Option<BitmapData> {
-        rasterize_at(bytes, 8192.0)
-    }
-
-    pub(super) fn rasterize_at(_bytes: &[u8], _max_side: f32) -> Option<BitmapData> {
+    pub(super) fn rasterize_at(
+        _bytes: &[u8],
+        _max_side: f32,
+        _read: &super::ImageReader<'_>,
+    ) -> Option<BitmapData> {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             eprintln!("[js:image] advisory: this build has no SVG decoder (redjs feature `svg-images`); SVG images fire `error`");
@@ -654,14 +712,7 @@ unsafe fn create_image_bitmap(g: *mut c_void, cf: *mut c_void) -> u64 {
             Some(b) if matches!(b.source, super::blob::Source::Disk(_)) => {
                 let range = b.range();
                 Some(Box::new(move |g, done: BlobBytes| {
-                    super::blob::read_async(
-                        g,
-                        range,
-                        Box::new(move |g, r| match r {
-                            Ok(bytes) => done(g, Ok(&bytes)),
-                            Err(e) => done(g, Err(format!("{}: {}", e.name(), e.message()))),
-                        }),
-                    )
+                    read_disk_blob(g, range, done)
                 }))
             }
             Some(_) => None,
@@ -685,7 +736,7 @@ unsafe fn create_image_bitmap(g: *mut c_void, cf: *mut c_void) -> u64 {
             g,
             Box::new(move |g, r| unsafe {
                 let decoded = match r {
-                    Ok(bytes) => decode_rgba(bytes)
+                    Ok((bytes, source)) => decode_document(g, bytes, None, source)
                         .ok_or_else(|| "createImageBitmap: image decode failed".to_string()),
                     Err(why) => Err(format!(
                         "createImageBitmap: the source could not be read ({why})"
@@ -732,23 +783,23 @@ unsafe fn acquire_pixels(g: *mut c_void, source: u64) -> Result<BitmapData, Stri
     // Blob.
     if let Some(r) = super::blob::bytes_of(g, source, "createImageBitmap") {
         let bytes = r.map_err(|e| super::blob::sync_read_failed("createImageBitmap", e))?;
-        return decode_rgba(&bytes)
+        return decode_document(g, &bytes, None, None)
             .ok_or_else(|| "createImageBitmap: image decode failed".to_string());
     }
     // BufferSource.
     if let Some(bytes) = bufferish(g, source) {
         let owned = bytes.to_vec();
-        return decode_rgba(&owned)
+        return decode_document(g, &owned, None, None)
             .ok_or_else(|| "createImageBitmap: image decode failed".to_string());
     }
     // Non-standard convenience kept from the old player: a path string.
     if glue::rjs_kind(g, source) == 5 {
         let path = read_string(g, source).unwrap_or_default();
-        let fetched = fsutil::fetch_url(g, &path);
+        let (fetched, origin) = fsutil::fetch_document(g, &path);
         if !fetched.ok {
             return Err(format!("createImageBitmap: not found: {path}"));
         }
-        return decode_typed(&fetched.bytes, Some(&fetched.mime))
+        return decode_document(g, &fetched.bytes, Some(&fetched.mime), origin.as_ref())
             .ok_or_else(|| "createImageBitmap: image decode failed".to_string());
     }
     Err("createImageBitmap: unsupported source".to_string())
@@ -1086,6 +1137,34 @@ mod jsc_tests {
 #[cfg(test)]
 mod decode_tests {
     use super::{decode, decode_thumbnail};
+
+    #[cfg(feature = "svg-images")]
+    #[test]
+    fn svg_uses_the_supplied_reader_for_external_images_only() {
+        let picture = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="#ff0000"/></svg>"##;
+        let document = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><image width="1" height="1" xlink:href="{href}"/></svg>"#
+            )
+        };
+        let named = document("fixture.svg");
+        let loaded = super::decode_with_reader(named.as_bytes(), None, &|href| {
+            assert_eq!(href, "fixture.svg");
+            Ok(picture.to_vec())
+        })
+        .unwrap();
+        assert_eq!(loaded.rgba, [255, 0, 0, 255]);
+        let inline = document("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='1'%20height='1'%3E%3Crect%20width='1'%20height='1'%20fill='red'/%3E%3C/svg%3E");
+        assert_eq!(
+            super::decode_with_reader(inline.as_bytes(), None, &|_| panic!(
+                "data URL reached the host"
+            ))
+            .unwrap()
+            .rgba,
+            loaded.rgba
+        );
+        assert_eq!(decode(named.as_bytes(), None).unwrap().rgba, [0; 4]);
+    }
 
     #[test]
     fn thumbnails_bound_dimensions_preserve_orientation_and_reject_invalid_inputs() {
