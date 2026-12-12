@@ -782,8 +782,10 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
         Ok(c) => c,
         Err(e) => return reject_refusal(g, e),
     };
-    if cancel.policy.is_some() {
-        plan.credentials = "omit".into();
+    if let Some(policy) = &cancel.policy {
+        if policy.cookies.is_none() {
+            plan.credentials = "omit".into();
+        }
         plan.cache = "no-store".into();
         plan.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("cookie2")

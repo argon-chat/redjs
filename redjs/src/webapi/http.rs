@@ -1119,13 +1119,28 @@ impl<'a> Hops<'a> {
             .transpose()
             .map_err(HttpError::refused)?
             .unwrap_or_default();
-        let cookies = self.policy.is_none() && self.req.credentials.applies(&u);
-        let headers = if cookies {
-            super::cookies::with_cookies(&u, &self.headers)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| self.headers.clone());
+        let (cookies, headers) = match self.policy {
+            Some(policy) => {
+                let jar = policy
+                    .cookies
+                    .as_ref()
+                    .filter(|_| self.req.credentials != super::cookies::Credentials::Omit);
+                let mut headers = self.headers.clone();
+                if let Some(value) = jar.and_then(|j| j.header(u.as_str())) {
+                    headers.push(("cookie".into(), value));
+                }
+                (jar.is_some(), headers)
+            }
+            None => {
+                let enabled = self.req.credentials.applies(&u);
+                let headers = if enabled {
+                    super::cookies::with_cookies(&u, &self.headers)
+                } else {
+                    None
+                };
+                (enabled, headers.unwrap_or_else(|| self.headers.clone()))
+            }
+        };
         Ok(Hop {
             url: u,
             address,
@@ -1150,7 +1165,10 @@ impl<'a> Hops<'a> {
     /// credentials mode says so.
     pub(crate) fn store_cookies(&self, hop: &Hop, headers: &[(String, String)]) {
         if hop.cookies {
-            super::cookies::store_response(&hop.url, headers);
+            match self.policy {
+                Some(policy) => policy.store_cookies(&hop.url, headers),
+                None => super::cookies::store_response(&hop.url, headers),
+            }
         }
     }
 
@@ -2238,6 +2256,58 @@ mod tests {
             )
             .unwrap());
         assert!(hops.next().is_err());
+    }
+
+    #[test]
+    fn isolate_cookie_hops_follow_only_granted_urls_and_omit_skips_both_directions() {
+        use crate::webapi::cookies::{CookieJar, Credentials};
+        let jar = Arc::new(CookieJar::new(None));
+        let policy = NetworkPolicy::with_cookies(
+            Some(&["https://a.test/*".into(), "https://b.test/*".into()]),
+            None,
+            Some(jar.clone()),
+        )
+        .unwrap();
+        let cancel = Cancel {
+            policy: Some(policy),
+            ..Default::default()
+        };
+        let mut request = req("https://a.test/login");
+        request.credentials = Credentials::SameOrigin;
+        let mut hops = Hops::new(&request, &cancel);
+        for (next, field, expected) in [
+            ("https://b.test/login", "a=1", None),
+            ("https://a.test/account", "b=1", None),
+            ("https://denied.test/", "c=1", Some("a=1")),
+        ] {
+            let hop = hops.next().unwrap();
+            assert_eq!(
+                hop.headers
+                    .iter()
+                    .find(|(k, _)| k == "cookie")
+                    .map(|(_, v)| v.as_str()),
+                expected
+            );
+            assert!(hops
+                .after(
+                    &hop,
+                    302,
+                    &[
+                        ("set-cookie".into(), field.into()),
+                        ("location".into(), next.into())
+                    ]
+                )
+                .unwrap());
+        }
+        assert!(hops.next().is_err());
+        assert!(jar.get(Some("https://denied.test/")).is_empty());
+        assert_eq!(jar.get(Some("https://b.test/"))[0].name, "b");
+        request.credentials = Credentials::Omit;
+        let mut hops = Hops::new(&request, &cancel);
+        let hop = hops.next().unwrap();
+        assert!(!hop.cookies && hop.headers.is_empty());
+        hops.store_cookies(&hop, &[("set-cookie".into(), "omit=1".into())]);
+        assert_eq!(jar.get(None).len(), 3);
     }
 
     fn req(url: &str) -> Request {

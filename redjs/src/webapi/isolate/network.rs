@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::super::http::Cancel;
@@ -19,18 +19,53 @@ fn released(n: usize) {
     }
 }
 
+/// Maximum Set-Cookie fields processed per isolate response.
+pub const MAX_COOKIE_FIELDS: usize = 256;
+
+/// HTTP cookie access for an isolate, called on network threads after the URL grant check.
+pub trait NetworkCookies: Send + Sync {
+    fn header(&self, url: &str) -> Option<String>;
+    fn store(&self, url: &str, values: &[&str], policy: &NetworkPolicy);
+}
+
+impl NetworkCookies for super::super::cookies::CookieJar {
+    fn header(&self, url: &str) -> Option<String> {
+        self.header_for(
+            &url::Url::parse(url).ok()?,
+            super::super::cookies::Api::Http,
+        )
+    }
+
+    fn store(&self, url: &str, values: &[&str], policy: &NetworkPolicy) {
+        if let Ok(url) = url::Url::parse(url) {
+            self.store_fields(&url, values, policy);
+        }
+    }
+}
+
 pub struct NetworkPolicy {
+    pub(crate) cookies: Option<Arc<dyn NetworkCookies>>,
     fetch: Option<Vec<UrlPattern>>,
     websocket: Option<Vec<UrlPattern>>,
     requests: Mutex<Vec<Weak<Cancel>>>,
     partition: u64,
-    installed: std::sync::atomic::AtomicBool,
+    installed: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl NetworkPolicy {
     pub fn new(
         fetch: Option<&[String]>,
         websocket: Option<&[String]>,
+    ) -> Result<Arc<Self>, String> {
+        Self::with_cookies(fetch, websocket, None)
+    }
+
+    /// The optional store handles both transports. A missing store disables cookies.
+    pub fn with_cookies(
+        fetch: Option<&[String]>,
+        websocket: Option<&[String]>,
+        cookies: Option<Arc<dyn NetworkCookies>>,
     ) -> Result<Arc<Self>, String> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         fn compile(patterns: &[String]) -> Result<Vec<UrlPattern>, String> {
@@ -45,11 +80,13 @@ impl NetworkPolicy {
                 .collect()
         }
         Ok(Arc::new(Self {
+            cookies,
             fetch: fetch.map(compile).transpose()?,
             websocket: websocket.map(compile).transpose()?,
             requests: Mutex::default(),
             partition: NEXT.fetch_add(1, Ordering::Relaxed),
             installed: Default::default(),
+            closed: AtomicBool::new(false),
         }))
     }
 
@@ -60,6 +97,66 @@ impl NetworkPolicy {
     #[cfg_attr(not(feature = "workers"), allow(dead_code))]
     pub(super) fn has_websocket(&self) -> bool {
         self.websocket.is_some()
+    }
+
+    /// Stops cookie access as soon as the host terminates the isolate.
+    pub fn revoke_cookies(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn allows_domain(&self, domain: &str) -> bool {
+        self.fetch
+            .iter()
+            .chain(&self.websocket)
+            .flatten()
+            .any(|pattern| {
+                let base = pattern.hostname().trim_start_matches("*.");
+                !base.is_empty()
+                    && base
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    && super::super::cookies::domain_match(domain, base)
+            })
+    }
+
+    /// Serves one helper operation under this policy. No fields means a header lookup.
+    pub fn cookie_request(
+        &self,
+        url: &str,
+        fields: Option<&[&str]>,
+    ) -> Result<Option<String>, String> {
+        self.check(url, url.starts_with("ws:") || url.starts_with("wss:"))?;
+        let jar = self
+            .cookies
+            .as_ref()
+            .filter(|_| !self.closed())
+            .ok_or("Cookie access is disabled")?;
+        match fields {
+            None => Ok(jar.header(url)),
+            Some(values) if values.len() <= MAX_COOKIE_FIELDS => {
+                jar.store(url, values, self);
+                Ok(None)
+            }
+            Some(_) => Err("Too many Set-Cookie fields".into()),
+        }
+    }
+
+    pub(crate) fn store_cookies(&self, url: &url::Url, headers: &[(String, String)]) {
+        if let Some(jar) = self.cookies.as_ref().filter(|_| !self.closed()) {
+            let values: Vec<_> = headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .take(MAX_COOKIE_FIELDS)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if !values.is_empty() {
+                jar.store(url.as_str(), &values, self);
+            }
+        }
     }
 
     pub(crate) fn check(&self, raw: &str, websocket: bool) -> Result<AddressPolicy, String> {
@@ -131,6 +228,7 @@ impl NetworkPolicy {
     }
 
     pub(super) fn close(&self) {
+        self.revoke_cookies();
         let drained: Vec<_> = self.requests.lock().unwrap().drain(..).collect();
         released(drained.len());
         for request in drained.into_iter().filter_map(|r| r.upgrade()) {
@@ -206,6 +304,61 @@ pub fn public_address(addr: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_domains_stay_within_grant_suffixes_and_closed_stores_ignore_late_fields() {
+        let jar = Arc::new(crate::webapi::cookies::CookieJar::new(None));
+        let policy = NetworkPolicy::with_cookies(
+            Some(&[
+                "https://a.host.test/*".into(),
+                "https://b.host.test/*".into(),
+            ]),
+            Some(&["wss://*.group.host.test/*".into()]),
+            Some(jar.clone()),
+        )
+        .unwrap();
+        let a = "https://a.host.test/";
+        policy
+            .cookie_request(a, Some(&["private=1; Domain=host.test"]))
+            .unwrap();
+        assert_eq!(
+            policy.cookie_request(a, None).unwrap().as_deref(),
+            Some("private=1")
+        );
+        assert!(jar.get(Some(a))[0].host_only);
+        assert!(policy
+            .cookie_request("https://b.host.test/", None)
+            .unwrap()
+            .is_none());
+        policy
+            .cookie_request(
+                "wss://a.group.host.test/",
+                Some(&["shared=1; Domain=group.host.test"]),
+            )
+            .unwrap();
+        assert_eq!(
+            policy
+                .cookie_request("wss://b.group.host.test/", None)
+                .unwrap()
+                .as_deref(),
+            Some("shared=1")
+        );
+        let fields = vec!["x=1"; MAX_COOKIE_FIELDS + 1];
+        assert!(policy.cookie_request(a, Some(&fields)).is_err());
+        let headers: Vec<_> = (0..=MAX_COOKIE_FIELDS)
+            .map(|i| ("set-cookie".into(), format!("n={i}")))
+            .collect();
+        policy.store_cookies(&url::Url::parse(a).unwrap(), &headers);
+        assert_eq!(
+            jar.get(Some(a)).last().unwrap().value,
+            (MAX_COOKIE_FIELDS - 1).to_string()
+        );
+        policy.close();
+        jar.clear();
+        policy.store_cookies(&url::Url::parse(a).unwrap(), &headers);
+        assert!(policy.cookie_request(a, Some(&["late=1"])).is_err());
+        assert!(jar.get(None).is_empty());
+    }
 
     #[test]
     fn checks_the_matching_pattern_before_allowing_a_private_address() {
