@@ -511,6 +511,7 @@ pub(crate) fn plan(
     url: &str,
     headers: &[(String, String)],
     mode: CacheMode,
+    read_disk: bool,
 ) -> Planned {
     let Some(store) = selected(cancel) else {
         return Planned::off();
@@ -558,7 +559,10 @@ pub(crate) fn plan(
         };
     }
     let only = mode == CacheMode::OnlyIfCached;
-    let found = store.read(hash, &key).filter(|e| vary_matches(e, headers));
+    let found = read_disk
+        .then(|| store.read(hash, &key))
+        .flatten()
+        .filter(|e| vary_matches(e, headers));
     let Some(entry) = found else {
         if only {
             store.c.misses.fetch_add(1, Ordering::Relaxed);
@@ -1359,7 +1363,11 @@ fn decode_payload(p: &[u8]) -> Result<Entry, String> {
 
 fn encode_file(payload: Vec<u8>, sealer: Option<&dyn Sealer>) -> Result<Vec<u8>, String> {
     let (flags, payload) = match sealer {
-        Some(s) => (FLAG_SEALED, s.seal(&payload)?),
+        Some(s) => {
+            let sealed = s.seal(&payload)?;
+            drop(payload);
+            (FLAG_SEALED, sealed)
+        }
         None => (0, payload),
     };
     let mut out = Vec::with_capacity(HEAD_LEN + payload.len());
@@ -1751,12 +1759,13 @@ impl Store {
     }
 
     fn stop(&self) {
-        self.send(Job::Stop);
+        if let Some(tx) = self.jobs.lock().unwrap().take() {
+            let _ = tx.send(Job::Stop);
+        }
         let handle = self.writer.lock().unwrap().take();
         if let Some(h) = handle {
             let _ = h.join();
         }
-        *self.jobs.lock().unwrap() = None;
         *self.lock.lock().unwrap() = None;
     }
 

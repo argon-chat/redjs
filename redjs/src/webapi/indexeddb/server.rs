@@ -327,6 +327,7 @@ pub enum ToClient {
 pub struct Inbox {
     ctx: ContextId,
     binding: OnceLock<Arc<Namespace>>,
+    budget: OnceLock<Held>,
     q: Mutex<VecDeque<(ToClient, Held)>>,
     len: AtomicUsize,
 }
@@ -336,6 +337,7 @@ impl Inbox {
         Inbox {
             ctx,
             binding: OnceLock::new(),
+            budget: OnceLock::new(),
             q: Mutex::new(VecDeque::new()),
             len: AtomicUsize::new(0),
         }
@@ -464,7 +466,8 @@ impl Partition {
         rx.recv().map_err(|_| "IndexedDB server unavailable")?
     }
 
-    pub(super) fn bind(&self, inbox: &Inbox) {
+    pub(super) fn bind(&self, inbox: &Inbox, budget: Held) {
+        assert!(inbox.budget.set(budget).is_ok());
         assert!(inbox.binding.set(self.0.clone()).is_ok());
     }
 }
@@ -707,7 +710,25 @@ enum TxState {
     Running,
 }
 
+// A page cache and one request savepoint, plus pager bookkeeping.
+fn write_memory(ctx: ContextId) -> Result<Held, BackendError> {
+    let held = inboxes()
+        .lock()
+        .unwrap()
+        .get(&ctx.0)
+        .and_then(|i| i.budget.get()?.as_ref().map(|b| b.child()));
+    let bytes = 2 * super::TX_LIMIT + (4 << 20);
+    if held.as_ref().is_some_and(|c| !c.try_resize(bytes)) {
+        return Err(BackendError::Quota {
+            quota: super::TX_LIMIT as u64,
+            requested: bytes as u64,
+        });
+    }
+    Ok(held)
+}
+
 struct Tx {
+    memory: Held,
     ctx: ContextId,
     conn: ConnId,
     db: Vec<u16>,
@@ -947,6 +968,7 @@ impl Server {
                         mode,
                         durability,
                         scope,
+                        memory: None,
                         state: TxState::Waiting,
                         ops: VecDeque::new(),
                         commit: false,
@@ -1249,9 +1271,17 @@ impl Server {
                 let tx = super::next_id();
                 e.conns.push(conn);
                 let h = e.handle.as_mut().unwrap();
-                let begun = h
-                    .begin_write(Durability::Default)
-                    .and_then(|_| h.set_version(v));
+                let mut memory = None;
+                let begun = if self.scoped {
+                    write_memory(ctx)
+                } else {
+                    Ok(None)
+                }
+                .and_then(|reserved| {
+                    memory = reserved;
+                    h.begin_write(Durability::Default)
+                })
+                .and_then(|_| h.set_version(v));
                 if let Err(err) = begun {
                     h.rollback_write();
                     e.conns.retain(|c| *c != conn);
@@ -1276,6 +1306,7 @@ impl Server {
                         ctx,
                         conn,
                         db: name.to_vec(),
+                        memory,
                         mode: Mode::VersionChange,
                         durability: Durability::Default,
                         scope,
@@ -1368,6 +1399,16 @@ impl Server {
                 if e.handle.is_none() {
                     // Cannot happen: a connection exists, so the handle does.
                     return;
+                }
+                if self.scoped {
+                    let tx = self.txs.get_mut(&t).unwrap();
+                    match write_memory(tx.ctx) {
+                        Ok(held) => tx.memory = held,
+                        Err(err) => {
+                            self.abort(t, Some(from_backend(err)), true);
+                            continue;
+                        }
+                    }
                 }
                 if let Err(err) = e.handle.as_mut().unwrap().begin_write(durability) {
                     self.txs.get_mut(&t).unwrap().state = TxState::Running;
@@ -1665,16 +1706,28 @@ fn entry(ikey: &[u8], pkey: &[u8]) -> Vec<u8> {
     e
 }
 
+fn remove_indexes(
+    h: &mut dyn Database,
+    store: &StoreMeta,
+    key: &[u8],
+    old: &[u8],
+) -> Result<(), Fail> {
+    if !store.indexes.is_empty() {
+        let parsed = Parsed::parse(old);
+        for ix in &store.indexes {
+            for ik in index_keys(parsed.as_ref(), ix) {
+                h.index_remove(ix.id, &entry(&ik, key))
+                    .map_err(from_backend)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_record(h: &mut dyn Database, store: &StoreMeta, key: &[u8]) -> Result<(), Fail> {
     if !store.indexes.is_empty() {
         if let Some(old) = h.get(store.id, key).map_err(from_backend)? {
-            let parsed = Parsed::parse(&old);
-            for ix in &store.indexes {
-                for ik in index_keys(parsed.as_ref(), ix) {
-                    h.index_remove(ix.id, &entry(&ik, key))
-                        .map_err(from_backend)?;
-                }
-            }
+            remove_indexes(h, store, key, &old)?;
         }
     }
     h.delete(store.id, key).map_err(from_backend)
@@ -1744,8 +1797,8 @@ fn put(
         ));
     }
     // The request savepoint restores both the record and old index rows on failure.
-    if existing.is_some() {
-        remove_record(h, &store, &key)?;
+    if let Some(old) = existing {
+        remove_indexes(h, &store, &key, &old)?;
     }
     let value = Arc::new(value);
     h.put(store.id, &key, value.clone()).map_err(from_backend)?;
@@ -1783,38 +1836,51 @@ fn create_index(
         .map_err(from_backend)?;
     // Populate from the records already there; a uniqueness violation aborts
     // the upgrade (the caller turns this Err into an abort).
-    let keys = h
-        .keys(
-            store_id,
-            Bound::Unbounded,
-            Bound::Unbounded,
-            false,
-            usize::MAX,
-        )
-        .map_err(from_backend)?;
-    for k in keys {
-        let Some(v) = h.get(store_id, &k).map_err(from_backend)? else {
-            continue;
-        };
-        let parsed = Parsed::parse(&v);
-        for ik in index_keys(parsed.as_ref(), &meta) {
-            check_size(scoped, k.len().max(ik.len()))?;
-            if meta.unique {
-                let hi = with_after(&ik);
-                let hits = h
-                    .index_scan(
-                        meta.id,
-                        Bound::Included(&ik),
-                        Bound::Excluded(&hi),
-                        false,
-                        1,
-                    )
-                    .map_err(from_backend)?;
-                if !hits.is_empty() {
-                    return Err(Fail::new("ConstraintError", "Unable to create the index: existing records do not satisfy its uniqueness requirement."));
+    let mut previous: Option<Vec<u8>> = None;
+    loop {
+        let lo = previous
+            .as_deref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let keys = h
+            .keys(
+                store_id,
+                lo,
+                Bound::Unbounded,
+                false,
+                if scoped { 1 } else { usize::MAX },
+            )
+            .map_err(from_backend)?;
+        if keys.is_empty() {
+            break;
+        }
+        previous = keys.last().cloned();
+        for k in keys {
+            let Some(v) = h.get(store_id, &k).map_err(from_backend)? else {
+                continue;
+            };
+            let parsed = Parsed::parse(&v);
+            for ik in index_keys(parsed.as_ref(), &meta) {
+                check_size(scoped, k.len().max(ik.len()))?;
+                if meta.unique {
+                    let hi = with_after(&ik);
+                    let hits = h
+                        .index_scan(
+                            meta.id,
+                            Bound::Included(&ik),
+                            Bound::Excluded(&hi),
+                            false,
+                            1,
+                        )
+                        .map_err(from_backend)?;
+                    if !hits.is_empty() {
+                        return Err(Fail::new("ConstraintError", "Unable to create the index: existing records do not satisfy its uniqueness requirement."));
+                    }
                 }
+                h.index_add(meta.id, entry(&ik, &k)).map_err(from_backend)?;
             }
-            h.index_add(meta.id, entry(&ik, &k)).map_err(from_backend)?;
+        }
+        if !scoped {
+            break;
         }
     }
     Ok(Payload::Undefined)
@@ -1990,20 +2056,29 @@ fn execute(h: &mut dyn Database, op: Op, reply: &Held, scoped: bool) -> Result<P
         }
         Op::Delete { store, range } => {
             let meta = store_meta(h, store)?;
-            let keys = match range.single() {
-                Some(k) => vec![k.to_vec()],
-                None => h
-                    .keys(
-                        store,
-                        bound(&range.lower),
-                        bound(&range.upper),
-                        false,
-                        usize::MAX,
-                    )
-                    .map_err(from_backend)?,
-            };
-            for k in keys {
-                remove_record(h, &meta, &k)?;
+            if let Some(k) = range.single() {
+                remove_record(h, &meta, k)?;
+            } else {
+                loop {
+                    let keys = h
+                        .keys(
+                            store,
+                            bound(&range.lower),
+                            bound(&range.upper),
+                            false,
+                            if scoped { 1 } else { usize::MAX },
+                        )
+                        .map_err(from_backend)?;
+                    if keys.is_empty() {
+                        break;
+                    }
+                    for k in keys {
+                        remove_record(h, &meta, &k)?;
+                    }
+                    if !scoped {
+                        break;
+                    }
+                }
             }
             Ok(Payload::Undefined)
         }
@@ -2219,6 +2294,7 @@ mod inspection_tests {
         server.txs.insert(
             1,
             Tx {
+                memory: None,
                 ctx: ContextId(42),
                 conn: 1,
                 db: name.clone(),

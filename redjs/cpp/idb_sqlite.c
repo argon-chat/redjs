@@ -122,6 +122,29 @@
 
 #include "sqlite3mc_amalgamation.c"
 
+/* The pager and its dirty list belong to the IndexedDB thread. Only growing
+   transactions defer spills, so their WAL fits before the first frame lands. */
+static int rjs_full_cache(void *pager, PgHdr *page) {
+    (void)pager;
+    (void)page;
+    return SQLITE_FULL;
+}
+
+void rjs_sql_partition_write(sqlite3 *db, int limit_kib) {
+    Pager *pager = sqlite3BtreePager(db->aDb[0].pBt);
+    PCache *cache = pager->pPCache;
+    cache->xStress = limit_kib ? rjs_full_cache : pagerStress;
+    sqlite3PcacheSetCachesize(cache, limit_kib ? -limit_kib : -512);
+    if (!limit_kib) sqlite3_db_release_memory(db);
+}
+
+unsigned int rjs_sql_dirty_pages(sqlite3 *db) {
+    Pager *pager = sqlite3BtreePager(db->aDb[0].pBt);
+    unsigned int n = 0;
+    for (PgHdr *p = pager->pPCache->pDirty; p; p = p->pDirtyNext) n++;
+    return n;
+}
+
 #ifdef SQLITE_OMIT_LOAD_EXTENSION
 /* sqlite3mc's core dispatch table names this one unconditionally; with the
    loader compiled out, it is the refusal SQLite itself would give. */

@@ -249,6 +249,11 @@ pub trait CookieHost: Send + Sync {
     /// may be returned; they are dropped here.
     fn load(&self) -> Vec<Cookie>;
 
+    /// Return None to defer mutations and retry loading on the next access.
+    fn try_load(&self) -> Option<Vec<Cookie>> {
+        Some(self.load())
+    }
+
     /// Every PERSISTENT cookie after a change. Called with the jar's lock
     /// held, from whichever thread changed it (a `fetch` worker included), so
     /// it must stage, not block, and must not call back into this module.
@@ -331,14 +336,15 @@ impl Jar {
         }
     }
 
-    fn ensure_loaded(&mut self) {
+    fn ensure_loaded(&mut self) -> bool {
         if self.loaded {
-            return;
+            return true;
         }
-        self.loaded = true;
         if let Some(h) = self.host() {
             let now = now_s();
-            let loaded = h.load();
+            let Some(loaded) = h.try_load() else {
+                return false;
+            };
             let private = matches!(self.backend, Backend::Private(_));
             self.cookies = loaded
                 .into_iter()
@@ -355,6 +361,8 @@ impl Jar {
             }
             self.last_stamp = self.cookies.iter().map(|c| c.creation).max().unwrap_or(0);
         }
+        self.loaded = true;
+        true
     }
 
     fn stamp(&mut self) -> i64 {
@@ -1059,7 +1067,9 @@ impl CookieJar {
         if policy.closed() {
             return;
         }
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return;
+        }
         let now = now_s();
         let mut changed = false;
         for value in values {
@@ -1081,7 +1091,9 @@ impl CookieJar {
         let now = now_s();
         let parsed = parse_set_cookie(header, now)?;
         let mut jar = self.0.lock().unwrap();
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return Err("Cookie storage is unavailable".into());
+        }
         let persistent_before = jar.cookies.iter().filter(|c| c.expires.is_some()).count();
         let r = store_parsed(&mut jar, u, parsed, api, now, None);
         if r.is_ok()
@@ -1126,7 +1138,9 @@ impl CookieJar {
         let now = now_s();
         let stamp = now_us();
         let mut jar = self.0.lock().unwrap();
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return None;
+        }
         let mut hits: Vec<&mut Cookie> = jar
             .cookies
             .iter_mut()
@@ -1267,7 +1281,9 @@ impl CookieJar {
             same_site: c.same_site,
         };
         let mut jar = self.0.lock().unwrap();
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return Err("Cookie storage is unavailable".into());
+        }
         let r = store_parsed(&mut jar, &u, p, Api::Http, now, None);
         jar.persist();
         r.map_err(|e| format!("cookies::set: {e}"))
@@ -1292,7 +1308,9 @@ impl CookieJar {
         };
         let path = request_path(&u).to_string();
         let mut jar = self.0.lock().unwrap();
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return 0;
+        }
         let before = jar.cookies.len();
         jar.cookies.retain(|c| {
             let applies = (if c.host_only {
@@ -1322,7 +1340,9 @@ impl CookieJar {
     pub fn get(&self, url: Option<&str>) -> Vec<Cookie> {
         let now = now_s();
         let mut jar = self.0.lock().unwrap();
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return Vec::new();
+        }
         let target = url.and_then(|s| url::Url::parse(s).ok());
         if matches!(jar.backend, Backend::Private(_))
             && url.is_some()
@@ -1359,7 +1379,9 @@ impl CookieJar {
     /// Clears session and persistent cookies.
     pub fn clear(&self) {
         let mut jar = self.0.lock().unwrap();
-        jar.ensure_loaded();
+        if !jar.ensure_loaded() {
+            return;
+        }
         jar.cookies.clear();
         jar.persist();
     }

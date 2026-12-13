@@ -92,6 +92,8 @@ pub const FORMAT: i64 = 1;
 // ---------------------------------------------------------------------------
 
 extern "C" {
+    fn rjs_sql_partition_write(db: *mut c_void, limit_kib: c_int);
+    fn rjs_sql_dirty_pages(db: *mut c_void) -> u32;
     fn rjs_sql_open(path: *const c_char, out: *mut *mut c_void) -> c_int;
     fn rjs_sql_open_readonly(path: *const c_char, out: *mut *mut c_void) -> c_int;
     fn rjs_sql_inspection_budget(db: *mut c_void, remaining: *mut c_int);
@@ -674,6 +676,7 @@ impl Shared {
 /// The statements every request runs, prepared once per connection.
 struct Stmts {
     get: Stmt,
+    length: Stmt,
     put: Stmt,
     del: Stmt,
     clear: Stmt,
@@ -716,6 +719,7 @@ struct SqliteDb {
     sp_open: bool,
     sp_schema: bool,
     tx_bytes: u64,
+    replaced_index_bytes: usize,
     path: Option<PathBuf>,
     inspection_remaining: c_int,
     inspection_only: bool,
@@ -743,8 +747,21 @@ impl SqliteDb {
         {
             return Err(BackendError::Quota { quota, requested });
         }
-        s.reserved += requested;
-        self.tx_bytes += requested;
+        if self.tx_bytes.saturating_add(requested) > super::TX_LIMIT as u64 {
+            return Err(BackendError::Quota {
+                quota: super::TX_LIMIT as u64,
+                requested,
+            });
+        }
+        if self.tx_bytes == 0 {
+            // SAFETY: this connection is exclusively owned by the server.
+            unsafe {
+                rjs_sql_partition_write(self.conn.db, (super::TX_LIMIT / 1024) as c_int);
+            }
+        }
+        let growth = requested.max(u64::from(self.tx_bytes == 0));
+        s.reserved += growth;
+        self.tx_bytes += growth;
         Ok(())
     }
 
@@ -766,8 +783,15 @@ impl SqliteDb {
             .query_i64("PRAGMA page_size")
             .map_err(io)?
             .unwrap() as u64;
-        // With spilling disabled a commit writes at most one WAL frame per page.
-        let peak = pages * (size * 2 + 24) + 32;
+        // SAFETY: the transaction is open and the server owns its pager.
+        let dirty = unsafe { rjs_sql_dirty_pages(self.conn.db) } as u64;
+        let wal = self
+            .path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(&sidecars(path)[0]).ok())
+            .map_or(0, |m| m.len());
+        // SQLite also updates page one when the change counter advances.
+        let peak = pages * size + (dirty + 1).min(pages) * (size + 24) + wal.max(32);
         let mut s = self.shared.lock().unwrap();
         let quota = s.quota(false);
         let other = s.usage() - s.sizes.get(&self.stem).copied().unwrap_or_default();
@@ -982,6 +1006,7 @@ impl Drop for SqliteDb {
 
 fn prepare_all(c: &Conn) -> SR<Stmts> {
     Ok(Stmts {
+        length: c.prepare("SELECT length(value) FROM record WHERE store_id=?1 AND key=?2")?,
         get: c.prepare("SELECT value FROM record WHERE store_id=?1 AND key=?2")?,
         put: c.prepare(
             "INSERT INTO record(store_id,key,value) VALUES(?1,?2,?3) \
@@ -1151,7 +1176,7 @@ impl Database for SqliteDb {
     }
 
     fn commit_write(&mut self) -> R<()> {
-        if self.path.is_some() {
+        if self.path.is_some() && self.tx_bytes != 0 {
             if let Err(e) = self.check_commit() {
                 self.rollback_write();
                 return Err(e);
@@ -1167,6 +1192,12 @@ impl Database for SqliteDb {
             let _ = self.conn.exec("PRAGMA synchronous=NORMAL");
         }
         self.release_to(0);
+        if self.path.is_some() {
+            // SAFETY: restore the connection's ordinary spill policy after commit.
+            unsafe {
+                rjs_sql_partition_write(self.conn.db, 0);
+            }
+        }
         match r {
             Ok(()) => {
                 if let Some(path) = &self.path {
@@ -1207,6 +1238,13 @@ impl Database for SqliteDb {
         if self.in_tx || self.conn.in_transaction() {
             let _ = self.exec_st(|s| &s.rollback, &[]);
         }
+        if self.path.is_some() {
+            // SAFETY: release cached transaction pages before the budget is returned.
+            unsafe {
+                rjs_sql_partition_write(self.conn.db, 0);
+            }
+            let _ = self.conn.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
         if self.strict {
             let _ = self.conn.exec("PRAGMA synchronous=NORMAL");
         }
@@ -1219,6 +1257,7 @@ impl Database for SqliteDb {
     }
 
     fn savepoint(&mut self) -> usize {
+        self.replaced_index_bytes = 0;
         if self.in_tx {
             self.sp_wanted = true;
         }
@@ -1436,7 +1475,18 @@ impl Database for SqliteDb {
     fn put(&mut self, store: StoreId, key: &[u8], value: Value) -> R<()> {
         let requested = (key.len() + value.len()) as u64;
         if self.path.is_some() {
-            self.reserve(24 + 2 * key.len() + value.len())?;
+            let mut old = None;
+            self.conn
+                .run(&self.st.length, &[P::I(store as i64), P::B(key)], |r| {
+                    old = Some(r.i64(0) as usize);
+                    false
+                })
+                .map_err(io)?;
+            let growth = old.map_or_else(
+                || 24 + 2 * key.len() + value.len(),
+                |len| value.len().saturating_sub(len),
+            );
+            self.reserve(growth)?;
         } else {
             let mut s = self.shared.lock().unwrap();
             let quota = s.quota(false);
@@ -1485,7 +1535,9 @@ impl Database for SqliteDb {
     }
 
     fn index_add(&mut self, index: IndexId, entry: Vec<u8>) -> R<()> {
-        self.reserve(16 + entry.len())?;
+        let bytes = 16 + entry.len();
+        self.reserve(bytes.saturating_sub(self.replaced_index_bytes))?;
+        self.replaced_index_bytes = self.replaced_index_bytes.saturating_sub(bytes);
         self.touch()?;
         self.exec_st(|s| &s.ix_add, &[P::I(index as i64), P::B(&entry)])
             .map_err(|e| self.write_err(e))?;
@@ -1498,7 +1550,11 @@ impl Database for SqliteDb {
     fn index_remove(&mut self, index: IndexId, entry: &[u8]) -> R<()> {
         self.touch()?;
         self.exec_st(|s| &s.ix_del, &[P::I(index as i64), P::B(entry)])
-            .map_err(|e| self.write_err(e))
+            .map_err(|e| self.write_err(e))?;
+        if self.path.is_some() {
+            self.replaced_index_bytes += 16 + entry.len();
+        }
+        Ok(())
     }
 
     fn index_scan(
@@ -1761,7 +1817,7 @@ impl SqliteBackend {
         configure(&conn)?;
         if self.partition {
             conn.exec(
-                "PRAGMA cache_spill=OFF; PRAGMA temp_store=MEMORY; PRAGMA wal_checkpoint(TRUNCATE)",
+                "PRAGMA cache_size=-512; PRAGMA cache_spill=1; PRAGMA temp_store=MEMORY; PRAGMA wal_checkpoint(TRUNCATE)",
             )?;
         }
         ensure_schema(&conn, name)?;
@@ -1784,6 +1840,7 @@ impl SqliteBackend {
             sp_schema: false,
             path: self.partition.then(|| path.clone()),
             tx_bytes: 0,
+            replaced_index_bytes: 0,
             inspection_remaining: 0,
             inspection_only: false,
         };
@@ -1939,6 +1996,7 @@ impl Backend for SqliteBackend {
             sp_schema: false,
             path: None,
             tx_bytes: 0,
+            replaced_index_bytes: 0,
             inspection_remaining: 0,
             inspection_only: true,
         }))
@@ -2148,6 +2206,73 @@ mod tests {
             b"not a sqlite file",
             "inspector moved or repaired corrupt bytes"
         );
+    }
+
+    #[test]
+    fn partitions_charge_changed_pages_and_allow_cleanup_after_a_quota_cut() {
+        let d = dir();
+        let quota = 2 << 20;
+        let mut b = backend(&d, IdbEncryption::Plaintext, quota);
+        b.partition = true;
+        let name = n("records");
+        let mut db = b.open(&name).unwrap();
+        db.begin_write(Durability::Default).unwrap();
+        db.set_version(1).unwrap();
+        db.create_store(st(1, "data")).unwrap();
+        db.commit_write().unwrap();
+        for row in 0..128u8 {
+            db.begin_write(Durability::Default).unwrap();
+            let r = db
+                .put(1, &[row], Arc::new(vec![row; 32 << 10]))
+                .and_then(|_| db.commit_write());
+            if matches!(r, Err(BackendError::Quota { .. })) {
+                db.rollback_write();
+                break;
+            }
+            r.unwrap();
+        }
+        let used = b.usage();
+        assert!(used > quota * 9 / 10 && used <= quota, "{used}");
+        drop(db);
+        drop(b);
+        let mut b = backend(&d, IdbEncryption::Plaintext, quota / 4);
+        b.partition = true;
+        let mut db = b.open(&name).unwrap();
+        db.begin_write(Durability::Default).unwrap();
+        db.delete(1, &[0]).unwrap();
+        db.commit_write().unwrap();
+        assert!(db.get(1, &[0]).unwrap().is_none());
+        db.begin_write(Durability::Default).unwrap();
+        db.clear(1).unwrap();
+        db.commit_write().unwrap();
+        assert!(db.get(1, &[1]).unwrap().is_none());
+        drop(db);
+        b.delete(&name).unwrap();
+        assert_eq!(b.usage(), 0);
+    }
+
+    #[test]
+    fn overwrites_reserve_only_growth_and_large_transactions_roll_back() {
+        let d = dir();
+        let mut b = backend(&d, IdbEncryption::Plaintext, 1 << 30);
+        b.partition = true;
+        let mut db = b.open(&n("changes")).unwrap();
+        db.begin_write(Durability::Default).unwrap();
+        db.create_store(st(1, "data")).unwrap();
+        for n in 0..20 {
+            db.savepoint();
+            db.put(1, b"k", Arc::new(vec![n; 1 << 20])).unwrap();
+        }
+        db.commit_write().unwrap();
+        db.begin_write(Durability::Default).unwrap();
+        let result = (0..32).try_for_each(|n| {
+            db.savepoint();
+            db.put(1, &[n], Arc::new(vec![n; 1 << 20]))
+        });
+        assert!(matches!(result, Err(BackendError::Quota { .. })));
+        db.rollback_write();
+        assert!(db.get(1, &[0]).unwrap().is_none());
+        assert_eq!(db.get(1, b"k").unwrap().unwrap()[0], 19);
     }
 
     #[test]

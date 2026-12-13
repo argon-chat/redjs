@@ -64,6 +64,7 @@ unsafe fn factory_open(g: *mut c_void, cf: *mut c_void) -> u64 {
         let c = client.lock().unwrap();
         c.inbox.partition() != 0
             && (name.len() * 2 > super::VALUE_LIMIT
+                || c.promises.len() + c.opening.len() >= 64
                 || c.conns.len() + c.opening.len() >= 64
                 || c.txs.len() + c.opening.len() >= 128)
     };
