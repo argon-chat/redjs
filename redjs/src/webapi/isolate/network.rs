@@ -126,6 +126,9 @@ impl NetworkPolicy {
         self.closed.store(true, Ordering::Release);
     }
 
+    pub(crate) fn cache_scope(&self) -> u64 {
+        self.partition
+    }
     pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -212,15 +215,24 @@ impl NetworkPolicy {
         let ip = literal
             .then(|| host.trim_matches(['[', ']']).parse().ok())
             .flatten();
-        Ok(AddressPolicy {
+        let policy = AddressPolicy {
             partition: self.partition,
             localhost,
             ip,
-        })
+        };
+        if let Ok(address) = host.trim_matches(['[', ']']).parse() {
+            if !policy.allows(address) {
+                return Err("The address is outside the network grant".into());
+            }
+        }
+        Ok(policy)
     }
 
     pub(crate) fn start(&self, cancel: &Arc<Cancel>) -> Result<(), &'static str> {
         let mut requests = self.requests.lock().unwrap();
+        if self.closed() {
+            return Err("The isolate has closed");
+        }
         let before = requests.len();
         requests.retain(|c| c.strong_count() != 0);
         released(before - requests.len());

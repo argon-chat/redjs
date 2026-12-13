@@ -355,9 +355,12 @@ fn clear_store(s: &Store) -> Result<u64, String> {
     }
     let (tx, rx) = mpsc::channel();
     {
-        let mut generation = s.generation.lock().unwrap();
-        *generation = generation.wrapping_add(1);
-        s.send(Job::Clear(tx));
+        let jobs = s.jobs.lock().unwrap();
+        s.generation.fetch_add(1, Ordering::AcqRel);
+        jobs.as_ref()
+            .ok_or("Cache writer stopped")?
+            .send(Job::Clear(tx))
+            .map_err(|_| "Cache writer stopped")?;
     }
     rx.recv_timeout(Duration::from_secs(10))
         .map_err(|_| String::from("the cache writer did not answer"))
@@ -407,6 +410,23 @@ impl Planned {
         }
     }
 
+    pub(super) fn reserve(&mut self, cancel: &super::Cancel) -> Result<(), HttpError> {
+        let Some(charge) = &cancel.charge else {
+            return Ok(());
+        };
+        let result = match &self.action {
+            Action::Serve { entry, .. } => charge.resize(entry.body.len()),
+            Action::Validate { entry, .. } => {
+                let held = charge.child();
+                let result = held.resize(entry.body.len());
+                self.ctx.as_mut().expect("conditional request").validation = Some(held);
+                result
+            }
+            _ => Ok(()),
+        };
+        result.map_err(|e| HttpError::new(super::ErrorKind::OverBudget, e.to_string()))
+    }
+
     pub(crate) fn into_parts(self) -> (Action, Option<Ctx>) {
         (self.action, self.ctx)
     }
@@ -415,6 +435,7 @@ impl Planned {
 /// One hop's cache context, carried from [`plan`] to [`settle`].
 pub(crate) struct Ctx {
     generation: u64,
+    validation: Option<Arc<crate::webapi::isolate::Charge>>,
     charge: Option<Arc<crate::webapi::isolate::Charge>>,
     store: Arc<Store>,
     key: String,
@@ -460,6 +481,7 @@ pub(crate) enum Settled {
 /// blocking transport is on a worker thread already and does not ask.)
 #[cfg_attr(not(feature = "net-h2"), allow(dead_code))]
 pub(crate) fn reads_disk(
+    cancel: &super::Cancel,
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -471,7 +493,14 @@ pub(crate) fn reads_disk(
             effective_mode(mode, headers),
             CacheMode::NoStore | CacheMode::Reload
         )
-        && current().is_some_and(|s| key_of(url).is_some_and(|k| s.may_have(hash_of(&k))))
+        && selected(cancel).is_some_and(|s| key_of(url).is_some_and(|k| s.may_have(hash_of(&k))))
+}
+
+fn selected(cancel: &super::Cancel) -> Option<Arc<Store>> {
+    match &cancel.policy {
+        Some(p) => p.cache().map(|cache| cache.0.clone()),
+        None => current(),
+    }
 }
 
 /// Decides one hop. `headers` are the hop's request headers as they will be
@@ -483,11 +512,7 @@ pub(crate) fn plan(
     headers: &[(String, String)],
     mode: CacheMode,
 ) -> Planned {
-    let selected = match &cancel.policy {
-        Some(p) => p.cache().map(|cache| cache.0.clone()),
-        None => current(),
-    };
-    let Some(store) = selected else {
+    let Some(store) = selected(cancel) else {
         return Planned::off();
     };
     let method = method.to_ascii_uppercase();
@@ -500,9 +525,10 @@ pub(crate) fn plan(
     }
     let unsafe_method = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
     let hash = hash_of(&key);
-    let generation = *store.generation.lock().unwrap();
+    let generation = store.generation.load(Ordering::Acquire);
     let ctx = |store_ok: bool| Ctx {
         generation,
+        validation: None,
         charge: cancel.charge.clone(),
         store: Arc::clone(&store),
         key: key.clone(),
@@ -607,10 +633,9 @@ pub(crate) fn settle(
         return Settled::Network(Outcome::Off);
     };
     let store = &ctx.store;
-    let generation = store.generation.lock().unwrap();
-    let current = *generation == ctx.generation;
+    let current = store.generation.load(Ordering::Acquire) == ctx.generation;
     if ctx.unsafe_method {
-        if current && (200..400).contains(&status) {
+        if (200..400).contains(&status) {
             store.invalidate(&ctx.key);
             for name in ["location", "content-location"] {
                 let Some(v) = header(headers, name) else {
@@ -635,7 +660,7 @@ pub(crate) fn settle(
             entry.response_time = now_secs();
             store.c.revalidated.fetch_add(1, Ordering::Relaxed);
             if current && ctx.store_ok {
-                store.put(ctx.hash, &entry, ctx.charge.as_ref());
+                store.put(&ctx, &entry, &entry.body);
             }
             return Settled::Refreshed(entry);
         }
@@ -660,17 +685,19 @@ pub(crate) fn settle(
         Some(vary) => {
             let entry = Entry {
                 vary: vary_digests(&vary, &ctx.request_headers),
-                body: body.to_vec(),
                 ..entry
             };
-            store.put(ctx.hash, &entry, ctx.charge.as_ref());
+            if !store.put(&ctx, &entry, body) {
+                store.submit(ctx.generation, Job::Remove(ctx.hash));
+                return Settled::Network(Outcome::Miss);
+            }
             store.c.stored.fetch_add(1, Ordering::Relaxed);
             Settled::Network(Outcome::Stored)
         }
         None => {
             // An answer that replaces the entry but cannot be stored makes
             // the old one wrong (Chromium dooms it too).
-            store.remove(ctx.hash);
+            store.submit(ctx.generation, Job::Remove(ctx.hash));
             store.c.misses.fetch_add(1, Ordering::Relaxed);
             Settled::Network(Outcome::Miss)
         }
@@ -692,7 +719,7 @@ pub(crate) fn revalidate_in_background(req: &Request, url: &str, parent: &super:
         if policy.closed() || policy.start(&cancel).is_err() {
             return;
         }
-        key = format!("{:p}/{key}", Arc::as_ptr(policy));
+        key = format!("{}/{key}", policy.cache_scope());
     }
     if !INFLIGHT
         .lock()
@@ -1237,8 +1264,27 @@ fn crc32(b: &[u8]) -> u32 {
 }
 
 /// The payload: everything about the entry, then its CRC-32.
+#[cfg(test)]
 fn encode_payload(e: &Entry) -> Vec<u8> {
-    let mut w = W(Vec::with_capacity(e.body.len() + 512));
+    encode_body(e, &e.body, payload_size(e, e.body.len()))
+}
+
+fn payload_size(e: &Entry, len: usize) -> usize {
+    55 + e.key.len()
+        + e.reason.len()
+        + len
+        + e.vary
+            .iter()
+            .map(|(k, d)| 9 + k.len() + if d.is_some() { 32 } else { 0 })
+            .sum::<usize>()
+        + e.headers
+            .iter()
+            .map(|(k, v)| 16 + k.len() + v.len())
+            .sum::<usize>()
+}
+
+fn encode_body(e: &Entry, body: &[u8], size: usize) -> Vec<u8> {
+    let mut w = W(Vec::with_capacity(size));
     w.str(&e.key);
     w.u16(e.status);
     w.str(&e.reason);
@@ -1261,7 +1307,7 @@ fn encode_payload(e: &Entry) -> Vec<u8> {
         w.str(v);
     }
     w.u8(e.coded as u8);
-    w.bytes(&e.body);
+    w.bytes(body);
     let crc = crc32(&w.0);
     w.u32(crc);
     w.0
@@ -1444,7 +1490,7 @@ enum Job {
 }
 
 pub(crate) struct Store {
-    generation: Mutex<u64>,
+    generation: AtomicU64,
     private: bool,
     dir: PathBuf,
     max_bytes: u64,
@@ -1469,6 +1515,8 @@ fn take_lock(dir: &Path) -> Option<File> {
         );
     }
     let mut f = o.open(dir.join("lock")).ok()?;
+    #[cfg(unix)]
+    f.try_lock().ok()?;
     let _ = f.set_len(0);
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -1546,7 +1594,7 @@ impl Store {
         }
         index.dirty = false;
         let store = Arc::new(Store {
-            generation: Mutex::default(),
+            generation: AtomicU64::default(),
             private,
             dir,
             max_bytes: cfg.max_bytes.max(1),
@@ -1663,15 +1711,27 @@ impl Store {
         }
     }
 
-    fn put(&self, h: Hash, e: &Entry, budget: Option<&Arc<crate::webapi::isolate::Charge>>) {
-        if self.writable {
-            let payload = encode_payload(e);
-            let held = budget.map(|b| b.child());
-            if held.as_ref().is_some_and(|c| !c.grow(payload.len())) {
-                return;
-            }
-            self.send(Job::Put(h, payload, held));
+    fn submit(&self, generation: u64, job: Job) -> bool {
+        let jobs = self.jobs.lock().unwrap();
+        self.generation.load(Ordering::Acquire) == generation
+            && jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+    }
+
+    fn put(&self, ctx: &Ctx, e: &Entry, body: &[u8]) -> bool {
+        if !self.writable {
+            return false;
         }
+        let size = payload_size(e, body.len());
+        let held = ctx.charge.as_ref().map(|b| b.child());
+        // The writer holds the payload and its framed or sealed copy concurrently.
+        if held
+            .as_ref()
+            .is_some_and(|c| !c.try_resize(size.saturating_mul(2).saturating_add(128)))
+        {
+            return false;
+        }
+        let payload = encode_body(e, body, size);
+        self.submit(ctx.generation, Job::Put(ctx.hash, payload, held))
     }
 
     fn remove(&self, h: Hash) {
@@ -1779,7 +1839,8 @@ impl Store {
     fn evict(&self) {
         let victims: Vec<Hash> = {
             let mut ix = self.index.lock().unwrap();
-            if ix.bytes <= self.max_bytes {
+            let limit = if self.private { 4096 } else { usize::MAX };
+            if ix.bytes <= self.max_bytes && ix.map.len() <= limit {
                 return;
             }
             let target = self.max_bytes / 10 * 9;
@@ -1787,7 +1848,7 @@ impl Store {
             order.sort_by_key(|(_, m)| m.used);
             let mut out = Vec::new();
             for (h, _) in order {
-                if ix.bytes <= target {
+                if ix.bytes <= target && ix.map.len() <= limit {
                     break;
                 }
                 ix.drop_entry(&h);
@@ -2157,6 +2218,54 @@ mod tests {
         fn open(&self, s: &[u8]) -> Result<Vec<u8>, String> {
             Ok(s.iter().map(|b| b ^ self.0).collect())
         }
+    }
+
+    #[test]
+    fn tiny_partition_entries_evict_the_oldest_even_with_bytes_to_spare() {
+        let dir = std::env::temp_dir().join(format!("redjs-cache-eviction-{}", std::process::id()));
+        let cache = Cache::open(Config {
+            dir: dir.clone(),
+            max_bytes: 1024 * 1024,
+            sealer: None,
+        })
+        .unwrap();
+        {
+            let mut index = cache.0.index.lock().unwrap();
+            for n in 0u128..4200 {
+                index.set(
+                    n.to_le_bytes(),
+                    Meta {
+                        size: 1,
+                        used: n as u64,
+                    },
+                );
+            }
+        }
+        cache.0.evict();
+        {
+            let index = cache.0.index.lock().unwrap();
+            assert!(!index.map.contains_key(&0u128.to_le_bytes()));
+            assert!(index.map.contains_key(&4199u128.to_le_bytes()));
+        }
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partition_cache_releases_exclusive_ownership_on_drop() {
+        let dir = std::env::temp_dir().join(format!("redjs-cache-owner-{}", std::process::id()));
+        let open = || {
+            Cache::open(Config {
+                dir: dir.clone(),
+                max_bytes: 1024 * 1024,
+                sealer: None,
+            })
+        };
+        let first = open().unwrap();
+        assert!(open().is_err());
+        drop(first);
+        drop(open().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -204,20 +204,30 @@ pub(super) struct Client {
 // SAFETY: JS handles are opaque and used on the VM thread. The mutex serializes Rust access.
 unsafe impl Send for Client {}
 
-fn registry() -> &'static Mutex<HashMap<usize, Arc<Mutex<Client>>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<Mutex<Client>>>>> = OnceLock::new();
+fn registry() -> &'static Mutex<HashMap<usize, (Arc<Mutex<Client>>, Arc<server::Inbox>)>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, (Arc<Mutex<Client>>, Arc<server::Inbox>)>>> =
+        OnceLock::new();
     REGISTRY.get_or_init(Default::default)
 }
 
 pub(super) fn put(g: *mut c_void, client: Client) {
+    let inbox = client.inbox.clone();
     registry()
         .lock()
         .unwrap()
-        .insert(g as usize, Arc::new(Mutex::new(client)));
+        .insert(g as usize, (Arc::new(Mutex::new(client)), inbox));
+}
+
+pub(super) fn inbox(g: *mut c_void) -> Arc<server::Inbox> {
+    registry().lock().unwrap()[&(g as usize)].1.clone()
 }
 
 pub(super) fn try_cl(g: *mut c_void) -> Option<Arc<Mutex<Client>>> {
-    registry().lock().unwrap().get(&(g as usize)).cloned()
+    registry()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .map(|v| v.0.clone())
 }
 
 pub(super) fn cl(g: *mut c_void) -> Arc<Mutex<Client>> {
@@ -503,12 +513,15 @@ pub(super) unsafe fn vc_event(g: *mut c_void, ty: &str, old: u64, new: Option<u6
 /// `source`, its op sent at once (the server runs it when the transaction
 /// starts). The request stays protected until its event fired.
 pub(super) unsafe fn place(g: *mut c_void, tx: u64, source: u64, op: Op) -> u64 {
-    if matches!(&op,Op::Put{value,..} if value.len()>super::VALUE_LIMIT)
+    if matches!(&op,Op::Put{value,key,..} if value.len()>super::VALUE_LIMIT || key.as_ref().is_some_and(|k|k.len()>super::VALUE_LIMIT))
         && cl(g).lock().unwrap().inbox.partition() != 0
     {
-        return crate::webapi::util::throw_type_error(
+        return super::common::fail(
             g,
-            "The value exceeds the isolate IndexedDB limit",
+            "QuotaExceededError",
+            "IDBObjectStore",
+            "put",
+            "The key or value exceeds the isolate IndexedDB limit.",
         );
     }
     let id = super::next_id();
@@ -836,7 +849,13 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
             let o = cl(g).lock().unwrap().txs.get(&tx).copied();
             if let Some(o) = o {
                 let e = match err {
-                    Some(f) => dom(g, &f),
+                    Some(f) => {
+                        let error = dom(g, &f);
+                        if f.name == "QuotaExceededError" {
+                            bset(g, o, "quotaError", error)
+                        }
+                        error
+                    }
                     None => NULL,
                 };
                 abort_tx(g, o, e, false);
@@ -1135,10 +1154,18 @@ unsafe fn on_abort_events(g: *mut c_void, tx: TxId) {
         let open = bget(g, txo, "openRequest");
         if is_cell(open) {
             bset(g, open, "transaction", NULL);
+            let err = bget(g, txo, "error");
+            let quota = is_cell(err)
+                && bget(g, txo, "quotaError") == err
+                && cl(g).lock().unwrap().inbox.partition() != 0;
             fail_open(
                 g,
                 open,
-                abort_error(g, "The upgrade transaction was aborted."),
+                if quota {
+                    err
+                } else {
+                    abort_error(g, "The upgrade transaction was aborted.")
+                },
             );
         }
     }
@@ -1168,13 +1195,20 @@ unsafe fn on_result(g: *mut c_void, req: ReqId, r: Result<Payload, Fail>) {
         c.inflight = c.inflight.saturating_sub(1);
         c.reqs.remove(&req);
     }
+    let upgrade = td.upgrade;
     let server_failed = r.is_err();
     let (value, error) = match r {
         Ok(p) => match result_value(g, ro, p) {
             Ok(v) => (v, NULL),
             Err(e) => (UNDEF, e),
         },
-        Err(f) => (UNDEF, dom(g, &f)),
+        Err(f) => {
+            let error = dom(g, &f);
+            if f.name == "QuotaExceededError" && upgrade {
+                bset(g, txo, "quotaError", error)
+            }
+            (UNDEF, error)
+        }
     };
     if let Some(rd) = req_of(g, ro) {
         rd.done = true;

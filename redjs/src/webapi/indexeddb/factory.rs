@@ -63,7 +63,9 @@ unsafe fn factory_open(g: *mut c_void, cf: *mut c_void) -> u64 {
         let client = cl(g);
         let c = client.lock().unwrap();
         c.inbox.partition() != 0
-            && (c.conns.len() + c.opening.len() >= 64 || c.txs.len() + c.opening.len() >= 128)
+            && (name.len() * 2 > super::VALUE_LIMIT
+                || c.conns.len() + c.opening.len() >= 64
+                || c.txs.len() + c.opening.len() >= 128)
     };
     if full {
         return fail(
@@ -71,7 +73,7 @@ unsafe fn factory_open(g: *mut c_void, cf: *mut c_void) -> u64 {
             "QuotaExceededError",
             F,
             "open",
-            "Close another database connection or wait for a transaction to finish.",
+            "Use a shorter name, close another connection or wait for a transaction to finish.",
         );
     }
     let id = super::next_id();
@@ -117,12 +119,28 @@ unsafe fn factory_delete(g: *mut c_void, cf: *mut c_void) -> u64 {
             "Access to the Indexed Database API is denied in this context.",
         );
     }
+    let limited = {
+        let client = cl(g);
+        let c = client.lock().unwrap();
+        c.inbox.partition() != 0
+            && (name.len() * 2 > super::VALUE_LIMIT || c.opening.len() + c.promises.len() >= 64)
+    };
+    if limited {
+        return fail(
+            g,
+            "QuotaExceededError",
+            F,
+            "deleteDatabase",
+            "The database name or pending request limit was exceeded.",
+        );
+    }
     let id = super::next_id();
     let req = new_request(g, id, true, NULL, NULL);
     protect(g, req);
     let ctx = {
         let client = cl(g);
         let mut c = client.lock().unwrap();
+        c.opening.insert(id);
         c.reqs.insert(id, req);
         c.inflight += 1;
         c.ctx
@@ -137,6 +155,23 @@ unsafe fn server_promise(
     kind: PromiseKind,
     msg: impl FnOnce(crate::context::ContextId, u64) -> ToServer,
 ) -> u64 {
+    let limited = {
+        let client = cl(g);
+        let c = client.lock().unwrap();
+        c.inbox.partition() != 0 && c.opening.len() + c.promises.len() >= 64
+    };
+    if limited {
+        return domexception::rejected_with(
+            g,
+            dom(
+                g,
+                &server::Fail::new(
+                    "QuotaExceededError",
+                    "Wait for a pending database request to finish.",
+                ),
+            ),
+        );
+    }
     let (mut res, mut rej, mut p) = (0u64, 0u64, 0u64);
     if crate::ffi::redjs_promise_create(g, &mut res, &mut rej, &mut p) != 0 {
         return UNDEF;
