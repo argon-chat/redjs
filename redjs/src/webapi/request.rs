@@ -382,7 +382,9 @@ pub unsafe fn build_plan(g: *mut c_void, input: u64, init: u64) -> Result<Plan, 
     }
 
     plan.method = plan.method.to_ascii_uppercase();
-    check_supported(&plan)?;
+    let cache = super::isolate::network_policy(g)
+        .map_or_else(super::http::cache::installed, |p| p.cache().is_some());
+    check_with_cache(&plan, cache)?;
     Ok(plan)
 }
 
@@ -390,6 +392,10 @@ pub unsafe fn build_plan(g: *mut c_void, input: u64, init: u64) -> Result<Plan, 
 /// silently drops the thing the caller asked for is the defect this module was
 /// rewritten to remove; each arm below is one shape of it.
 pub fn check_supported(plan: &Plan) -> Result<(), String> {
+    check_with_cache(plan, super::http::cache::installed())
+}
+
+fn check_with_cache(plan: &Plan, cache: bool) -> Result<(), String> {
     // Fetch §"forbidden method": a browser refuses these outright.
     if matches!(plan.method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
         return Err(format!(
@@ -449,7 +455,7 @@ pub fn check_supported(plan: &Plan) -> Result<(), String> {
                 "cache: \"only-if-cached\" can be set only with mode: \"same-origin\"".into(),
             )
         }
-        "only-if-cached" if !super::http::cache::installed() => {
+        "only-if-cached" if !cache => {
             return Err(
                 "cache: \"only-if-cached\" cannot succeed here: no HTTP cache is installed".into(),
             )

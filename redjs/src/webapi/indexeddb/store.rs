@@ -246,6 +246,33 @@ unsafe fn read(g: *mut c_void, cf: *mut c_void, kind: Read, index: bool) -> u64 
             count: 1,
         },
     };
+    if matches!(kind, Read::Cursor | Read::KeyCursor) {
+        let live = {
+            let client = cl(g);
+            let c = client.lock().unwrap();
+            (c.inbox.partition() != 0).then(|| c.txs.values().copied().collect::<Vec<_>>())
+        };
+        if let Some(live) = live {
+            if live
+                .into_iter()
+                .filter_map(|t| tx_of(g, t))
+                .map(|td| td.cursors)
+                .sum::<usize>()
+                >= 256
+            {
+                return fail(
+                    g,
+                    "QuotaExceededError",
+                    "IDBObjectStore",
+                    method,
+                    "Finish another cursor transaction first.",
+                );
+            }
+            if let Some(td) = tx_of(g, tx) {
+                td.cursors += 1;
+            }
+        }
+    }
     let req = place(g, tx, this, op);
     if matches!(kind, Read::Cursor | Read::KeyCursor) {
         let c = cls(g);

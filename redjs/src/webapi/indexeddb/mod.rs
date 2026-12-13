@@ -78,7 +78,28 @@ pub(crate) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub use server::{set_backend_factory, BackendFactory};
+pub use server::{set_backend_factory, BackendFactory, Partition};
+const VALUE_LIMIT: usize = 16 << 20;
+
+/// Binds a fresh isolate client to a single database namespace.
+pub unsafe fn install_partition(g: *mut c_void, partition: &Partition) -> Result<(), &'static str> {
+    if client::try_cl(g).is_some() {
+        return Err("IndexedDB is already installed");
+    }
+    if with_state(g, |s| s.blob_class.is_null()) {
+        let (blob_class, blob) = super::blob::install(g);
+        update_state(g, |s| {
+            s.blob_class = blob_class;
+            s.blob = blob;
+        });
+        super::file::install(g);
+    }
+    let (ev, et) = with_state(g, |s| (s.event.proto, s.event_target.proto));
+    install(g, ev, et);
+    let c = client::try_cl(g).ok_or("Could not install IndexedDB")?;
+    partition.bind(&c.lock().unwrap().inbox);
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // The host seam (P2: the SQLite backend reads its folder and key here)
@@ -350,6 +371,7 @@ pub unsafe fn install(g: *mut c_void, ev_proto: u64, et_proto: u64) {
             inflight: 0,
             blocked: Default::default(),
             opaque: false,
+            opening: Default::default(),
         },
     );
     let factory = keep(
@@ -427,10 +449,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
 /// its connections close, its queued opens are dropped. Safe from any thread
 /// and during teardown; runs no JavaScript.
 pub fn context_gone(id: ContextId) {
-    if server::started() {
-        server::send(server::ToServer::ContextGone { ctx: id });
-    }
-    server::drop_inbox(id);
+    server::gone(id);
 }
 
 /// Ends the server's work before exit: transactions that never committed

@@ -786,7 +786,9 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
         if policy.cookies.is_none() {
             plan.credentials = "omit".into();
         }
-        plan.cache = "no-store".into();
+        if policy.cache().is_none() {
+            plan.cache = "no-store".into();
+        }
         plan.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("cookie2")
         });

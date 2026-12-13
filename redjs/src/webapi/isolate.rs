@@ -32,6 +32,12 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
+    pub(crate) fn child(&self) -> Arc<Self> {
+        Arc::new(Self {
+            budget: self.budget.clone(),
+            bytes: AtomicUsize::new(0),
+        })
+    }
     pub(crate) fn grow(&self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
@@ -404,6 +410,47 @@ mod tests {
         };
         unsafe { install_with_grants(context.raw(), &spec(false), &io).unwrap() };
         context
+    }
+
+    #[cfg(feature = "storages")]
+    #[test]
+    fn scoped_storage_charges_every_holder_and_releases_on_clear_and_exit() {
+        use crate::webapi::storage::{install_scoped, StorageArea};
+        let area = Arc::new(StorageArea::new(None));
+        let budgets = [0, 1].map(|_| {
+            Arc::new(Counted {
+                limit: 1 << 20,
+                ..Default::default()
+            })
+        });
+        let [a, b] = budgets.clone().map(granted);
+        unsafe {
+            install_scoped(a.raw(), Some((area.clone(), 8192)), None).unwrap();
+            install_scoped(b.raw(), Some((area.clone(), 8192)), Some(128)).unwrap();
+        }
+        ok(&a, "typeof sessionStorage === 'undefined'");
+        ok(&a, "(localStorage.x='a'.repeat(2048),true)");
+        ok(
+            &b,
+            "Object.keys(localStorage).join() === 'x' && localStorage.getItem('x').length===2048",
+        );
+        for budget in &budgets {
+            assert!(budget.held.load(Ordering::Acquire) >= 2048);
+        }
+        area.clear();
+        for budget in &budgets {
+            assert_eq!(budget.held.load(Ordering::Acquire), 0);
+        }
+        ok(&b, "(sessionStorage.x='tmp',localStorage.x='value',true)");
+        unsafe {
+            crate::agent::destroy(a.raw(), None).unwrap();
+        }
+        assert_eq!(budgets[0].held.load(Ordering::Acquire), 0);
+        assert!(budgets[1].held.load(Ordering::Acquire) > 0);
+        unsafe {
+            crate::agent::destroy(b.raw(), None).unwrap();
+        }
+        assert_eq!(budgets[1].held.load(Ordering::Acquire), 0);
     }
 
     #[test]

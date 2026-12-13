@@ -1398,6 +1398,42 @@ pub(crate) fn tls_builder() -> native_tls::TlsConnectorBuilder {
     b
 }
 
+fn plan_hop(
+    cancel: &Cancel,
+    hop: &Hop,
+    method: &str,
+    mode: cache::CacheMode,
+) -> Result<cache::Planned, HttpError> {
+    if let Some(policy) = &cancel.policy {
+        if policy.cache().is_none() {
+            return Ok(cache::Planned::off());
+        }
+        let host = dial_host(&hop.url)?;
+        let port = hop
+            .url
+            .port_or_known_default()
+            .ok_or_else(|| HttpError::refused("Missing port"))?;
+        let mut addresses = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| HttpError::network(e.to_string()))?;
+        if !addresses.any(|a| hop.address.allows(a.ip())) {
+            return Err(HttpError::network(format!("could not resolve {host}")));
+        }
+        cancel.check()?;
+    }
+    let planned = cache::plan(cancel, method, hop.url.as_str(), &hop.headers, mode);
+    if let Some(charge) = &cancel.charge {
+        if let cache::Action::Serve { entry, .. } | cache::Action::Validate { entry, .. } =
+            &planned.action
+        {
+            charge
+                .resize(entry.body.len())
+                .map_err(|e| HttpError::network(e.to_string()))?;
+        }
+    }
+    Ok(planned)
+}
+
 /// Connect + (for `https`) TLS handshake, every wait a readiness wait. The
 /// returned stream waits in [`Wait::Block`] mode with the connect budget;
 /// callers set their own budget for what follows.
@@ -1797,22 +1833,17 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
             c.resize(0).expect("releasing a reservation");
         }
         let hop = hops.next()?;
-        let (action, ctx) = if cancel.policy.is_some() {
-            cache::Planned::off()
-        } else {
-            cache::plan(&hops.method, hop.url.as_str(), &hop.headers, req.cache)
-        }
-        .into_parts();
+        let (action, ctx) = plan_hop(cancel, &hop, &hops.method, req.cache)?.into_parts();
         let (validating, conditional) = match action {
             Action::Fail(e) => return Err(e),
             Action::Serve { entry, revalidate } => {
                 if revalidate {
-                    cache::revalidate_in_background(req, hop.url.as_str());
+                    cache::revalidate_in_background(req, hop.url.as_str(), cancel);
                 }
                 if hops.follow(entry.status, &entry.headers)? {
                     continue;
                 }
-                return blocking_from_cache(req, &hops, entry, Outcome::Hit, ("", 0, None));
+                return blocking_from_cache(cancel, req, &hops, entry, Outcome::Hit, ("", 0, None));
             }
             Action::Validate { entry, conditional } => (Some(entry), conditional),
             Action::Network => (None, Vec::new()),
@@ -1860,6 +1891,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
                     continue;
                 }
                 return blocking_from_cache(
+                    cancel,
                     req,
                     &hops,
                     entry,
@@ -1906,6 +1938,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
 /// `net`: the connection that carried the 304, if one did.
 #[cfg_attr(feature = "net-h2", allow(dead_code))]
 fn blocking_from_cache(
+    cancel: &Cancel,
     req: &Request,
     hops: &Hops<'_>,
     entry: cache::Entry,
@@ -1923,8 +1956,17 @@ fn blocking_from_cache(
         &entry.headers,
         &entry.body,
     );
+    if let Some(charge) = &cancel.charge {
+        charge
+            .resize(entry.body.len())
+            .map_err(|e| HttpError::network(e.to_string()))?;
+    }
     let body = if entry.coded {
-        decode_content_encoding(header(&entry.headers, "content-encoding"), entry.body)?
+        decode_charged(
+            header(&entry.headers, "content-encoding"),
+            entry.body,
+            cancel.charge.as_deref(),
+        )?
     } else {
         entry.body
     };

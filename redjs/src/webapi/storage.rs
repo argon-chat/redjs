@@ -186,6 +186,152 @@ fn utf16_bytes(s: &str) -> usize {
     s.encode_utf16().count() * 2
 }
 
+enum Outcome {
+    Unchanged,
+    Stored,
+    Quota(usize),
+}
+fn put(a: &mut Area, quota: usize, key: &str, value: String) -> (Outcome, bool) {
+    match a.index_of(key) {
+        Some(i) => {
+            if a.entries[i].1 == value {
+                return (Outcome::Unchanged, false);
+            }
+            let after = a.size() - utf16_bytes(&a.entries[i].1) + utf16_bytes(&value);
+            if after > quota {
+                return (Outcome::Quota(quota), false);
+            }
+            a.entries[i].1 = value;
+        }
+        None => {
+            let after = a.size() + utf16_bytes(key) + utf16_bytes(&value);
+            if after > quota {
+                return (Outcome::Quota(quota), false);
+            }
+            a.entries.push((key.to_owned(), value));
+        }
+    }
+    (Outcome::Stored, true)
+}
+
+/// An area shared only by the contexts explicitly bound to it.
+pub struct StorageArea {
+    area: Mutex<Area>,
+    host: Option<Arc<dyn StorageHost>>,
+    charges: Mutex<Vec<std::sync::Weak<super::isolate::Charge>>>,
+}
+
+impl StorageArea {
+    pub fn new(host: Option<Arc<dyn StorageHost>>) -> Self {
+        let entries = host.as_ref().map_or_else(Vec::new, |h| h.load());
+        Self {
+            area: Mutex::new(Area {
+                entries,
+                ..Default::default()
+            }),
+            host,
+            charges: Mutex::default(),
+        }
+    }
+
+    fn access<R>(&self, quota: usize, f: impl FnOnce(&mut Area, usize) -> (R, bool)) -> R {
+        let mut a = self.area.lock().unwrap();
+        let (result, dirty) = f(&mut a, quota);
+        if dirty {
+            let bytes = self.held(&a);
+            self.charges.lock().unwrap().retain(|weak| {
+                let Some(charge) = weak.upgrade() else {
+                    return false;
+                };
+                let _ = charge.resize(bytes);
+                true
+            });
+            if let Some(h) = &self.host {
+                h.store(&a.entries);
+            }
+        }
+        result
+    }
+
+    fn held(&self, a: &Area) -> usize {
+        let bytes = a.entries.capacity() * size_of::<(String, String)>()
+            + a.entries
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>();
+        if self.host.is_some() {
+            bytes.saturating_mul(2)
+        } else {
+            bytes
+        }
+    }
+
+    pub fn usage(&self) -> usize {
+        self.area.lock().unwrap().size()
+    }
+    pub fn keys(&self) -> Vec<String> {
+        self.area
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+    pub fn get(&self, key: &str) -> Option<String> {
+        let a = self.area.lock().unwrap();
+        a.index_of(key).map(|i| a.entries[i].1.clone())
+    }
+    pub fn set(&self, key: &str, value: String, quota: usize) -> Result<(), &'static str> {
+        match self.access(quota, |a, q| put(a, q, key, value)) {
+            Outcome::Quota(_) => Err("The partition local storage quota was exceeded"),
+            _ => Ok(()),
+        }
+    }
+    pub fn delete(&self, key: &str) -> bool {
+        self.access(0, |a, _| match a.index_of(key) {
+            Some(i) => {
+                a.entries.remove(i);
+                (true, true)
+            }
+            None => (false, false),
+        })
+    }
+    pub fn clear(&self) {
+        self.access(0, |a, _| {
+            let dirty = !a.entries.is_empty();
+            a.entries = Vec::new();
+            ((), dirty)
+        })
+    }
+}
+
+struct Binding {
+    area: Arc<StorageArea>,
+    quota: usize,
+    _charge: Option<Arc<super::isolate::Charge>>,
+}
+
+impl Binding {
+    fn new(g: *mut c_void, area: Arc<StorageArea>, quota: usize) -> Result<Self, &'static str> {
+        let a = area.area.lock().unwrap();
+        let charge =
+            super::isolate::charged(g, area.held(&a)).map_err(|_| super::isolate::OVER_BUDGET)?;
+        let mut charges = area.charges.lock().unwrap();
+        charges.retain(|w| w.strong_count() != 0);
+        if let Some(c) = &charge {
+            charges.push(Arc::downgrade(c));
+        }
+        drop(charges);
+        drop(a);
+        Ok(Self {
+            area,
+            quota,
+            _charge: charge,
+        })
+    }
+}
+
 /// `localStorage` is PROCESS-global, not per-context — a browser gives every
 /// same-origin context one storage area, and two contexts with private copies
 /// of one file would corrupt it on the second write.
@@ -203,6 +349,13 @@ fn session_areas() -> &'static Mutex<HashMap<usize, Area>> {
 /// Runs `f` against one area, loading `localStorage` from the host on first
 /// touch and persisting afterwards if `f` reports a change.
 fn with_area<R>(local: bool, g: usize, f: impl FnOnce(&mut Area, usize) -> (R, bool)) -> R {
+    let classes = classes_reg().lock().unwrap().get(&g).cloned();
+    if let Some(c) = classes.filter(|c| c.scoped) {
+        let binding = if local { &c.local } else { &c.session }
+            .as_ref()
+            .expect("installed area");
+        return binding.area.access(binding.quota, f);
+    }
     if local {
         let mut area = local_area().lock().unwrap();
         if !area.loaded {
@@ -248,6 +401,9 @@ struct StorageData {
 }
 
 struct StorageClasses {
+    scoped: bool,
+    local: Option<Binding>,
+    session: Option<Binding>,
     storage_class: capi::JSClassRef,
     storage: Class,
     event: Class,
@@ -392,33 +548,7 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
         return UNDEF;
     };
 
-    enum Outcome {
-        Unchanged,
-        Stored,
-        Quota(usize),
-    }
-    let outcome = with_area(local, ctx, |a, quota| {
-        match a.index_of(&key) {
-            Some(i) => {
-                if a.entries[i].1 == value {
-                    return (Outcome::Unchanged, false);
-                }
-                let after = a.size() - utf16_bytes(&a.entries[i].1) + utf16_bytes(&value);
-                if after > quota {
-                    return (Outcome::Quota(quota), false);
-                }
-                a.entries[i].1 = value;
-            }
-            None => {
-                let after = a.size() + utf16_bytes(&key) + utf16_bytes(&value);
-                if after > quota {
-                    return (Outcome::Quota(quota), false);
-                }
-                a.entries.push((key.clone(), value));
-            }
-        }
-        (Outcome::Stored, true)
-    });
+    let outcome = with_area(local, ctx, |a, quota| put(a, quota, &key, value));
 
     match outcome {
         // A no-op write is not a write: it must not rewrite the file, and in a
@@ -456,7 +586,7 @@ unsafe fn storage_clear(g: *mut c_void, cf: *mut c_void) -> u64 {
     let (local, ctx) = this_storage!(g, cf, "clear");
     with_area(local, ctx, |a, _| {
         let had = !a.entries.is_empty();
-        a.entries.clear();
+        a.entries = Vec::new();
         ((), had)
     });
     UNDEF
@@ -729,6 +859,37 @@ unsafe fn named_define(g: *mut c_void, cf: *mut c_void) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub unsafe fn install(g: *mut c_void, event_proto: u64) -> i32 {
+    install_areas(g, event_proto, false, None, None)
+}
+
+/// Installs only the granted areas in a fresh isolate scope.
+pub unsafe fn install_scoped(
+    g: *mut c_void,
+    local: Option<(Arc<StorageArea>, usize)>,
+    session: Option<usize>,
+) -> Result<(), &'static str> {
+    if local.is_none() && session.is_none() {
+        return Ok(());
+    }
+    let local = local
+        .map(|(area, q)| Binding::new(g, area, q))
+        .transpose()?;
+    let session = session
+        .map(|q| Binding::new(g, Arc::new(StorageArea::new(None)), q))
+        .transpose()?;
+    if install_areas(g, with_state(g, |s| s.event.proto), true, local, session) != 0 {
+        return Err("Could not install isolate storage");
+    }
+    Ok(())
+}
+
+unsafe fn install_areas(
+    g: *mut c_void,
+    event_proto: u64,
+    scoped: bool,
+    local: Option<Binding>,
+    session: Option<Binding>,
+) -> i32 {
     let storage = define_class(
         g,
         &ClassSpec {
@@ -770,6 +931,9 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) -> i32 {
     let storage_class = context_host_class::<StorageData>(g, "Storage");
     let s_ev = context_private_key(g, "redjs#storageEvent");
     let boxed: Arc<StorageClasses> = Arc::new(StorageClasses {
+        scoped,
+        local,
+        session,
         storage_class,
         storage,
         event,
@@ -796,6 +960,15 @@ pub unsafe fn install(g: *mut c_void, event_proto: u64) -> i32 {
         define(g, handler, name, make_fn(g, name, arity, hook), 0);
     }
     for (name, local) in [("localStorage", true), ("sessionStorage", false)] {
+        if scoped
+            && (if local {
+                boxed.local.is_none()
+            } else {
+                boxed.session.is_none()
+            })
+        {
+            continue;
+        }
         let target = host_create(
             g,
             storage_class,

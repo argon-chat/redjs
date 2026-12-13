@@ -239,6 +239,20 @@ unsafe fn db_transaction(g: *mut c_void, cf: *mut c_void) -> u64 {
     if mode == Mode::VersionChange {
         return throw_type_error(g, "Failed to execute 'transaction' on 'IDBDatabase': The mode provided ('versionchange') is not one of 'readonly' or 'readwrite'.");
     }
+    let full = {
+        let client = cl(g);
+        let c = client.lock().unwrap();
+        c.inbox.partition() != 0 && c.txs.len() + c.opening.len() >= 128
+    };
+    if full {
+        return fail(
+            g,
+            "QuotaExceededError",
+            D,
+            "transaction",
+            "Wait for another transaction to finish.",
+        );
+    }
     let conn = dd.conn;
     let id = super::next_id();
     let data = TxData {
@@ -254,6 +268,7 @@ unsafe fn db_transaction(g: *mut c_void, cf: *mut c_void) -> u64 {
         snapshot: None,
         handles: Vec::new(),
         aborted_reqs: Vec::new(),
+        cursors: 0,
     };
     let tx = new_transaction(g, data, this);
     let ctx = {
@@ -262,14 +277,17 @@ unsafe fn db_transaction(g: *mut c_void, cf: *mut c_void) -> u64 {
         c.fresh.push(id);
         c.ctx
     };
-    server::send(ToServer::Begin {
-        ctx,
-        conn,
-        tx: id,
-        scope: ids,
-        mode,
-        durability,
-    });
+    server::send_for(
+        g,
+        ToServer::Begin {
+            ctx,
+            conn,
+            tx: id,
+            scope: ids,
+            mode,
+            durability,
+        },
+    );
     if crate::web::in_coalesced_callback() {
         super::advise_d1();
     }
@@ -449,7 +467,7 @@ unsafe fn db_close(g: *mut c_void, cf: *mut c_void) -> u64 {
     if !dd.close_pending {
         dd.close_pending = true;
         let conn = dd.conn;
-        server::send(ToServer::Close { conn });
+        server::send_for(g, ToServer::Close { conn });
         let o = cl(g).lock().unwrap().conns.remove(&conn);
         if let Some(o) = o {
             unprotect(g, o);

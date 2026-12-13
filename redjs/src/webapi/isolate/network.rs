@@ -45,6 +45,7 @@ impl NetworkCookies for super::super::cookies::CookieJar {
 
 pub struct NetworkPolicy {
     pub(crate) cookies: Option<Arc<dyn NetworkCookies>>,
+    cache: std::sync::OnceLock<Weak<super::super::http::cache::Cache>>,
     fetch: Option<Vec<UrlPattern>>,
     websocket: Option<Vec<UrlPattern>>,
     requests: Mutex<Vec<Weak<Cancel>>>,
@@ -81,6 +82,7 @@ impl NetworkPolicy {
         }
         Ok(Arc::new(Self {
             cookies,
+            cache: Default::default(),
             fetch: fetch.map(compile).transpose()?,
             websocket: websocket.map(compile).transpose()?,
             requests: Mutex::default(),
@@ -97,6 +99,26 @@ impl NetworkPolicy {
     #[cfg_attr(not(feature = "workers"), allow(dead_code))]
     pub(super) fn has_websocket(&self) -> bool {
         self.websocket.is_some()
+    }
+
+    /// Binds a private cache before this policy is installed.
+    pub fn bind_cache(
+        &self,
+        cache: &Arc<super::super::http::cache::Cache>,
+    ) -> Result<(), &'static str> {
+        if self.installed.load(Ordering::Acquire) || self.fetch.as_ref().is_none_or(Vec::is_empty) {
+            return Err("Bind a cache to a fresh fetch grant");
+        }
+        self.cache
+            .set(Arc::downgrade(cache))
+            .map_err(|_| "This policy already has a cache")
+    }
+
+    pub(crate) fn cache(&self) -> Option<Arc<super::super::http::cache::Cache>> {
+        if self.closed() {
+            return None;
+        }
+        self.cache.get()?.upgrade()
     }
 
     /// Stops cookie access as soon as the host terminates the isolate.
