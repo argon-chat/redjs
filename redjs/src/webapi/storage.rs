@@ -187,6 +187,7 @@ fn utf16_bytes(s: &str) -> usize {
 }
 
 enum Outcome {
+    Closed,
     Unchanged,
     Stored,
     Quota(usize),
@@ -238,6 +239,9 @@ impl Ordered {
         quota: usize,
         writer: Option<&super::isolate::Charge>,
     ) -> Outcome {
+        if self.closed {
+            return Outcome::Closed;
+        }
         let old = self.entries.get(key);
         if old.is_some_and(|(_, v)| v.as_ref() == value) {
             return Outcome::Unchanged;
@@ -252,8 +256,7 @@ impl Ordered {
                 self.held + key.len() + value.len() + NODE_BYTES,
             ),
         };
-        if self.closed
-            || usage > quota
+        if usage > quota
             || (old.is_none() && self.entries.len() >= MAX_ENTRIES)
             || writer.is_some_and(|c| !c.try_resize(held))
         {
@@ -365,29 +368,30 @@ impl StorageArea {
     }
     pub fn set(&self, key: &str, value: String, quota: usize) -> Result<(), &'static str> {
         match self.insert(key, value, quota, None) {
+            Outcome::Closed => Err("Storage is closed"),
             Outcome::Quota(_) => Err("The partition local storage quota was exceeded"),
             _ => Ok(()),
         }
     }
-    pub fn delete(&self, key: &str) -> bool {
+    pub fn delete(&self, key: &str) -> Result<bool, &'static str> {
         let mut a = self.area.lock().unwrap();
         if a.closed {
-            return false;
+            return Err("Storage is closed");
         }
         let Some((id, v)) = a.entries.remove(key) else {
-            return false;
+            return Ok(false);
         };
         a.order.remove(&id);
         a.usage -= utf16_bytes(key) + utf16_bytes(&v);
         a.held -= NODE_BYTES + key.len() + v.len();
         a.shrink();
         (self.changed)();
-        true
+        Ok(true)
     }
-    pub fn clear(&self) {
+    pub fn clear(&self) -> Result<(), &'static str> {
         let mut a = self.area.lock().unwrap();
         if a.closed {
-            return;
+            return Err("Storage is closed");
         }
         let dirty = !a.entries.is_empty();
         a.entries.clear();
@@ -398,6 +402,7 @@ impl StorageArea {
         if dirty {
             (self.changed)()
         }
+        Ok(())
     }
 }
 struct Binding {
@@ -484,6 +489,7 @@ struct StorageData {
 }
 
 struct StorageClasses {
+    scoped: bool,
     local: Option<Binding>,
     session: Option<Binding>,
     storage_class: capi::JSClassRef,
@@ -553,12 +559,13 @@ unsafe fn this_area(g: *mut c_void, cf: *mut c_void) -> Option<(bool, usize, Arc
     let this = cf_this(cf);
     let c = classes(g);
     if let Some(d) = host_data::<StorageData>(g, c.storage_class, this) {
-        return Some((d.local, d.g, c));
+        return (!c.scoped || c.binding(d.local).is_some()).then_some((d.local, d.g, c));
     }
     proxies()
         .lock()
         .unwrap()
         .get(&(g as usize, this))
+        .filter(|&&local| !c.scoped || c.binding(local).is_some())
         .map(|&local| (local, g as usize, c))
 }
 
@@ -669,6 +676,7 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
         // A no-op write is not a write: it must not rewrite the file, and in a
         // browser it does not fire `storage` either.
         Outcome::Unchanged | Outcome::Stored => UNDEF,
+        Outcome::Closed => throw_type_error(g, "Storage is closed"),
         Outcome::Quota(quota) => throw_quota_exceeded(
             g,
             &format!(
@@ -687,7 +695,9 @@ unsafe fn storage_remove_item(g: *mut c_void, cf: *mut c_void) -> u64 {
         return UNDEF;
     };
     if let Some(b) = c.binding(local) {
-        b.area.delete(&key);
+        if let Err(e) = b.area.delete(&key) {
+            return throw_type_error(g, e);
+        }
         return UNDEF;
     }
     with_area(local, ctx, |a, _| match a.index_of(&key) {
@@ -704,7 +714,9 @@ unsafe fn storage_remove_item(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn storage_clear(g: *mut c_void, cf: *mut c_void) -> u64 {
     let (local, ctx, c) = this_storage!(g, cf, "clear");
     if let Some(b) = c.binding(local) {
-        b.area.clear();
+        if let Err(e) = b.area.clear() {
+            return throw_type_error(g, e);
+        }
         return UNDEF;
     }
     with_area(local, ctx, |a, _| {
@@ -1063,6 +1075,7 @@ unsafe fn install_areas(
     let storage_class = context_host_class::<StorageData>(g, "Storage");
     let s_ev = context_private_key(g, "redjs#storageEvent");
     let boxed: Arc<StorageClasses> = Arc::new(StorageClasses {
+        scoped,
         local,
         session,
         storage_class,
@@ -1127,6 +1140,23 @@ unsafe fn install_areas(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_and_closed_areas_reject_mutations_without_losing_entries() {
+        let a = super::StorageArea::from_entries(Vec::new(), || {}).unwrap();
+        for n in 0..16384 {
+            a.set(&format!("{n}"), String::new(), 1 << 20).unwrap();
+        }
+        assert!(a.set("extra", String::new(), 1 << 20).is_err());
+        a.set("0", "updated".into(), 1 << 20).unwrap();
+        a.delete("1").unwrap();
+        a.set("extra", "written".into(), 1 << 20).unwrap();
+        a.close();
+        assert!(a.set("extra", "written".into(), 1 << 20).is_err());
+        assert!(a.delete("extra").is_err());
+        assert!(a.clear().is_err());
+        assert_eq!(a.get("extra").as_deref(), Some("written"));
+    }
+
     use super::*;
 
     #[test]

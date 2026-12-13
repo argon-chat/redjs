@@ -1097,14 +1097,15 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
             req.cache,
         ) {
             let (m, mode, c) = (hops.method.clone(), req.cache, cancel.clone());
-            let (planned, original) =
-                tokio::task::spawn_blocking(move || (super::plan_hop(&c, &hop, &m, mode), hop))
-                    .await
-                    .map_err(|e| network(format!("the HTTP cache lookup failed: {e}")))?;
+            let (planned, original) = tokio::task::spawn_blocking(move || {
+                (super::plan_hop(&c, &hop, &m, mode, true), hop)
+            })
+            .await
+            .map_err(|e| network(format!("the HTTP cache lookup failed: {e}")))?;
             hop = original;
             planned?
         } else {
-            super::plan_hop(cancel, &hop, &hops.method, req.cache)?
+            super::plan_hop(cancel, &hop, &hops.method, req.cache, false)?
         };
         let (action, ctx) = planned.into_parts();
         let (validating, conditional) = match action {

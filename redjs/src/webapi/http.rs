@@ -1403,9 +1403,17 @@ fn plan_hop(
     hop: &Hop,
     method: &str,
     mode: cache::CacheMode,
+    read_disk: bool,
 ) -> Result<cache::Planned, HttpError> {
     cancel.check()?;
-    let mut planned = cache::plan(cancel, method, hop.url.as_str(), &hop.headers, mode);
+    let mut planned = cache::plan(
+        cancel,
+        method,
+        hop.url.as_str(),
+        &hop.headers,
+        mode,
+        read_disk,
+    );
     planned.reserve(cancel)?;
     Ok(planned)
 }
@@ -1809,7 +1817,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
             c.resize(0).expect("releasing a reservation");
         }
         let hop = hops.next()?;
-        let (action, ctx) = plan_hop(cancel, &hop, &hops.method, req.cache)?.into_parts();
+        let (action, ctx) = plan_hop(cancel, &hop, &hops.method, req.cache, true)?.into_parts();
         let (validating, conditional) = match action {
             Action::Fail(e) => return Err(e),
             Action::Serve { entry, revalidate } => {

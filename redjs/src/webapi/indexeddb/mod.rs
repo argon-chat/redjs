@@ -79,6 +79,7 @@ pub(crate) fn next_id() -> u64 {
 }
 
 pub use server::{set_backend_factory, BackendFactory, Partition};
+const TX_LIMIT: usize = 8 << 20;
 const VALUE_LIMIT: usize = 16 << 20;
 
 /// Binds a fresh isolate client to a single database namespace.
@@ -97,7 +98,7 @@ pub unsafe fn install_partition(g: *mut c_void, partition: &Partition) -> Result
     let (ev, et) = with_state(g, |s| (s.event.proto, s.event_target.proto));
     install(g, ev, et);
     let c = client::try_cl(g).ok_or("Could not install IndexedDB")?;
-    partition.bind(&c.lock().unwrap().inbox);
+    partition.bind(&c.lock().unwrap().inbox, super::isolate::charge(g));
     Ok(())
 }
 

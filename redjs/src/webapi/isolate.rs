@@ -463,14 +463,14 @@ mod tests {
         ok(&b, "localStorage.x.length===3000");
         assert_eq!(full.held.load(Ordering::Acquire), full.limit);
         full.release(full.limit);
-        area.clear();
+        area.clear().unwrap();
         for budget in &budgets {
             assert_eq!(budget.held.load(Ordering::Acquire), 0);
         }
         ok(&b, "(sessionStorage.x='tmp',localStorage.x='value',true)");
         area.close();
-        area.clear();
-        assert!(!area.delete("x"));
+        assert!(area.clear().is_err());
+        assert!(area.delete("x").is_err());
         assert!(area.set("x", "late".into(), 8192).is_err());
         assert_eq!(area.get("x").as_deref(), Some("value"));
         unsafe {
