@@ -644,6 +644,7 @@ fn take_lock(folder: &Path) -> Result<File, String> {
 type QuotaFn = Arc<dyn Fn(u64) -> u64 + Send + Sync>;
 
 struct Shared {
+    reserved: u64,
     /// stem → (name, version) of every open database.
     open: HashMap<String, (Vec<u16>, u64)>,
     /// stem → bytes on disk (main file + WAL).
@@ -715,6 +716,7 @@ struct SqliteDb {
     sp_open: bool,
     sp_schema: bool,
     tx_bytes: u64,
+    path: Option<PathBuf>,
     inspection_remaining: c_int,
     inspection_only: bool,
 }
@@ -727,6 +729,61 @@ fn io(e: SqlErr) -> BackendError {
 }
 
 impl SqliteDb {
+    fn reserve(&mut self, bytes: usize) -> R<()> {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        let mut s = self.shared.lock().unwrap();
+        let quota = s.quota(false);
+        let requested = bytes as u64;
+        if s.usage()
+            .saturating_add(s.reserved)
+            .saturating_add(requested)
+            > quota
+        {
+            return Err(BackendError::Quota { quota, requested });
+        }
+        s.reserved += requested;
+        self.tx_bytes += requested;
+        Ok(())
+    }
+
+    fn release_to(&mut self, bytes: u64) {
+        if self.path.is_some() {
+            self.shared.lock().unwrap().reserved -= self.tx_bytes - bytes;
+            self.tx_bytes = bytes;
+        }
+    }
+
+    fn check_commit(&self) -> R<()> {
+        let pages = self
+            .conn
+            .query_i64("PRAGMA page_count")
+            .map_err(io)?
+            .unwrap() as u64;
+        let size = self
+            .conn
+            .query_i64("PRAGMA page_size")
+            .map_err(io)?
+            .unwrap() as u64;
+        // With spilling disabled a commit writes at most one WAL frame per page.
+        let peak = pages * (size * 2 + 24) + 32;
+        let mut s = self.shared.lock().unwrap();
+        let quota = s.quota(false);
+        let other = s.usage() - s.sizes.get(&self.stem).copied().unwrap_or_default();
+        if other
+            .saturating_add(s.reserved - self.tx_bytes)
+            .saturating_add(peak)
+            > quota
+        {
+            return Err(BackendError::Quota {
+                quota,
+                requested: peak,
+            });
+        }
+        Ok(())
+    }
+
     fn write_err(&self, e: SqlErr) -> BackendError {
         if e.primary() == FULL {
             let mut s = self.shared.lock().unwrap();
@@ -756,6 +813,18 @@ impl SqliteDb {
     }
 
     fn schema_write(&mut self, sql: &str, params: &[P]) -> R<()> {
+        if !sql.starts_with("DELETE") {
+            self.reserve(
+                params
+                    .iter()
+                    .map(|p| match p {
+                        P::B(v) => v.len(),
+                        _ => 8,
+                    })
+                    .sum::<usize>()
+                    + 16,
+            )?;
+        }
         self.touch()?;
         self.sp_schema = true;
         self.conn.once(sql, params).map_err(|e| self.write_err(e))
@@ -899,6 +968,7 @@ impl SqliteDb {
 
 impl Drop for SqliteDb {
     fn drop(&mut self) {
+        self.release_to(0);
         if self.in_tx || self.conn.in_transaction() {
             let _ = self.conn.run(&self.st.rollback, &[], |_| true);
         }
@@ -1081,6 +1151,12 @@ impl Database for SqliteDb {
     }
 
     fn commit_write(&mut self) -> R<()> {
+        if self.path.is_some() {
+            if let Err(e) = self.check_commit() {
+                self.rollback_write();
+                return Err(e);
+            }
+        }
         let r = self.exec_st(|s| &s.commit, &[]);
         let strict = self.strict;
         self.in_tx = false;
@@ -1090,8 +1166,17 @@ impl Database for SqliteDb {
         if strict {
             let _ = self.conn.exec("PRAGMA synchronous=NORMAL");
         }
+        self.release_to(0);
         match r {
             Ok(()) => {
+                if let Some(path) = &self.path {
+                    let _ = self.conn.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .sizes
+                        .insert(self.stem.clone(), file_bytes(path));
+                }
                 // Usage is ESTIMATED between measurements (what was written
                 // is added; `usage()` and the start re-measure the files):
                 // four metadata calls per commit would cost more than the
@@ -1118,6 +1203,7 @@ impl Database for SqliteDb {
     }
 
     fn rollback_write(&mut self) {
+        self.release_to(0);
         if self.in_tx || self.conn.in_transaction() {
             let _ = self.exec_st(|s| &s.rollback, &[]);
         }
@@ -1136,10 +1222,11 @@ impl Database for SqliteDb {
         if self.in_tx {
             self.sp_wanted = true;
         }
-        0
+        self.tx_bytes as usize
     }
 
-    fn rollback_to(&mut self, _sp: usize) {
+    fn rollback_to(&mut self, sp: usize) {
+        self.release_to(sp as u64);
         if self.sp_wanted || !self.in_tx {
             // Nothing was written since it was asked for.
             self.sp_wanted = false;
@@ -1162,6 +1249,7 @@ impl Database for SqliteDb {
 
     fn create_store(&mut self, meta: StoreMeta) -> R<()> {
         let kp = meta.key_path.as_ref().map(enc_key_path);
+        self.reserve(32 + meta.name.len() * 2 + kp.as_ref().map_or(0, Vec::len))?;
         self.touch()?;
         self.sp_schema = true;
         let r = match &kp {
@@ -1176,6 +1264,7 @@ impl Database for SqliteDb {
         };
         r.map_err(|e| self.write_err(e))?;
         for ix in &meta.indexes {
+            self.reserve(48 + ix.name.len() * 2 + enc_key_path(&ix.key_path).len())?;
             self.conn
                 .once(
                     "INSERT INTO idx(id,store_id,name,key_path,is_unique,multi_entry) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -1270,6 +1359,7 @@ impl Database for SqliteDb {
     }
 
     fn set_key_generator(&mut self, store: StoreId, v: f64) -> R<()> {
+        self.reserve(8)?;
         self.touch()?;
         self.exec_st(|s| &s.kg_set, &[P::I(store as i64), P::F(v)])
             .map_err(|e| self.write_err(e))
@@ -1345,7 +1435,9 @@ impl Database for SqliteDb {
 
     fn put(&mut self, store: StoreId, key: &[u8], value: Value) -> R<()> {
         let requested = (key.len() + value.len()) as u64;
-        {
+        if self.path.is_some() {
+            self.reserve(24 + 2 * key.len() + value.len())?;
+        } else {
             let mut s = self.shared.lock().unwrap();
             let quota = s.quota(false);
             if s.usage()
@@ -1359,7 +1451,9 @@ impl Database for SqliteDb {
         self.touch()?;
         self.exec_st(|s| &s.put, &[P::I(store as i64), P::B(key), P::B(&value)])
             .map_err(|e| self.write_err(e))?;
-        self.tx_bytes += requested;
+        if self.path.is_none() {
+            self.tx_bytes += requested;
+        }
         Ok(())
     }
 
@@ -1391,10 +1485,13 @@ impl Database for SqliteDb {
     }
 
     fn index_add(&mut self, index: IndexId, entry: Vec<u8>) -> R<()> {
+        self.reserve(16 + entry.len())?;
         self.touch()?;
         self.exec_st(|s| &s.ix_add, &[P::I(index as i64), P::B(&entry)])
             .map_err(|e| self.write_err(e))?;
-        self.tx_bytes += entry.len() as u64;
+        if self.path.is_none() {
+            self.tx_bytes += entry.len() as u64;
+        }
         Ok(())
     }
 
@@ -1442,6 +1539,7 @@ pub struct SqliteConfig {
 }
 
 pub struct SqliteBackend {
+    partition: bool,
     folder: PathBuf,
     /// The key new and existing files are in, once the start-up migration ran
     /// (`Decrypting` becomes `None` after it).
@@ -1459,6 +1557,7 @@ pub struct SqliteBackend {
 impl SqliteBackend {
     fn bare(cfg: SqliteConfig) -> SqliteBackend {
         let shared = Arc::new(Mutex::new(Shared {
+            reserved: 0,
             open: HashMap::new(),
             sizes: HashMap::new(),
             quota: super::DEFAULT_QUOTA,
@@ -1470,6 +1569,7 @@ impl SqliteBackend {
             _ => None,
         };
         SqliteBackend {
+            partition: false,
             folder: cfg.folder,
             key,
             mode: cfg.encryption,
@@ -1478,6 +1578,13 @@ impl SqliteBackend {
             migrated: cfg.migrated,
             broken: None,
         }
+    }
+
+    /// Opens a partition with a hard disk limit including schema pages and WAL space.
+    pub fn partition(cfg: SqliteConfig) -> Self {
+        let mut backend = Self::new(cfg);
+        backend.partition = true;
+        backend
     }
 
     /// Creates the folder, takes its lock and runs the start-up migration
@@ -1652,7 +1759,15 @@ impl SqliteBackend {
             }
         };
         configure(&conn)?;
+        if self.partition {
+            conn.exec(
+                "PRAGMA cache_spill=OFF; PRAGMA temp_store=MEMORY; PRAGMA wal_checkpoint(TRUNCATE)",
+            )?;
+        }
         ensure_schema(&conn, name)?;
+        if self.partition {
+            conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
         let meta = load_meta(&conn)?;
         let st = prepare_all(&conn)?;
         let db = SqliteDb {
@@ -1667,6 +1782,7 @@ impl SqliteBackend {
             sp_wanted: false,
             sp_open: false,
             sp_schema: false,
+            path: self.partition.then(|| path.clone()),
             tx_bytes: 0,
             inspection_remaining: 0,
             inspection_only: false,
@@ -1749,6 +1865,24 @@ impl Backend for SqliteBackend {
                 "this database is already open in this process".into(),
             ));
         }
+        if self.partition
+            && !self
+                .path_of(name)
+                .try_exists()
+                .map_err(|e| BackendError::Io(e.to_string()))?
+        {
+            let mut s = self.shared.lock().unwrap();
+            let quota = s.quota(false);
+            // Seven schema pages plus overflow for the name, including the WAL during creation.
+            let requested = (8 + (name.len() as u64 * 2).div_ceil(4000)) * (8192 + 24) + 32;
+            if s.usage()
+                .saturating_add(s.reserved)
+                .saturating_add(requested)
+                > quota
+            {
+                return Err(BackendError::Quota { quota, requested });
+            }
+        }
         match self.open_db(name) {
             Ok(db) => Ok(Box::new(db)),
             Err(e) => Err(io(e)),
@@ -1803,6 +1937,7 @@ impl Backend for SqliteBackend {
             sp_wanted: false,
             sp_open: false,
             sp_schema: false,
+            path: None,
             tx_bytes: 0,
             inspection_remaining: 0,
             inspection_only: true,

@@ -214,127 +214,217 @@ fn put(a: &mut Area, quota: usize, key: &str, value: String) -> (Outcome, bool) 
     (Outcome::Stored, true)
 }
 
-/// An area shared only by the contexts explicitly bound to it.
-pub struct StorageArea {
-    area: Mutex<Area>,
-    host: Option<Arc<dyn StorageHost>>,
-    charges: Mutex<Vec<std::sync::Weak<super::isolate::Charge>>>,
+/// A scoped area is bounded by both string bytes and map nodes.
+pub const MAX_AREA_BYTES: usize = 16 << 20;
+const MAX_ENTRIES: usize = 16384;
+const NODE_BYTES: usize = 256;
+
+#[derive(Default)]
+struct Ordered {
+    closed: bool,
+    entries: std::collections::BTreeMap<Arc<str>, (u64, Arc<str>)>,
+    order: std::collections::BTreeMap<u64, Arc<str>>,
+    next: u64,
+    usage: usize,
+    held: usize,
+    charges: Vec<std::sync::Weak<super::isolate::Charge>>,
 }
 
-impl StorageArea {
-    pub fn new(host: Option<Arc<dyn StorageHost>>) -> Self {
-        let entries = host.as_ref().map_or_else(Vec::new, |h| h.load());
+impl Ordered {
+    fn insert(
+        &mut self,
+        key: &str,
+        value: String,
+        quota: usize,
+        writer: Option<&super::isolate::Charge>,
+    ) -> Outcome {
+        let old = self.entries.get(key);
+        if old.is_some_and(|(_, v)| v.as_ref() == value) {
+            return Outcome::Unchanged;
+        }
+        let (usage, held) = match old {
+            Some((_, v)) => (
+                self.usage - utf16_bytes(v) + utf16_bytes(&value),
+                self.held - v.len() + value.len(),
+            ),
+            None => (
+                self.usage + utf16_bytes(key) + utf16_bytes(&value),
+                self.held + key.len() + value.len() + NODE_BYTES,
+            ),
+        };
+        if self.closed
+            || usage > quota
+            || (old.is_none() && self.entries.len() >= MAX_ENTRIES)
+            || writer.is_some_and(|c| !c.try_resize(held))
+        {
+            return Outcome::Quota(quota);
+        }
+        if let Some((_, v)) = self.entries.get_mut(key) {
+            *v = value.into()
+        } else {
+            let k: Arc<str> = key.into();
+            self.order.insert(self.next, k.clone());
+            self.entries.insert(k, (self.next, value.into()));
+            self.next += 1;
+        }
+        self.usage = usage;
+        self.held = held;
+        Outcome::Stored
+    }
+    fn shrink(&mut self) {
+        self.charges.retain(|w| {
+            if let Some(c) = w.upgrade() {
+                c.limit(self.held);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// A shared, insertion-ordered area. The notifier only schedules persistence.
+pub struct StorageArea {
+    area: Mutex<Ordered>,
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+impl Default for StorageArea {
+    fn default() -> Self {
         Self {
-            area: Mutex::new(Area {
-                entries,
-                ..Default::default()
-            }),
-            host,
-            charges: Mutex::default(),
+            area: Mutex::default(),
+            changed: Box::new(|| {}),
         }
     }
-
-    fn access<R>(&self, quota: usize, f: impl FnOnce(&mut Area, usize) -> (R, bool)) -> R {
-        let mut a = self.area.lock().unwrap();
-        let (result, dirty) = f(&mut a, quota);
-        if dirty {
-            let bytes = self.held(&a);
-            self.charges.lock().unwrap().retain(|weak| {
-                let Some(charge) = weak.upgrade() else {
-                    return false;
-                };
-                let _ = charge.resize(bytes);
-                true
-            });
-            if let Some(h) = &self.host {
-                h.store(&a.entries);
+}
+impl StorageArea {
+    pub fn from_entries(
+        entries: Vec<(String, String)>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
+        let mut area = Ordered::default();
+        for (k, v) in entries {
+            if matches!(area.insert(&k, v, MAX_AREA_BYTES, None), Outcome::Quota(_)) {
+                return Err("The stored area exceeds the storage limits");
             }
         }
-        result
+        Ok(Self {
+            area: Mutex::new(area),
+            changed: Box::new(changed),
+        })
     }
 
-    fn held(&self, a: &Area) -> usize {
-        let bytes = a.entries.capacity() * size_of::<(String, String)>()
-            + a.entries
-                .iter()
-                .map(|(k, v)| k.capacity() + v.capacity())
-                .sum::<usize>();
-        if self.host.is_some() {
-            bytes.saturating_mul(2)
-        } else {
-            bytes
-        }
+    /// Stop mutations before a helper takes its final snapshot.
+    pub fn close(&self) {
+        self.area.lock().unwrap().closed = true;
     }
 
+    pub fn snapshot(&self) -> Vec<(Arc<str>, Arc<str>)> {
+        let a = self.area.lock().unwrap();
+        a.order
+            .values()
+            .map(|k| (k.clone(), a.entries[k].1.clone()))
+            .collect()
+    }
     pub fn usage(&self) -> usize {
-        self.area.lock().unwrap().size()
+        self.area.lock().unwrap().usage
     }
     pub fn keys(&self) -> Vec<String> {
         self.area
             .lock()
             .unwrap()
-            .entries
-            .iter()
-            .map(|(k, _)| k.clone())
+            .order
+            .values()
+            .map(ToString::to_string)
             .collect()
     }
     pub fn get(&self, key: &str) -> Option<String> {
-        let a = self.area.lock().unwrap();
-        a.index_of(key).map(|i| a.entries[i].1.clone())
+        self.area
+            .lock()
+            .unwrap()
+            .entries
+            .get(key)
+            .map(|(_, v)| v.to_string())
+    }
+    fn insert(
+        &self,
+        key: &str,
+        value: String,
+        quota: usize,
+        writer: Option<&super::isolate::Charge>,
+    ) -> Outcome {
+        let mut a = self.area.lock().unwrap();
+        let before = a.held;
+        let result = a.insert(key, value, quota.min(MAX_AREA_BYTES), writer);
+        if matches!(result, Outcome::Stored) {
+            if a.held < before {
+                a.shrink()
+            }
+            (self.changed)();
+        }
+        result
     }
     pub fn set(&self, key: &str, value: String, quota: usize) -> Result<(), &'static str> {
-        match self.access(quota, |a, q| put(a, q, key, value)) {
+        match self.insert(key, value, quota, None) {
             Outcome::Quota(_) => Err("The partition local storage quota was exceeded"),
             _ => Ok(()),
         }
     }
     pub fn delete(&self, key: &str) -> bool {
-        self.access(0, |a, _| match a.index_of(key) {
-            Some(i) => {
-                a.entries.remove(i);
-                (true, true)
-            }
-            None => (false, false),
-        })
+        let mut a = self.area.lock().unwrap();
+        if a.closed {
+            return false;
+        }
+        let Some((id, v)) = a.entries.remove(key) else {
+            return false;
+        };
+        a.order.remove(&id);
+        a.usage -= utf16_bytes(key) + utf16_bytes(&v);
+        a.held -= NODE_BYTES + key.len() + v.len();
+        a.shrink();
+        (self.changed)();
+        true
     }
     pub fn clear(&self) {
-        self.access(0, |a, _| {
-            let dirty = !a.entries.is_empty();
-            a.entries = Vec::new();
-            ((), dirty)
-        })
+        let mut a = self.area.lock().unwrap();
+        if a.closed {
+            return;
+        }
+        let dirty = !a.entries.is_empty();
+        a.entries.clear();
+        a.order.clear();
+        a.usage = 0;
+        a.held = 0;
+        a.shrink();
+        if dirty {
+            (self.changed)()
+        }
     }
 }
-
 struct Binding {
     area: Arc<StorageArea>,
     quota: usize,
-    _charge: Option<Arc<super::isolate::Charge>>,
+    charge: Option<Arc<super::isolate::Charge>>,
 }
-
 impl Binding {
     fn new(g: *mut c_void, area: Arc<StorageArea>, quota: usize) -> Result<Self, &'static str> {
-        let a = area.area.lock().unwrap();
-        let charge =
-            super::isolate::charged(g, area.held(&a)).map_err(|_| super::isolate::OVER_BUDGET)?;
-        let mut charges = area.charges.lock().unwrap();
-        charges.retain(|w| w.strong_count() != 0);
+        let mut a = area.area.lock().unwrap();
+        let charge = super::isolate::charge(g);
         if let Some(c) = &charge {
-            charges.push(Arc::downgrade(c));
+            if !c.try_resize(a.held) {
+                return Err(super::isolate::OVER_BUDGET);
+            }
+            a.charges.retain(|w| w.strong_count() != 0);
+            a.charges.push(Arc::downgrade(c));
         }
-        drop(charges);
         drop(a);
         Ok(Self {
             area,
             quota,
-            _charge: charge,
+            charge,
         })
     }
 }
 
-/// `localStorage` is PROCESS-global, not per-context — a browser gives every
-/// same-origin context one storage area, and two contexts with private copies
-/// of one file would corrupt it on the second write.
 fn local_area() -> &'static Mutex<Area> {
     static A: OnceLock<Mutex<Area>> = OnceLock::new();
     A.get_or_init(|| Mutex::new(Area::default()))
@@ -349,13 +439,6 @@ fn session_areas() -> &'static Mutex<HashMap<usize, Area>> {
 /// Runs `f` against one area, loading `localStorage` from the host on first
 /// touch and persisting afterwards if `f` reports a change.
 fn with_area<R>(local: bool, g: usize, f: impl FnOnce(&mut Area, usize) -> (R, bool)) -> R {
-    let classes = classes_reg().lock().unwrap().get(&g).cloned();
-    if let Some(c) = classes.filter(|c| c.scoped) {
-        let binding = if local { &c.local } else { &c.session }
-            .as_ref()
-            .expect("installed area");
-        return binding.area.access(binding.quota, f);
-    }
     if local {
         let mut area = local_area().lock().unwrap();
         if !area.loaded {
@@ -401,7 +484,6 @@ struct StorageData {
 }
 
 struct StorageClasses {
-    scoped: bool,
     local: Option<Binding>,
     session: Option<Binding>,
     storage_class: capi::JSClassRef,
@@ -409,6 +491,16 @@ struct StorageClasses {
     event: Class,
     /// Private slot bag on a StorageEvent ({ key, oldValue, newValue, url }).
     s_ev: *mut c_void,
+}
+
+impl StorageClasses {
+    fn binding(&self, local: bool) -> Option<&Binding> {
+        if local {
+            self.local.as_ref()
+        } else {
+            self.session.as_ref()
+        }
+    }
 }
 
 unsafe impl Send for StorageClasses {}
@@ -457,16 +549,17 @@ pub(crate) fn forget(gone: crate::context::Gone) {
 
 /// `(is_local, context)` for a `this` that is either a native Storage or one of
 /// this context's two proxies.
-unsafe fn this_area(g: *mut c_void, cf: *mut c_void) -> Option<(bool, usize)> {
+unsafe fn this_area(g: *mut c_void, cf: *mut c_void) -> Option<(bool, usize, Arc<StorageClasses>)> {
     let this = cf_this(cf);
-    if let Some(d) = host_data::<StorageData>(g, classes(g).storage_class, this) {
-        return Some((d.local, d.g));
+    let c = classes(g);
+    if let Some(d) = host_data::<StorageData>(g, c.storage_class, this) {
+        return Some((d.local, d.g, c));
     }
     proxies()
         .lock()
         .unwrap()
         .get(&(g as usize, this))
-        .map(|&local| (local, g as usize))
+        .map(|&local| (local, g as usize, c))
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +586,10 @@ macro_rules! this_storage {
 
 #[crate::host_fn]
 unsafe fn storage_length(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let (local, ctx) = this_storage!(g, cf, "length");
+    let (local, ctx, c) = this_storage!(g, cf, "length");
+    if let Some(b) = c.binding(local) {
+        return enc_i32(b.area.area.lock().unwrap().entries.len() as i32);
+    }
     let n = with_area(local, ctx, |a, _| (a.entries.len(), false));
     enc_i32(n as i32)
 }
@@ -501,7 +597,7 @@ unsafe fn storage_length(g: *mut c_void, cf: *mut c_void) -> u64 {
 /// `key(n)` — the nth key in insertion order, or `null`.
 #[crate::host_fn]
 unsafe fn storage_key(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let (local, ctx) = this_storage!(g, cf, "key");
+    let (local, ctx, c) = this_storage!(g, cf, "key");
     // WebIDL `unsigned long`: NaN/undefined → 0, negatives wrap. Anything past
     // the end is `null`, which is also where a wrapped negative lands.
     let n = read_number(g, cf_arg(cf, 0));
@@ -510,9 +606,20 @@ unsafe fn storage_key(g: *mut c_void, cf: *mut c_void) -> u64 {
     } else {
         0
     };
-    let found = with_area(local, ctx, |a, _| {
-        (a.entries.get(idx as usize).map(|(k, _)| k.clone()), false)
-    });
+    let found = if let Some(b) = c.binding(local) {
+        b.area
+            .area
+            .lock()
+            .unwrap()
+            .order
+            .values()
+            .nth(idx as usize)
+            .map(ToString::to_string)
+    } else {
+        with_area(local, ctx, |a, _| {
+            (a.entries.get(idx as usize).map(|(k, _)| k.clone()), false)
+        })
+    };
     match found {
         Some(k) => js_string(g, &k),
         None => NULL,
@@ -521,13 +628,17 @@ unsafe fn storage_key(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn storage_get_item(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let (local, ctx) = this_storage!(g, cf, "getItem");
+    let (local, ctx, c) = this_storage!(g, cf, "getItem");
     let Some(key) = read_string(g, cf_arg(cf, 0)) else {
         return UNDEF;
     };
-    let found = with_area(local, ctx, |a, _| {
-        (a.index_of(&key).map(|i| a.entries[i].1.clone()), false)
-    });
+    let found = if let Some(b) = c.binding(local) {
+        b.area.get(&key)
+    } else {
+        with_area(local, ctx, |a, _| {
+            (a.index_of(&key).map(|i| a.entries[i].1.clone()), false)
+        })
+    };
     match found {
         Some(v) => js_string(g, &v),
         None => NULL,
@@ -536,7 +647,7 @@ unsafe fn storage_get_item(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let (local, ctx) = this_storage!(g, cf, "setItem");
+    let (local, ctx, c) = this_storage!(g, cf, "setItem");
     // Both arguments are `DOMString`, so both are ToString-coerced: the browser
     // behaviour every "I stored an object and got [object Object] back" bug
     // report depends on. A missing second argument really is the string
@@ -548,7 +659,11 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
         return UNDEF;
     };
 
-    let outcome = with_area(local, ctx, |a, quota| put(a, quota, &key, value));
+    let outcome = if let Some(b) = c.binding(local) {
+        b.area.insert(&key, value, b.quota, b.charge.as_deref())
+    } else {
+        with_area(local, ctx, |a, quota| put(a, quota, &key, value))
+    };
 
     match outcome {
         // A no-op write is not a write: it must not rewrite the file, and in a
@@ -567,10 +682,14 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn storage_remove_item(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let (local, ctx) = this_storage!(g, cf, "removeItem");
+    let (local, ctx, c) = this_storage!(g, cf, "removeItem");
     let Some(key) = read_string(g, cf_arg(cf, 0)) else {
         return UNDEF;
     };
+    if let Some(b) = c.binding(local) {
+        b.area.delete(&key);
+        return UNDEF;
+    }
     with_area(local, ctx, |a, _| match a.index_of(&key) {
         Some(i) => {
             a.entries.remove(i);
@@ -583,7 +702,11 @@ unsafe fn storage_remove_item(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn storage_clear(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let (local, ctx) = this_storage!(g, cf, "clear");
+    let (local, ctx, c) = this_storage!(g, cf, "clear");
+    if let Some(b) = c.binding(local) {
+        b.area.clear();
+        return UNDEF;
+    }
     with_area(local, ctx, |a, _| {
         let had = !a.entries.is_empty();
         a.entries = Vec::new();
@@ -804,6 +927,15 @@ unsafe fn named_keys(g: *mut c_void, cf: *mut c_void) -> u64 {
         glue::rjs_throw(g, out);
         return UNDEF;
     }
+    let c = classes(g);
+    if let Some(data) = host_data::<StorageData>(g, c.storage_class, obj) {
+        if let Some(b) = c.binding(data.local) {
+            for (i, key) in b.area.keys().iter().enumerate() {
+                set_i(g, out, i as u32, js_string(g, key));
+            }
+            return out;
+        }
+    }
     let Ok(count) = to_number(g, length) else {
         return UNDEF;
     };
@@ -875,7 +1007,7 @@ pub unsafe fn install_scoped(
         .map(|(area, q)| Binding::new(g, area, q))
         .transpose()?;
     let session = session
-        .map(|q| Binding::new(g, Arc::new(StorageArea::new(None)), q))
+        .map(|q| Binding::new(g, Arc::new(StorageArea::default()), q))
         .transpose()?;
     if install_areas(g, with_state(g, |s| s.event.proto), true, local, session) != 0 {
         return Err("Could not install isolate storage");
@@ -931,7 +1063,6 @@ unsafe fn install_areas(
     let storage_class = context_host_class::<StorageData>(g, "Storage");
     let s_ev = context_private_key(g, "redjs#storageEvent");
     let boxed: Arc<StorageClasses> = Arc::new(StorageClasses {
-        scoped,
         local,
         session,
         storage_class,

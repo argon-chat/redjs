@@ -326,7 +326,7 @@ pub enum ToClient {
 
 pub struct Inbox {
     ctx: ContextId,
-    binding: OnceLock<u64>,
+    binding: OnceLock<Arc<Namespace>>,
     q: Mutex<VecDeque<(ToClient, Held)>>,
     len: AtomicUsize,
 }
@@ -342,7 +342,7 @@ impl Inbox {
     }
 
     pub(super) fn partition(&self) -> u64 {
-        self.binding.get().copied().unwrap_or_default()
+        self.binding.get().map_or(0, |p| p.0)
     }
 
     pub(super) fn push(&self, m: ToClient) {
@@ -442,37 +442,40 @@ enum Work {
 }
 
 /// A private database namespace on the process IndexedDB thread.
-pub struct Partition(u64);
+pub struct Partition(Arc<Namespace>);
+struct Namespace(u64);
 
 impl Partition {
     pub fn new(make: BackendFactory) -> Self {
         let id = super::next_id();
         dispatch(Work::Open(id, make));
-        Self(id)
+        Self(Arc::new(Namespace(id)))
     }
 
     pub fn usage(&self) -> Result<u64, String> {
         let (tx, rx) = channel();
-        dispatch(Work::Measure(self.0, tx));
+        dispatch(Work::Measure(self.0 .0, tx));
         rx.recv().map_err(|_| "IndexedDB server unavailable".into())
     }
 
     pub fn clear(&self) -> Result<(), String> {
         let (tx, rx) = channel();
-        dispatch(Work::Clear(self.0, tx));
+        dispatch(Work::Clear(self.0 .0, tx));
         rx.recv().map_err(|_| "IndexedDB server unavailable")?
     }
 
     pub(super) fn bind(&self, inbox: &Inbox) {
-        assert!(inbox.binding.set(self.0).is_ok());
+        assert!(inbox.binding.set(self.0.clone()).is_ok());
     }
 }
 
-impl Drop for Partition {
+impl Drop for Namespace {
     fn drop(&mut self) {
         let (tx, rx) = channel();
         dispatch(Work::Release(self.0, tx));
-        let _ = rx.recv();
+        if std::thread::current().name() != Some("redjs-indexeddb") {
+            let _ = rx.recv();
+        }
     }
 }
 
@@ -490,7 +493,10 @@ pub fn send(m: ToServer) {
 }
 
 pub(super) fn send_for(g: *mut core::ffi::c_void, m: ToServer) {
-    let inbox = super::client::cl(g).lock().unwrap().inbox.clone();
+    let inbox = super::client::inbox(g);
+    if inbox.partition() == 0 {
+        return send(m);
+    }
     let charge = if let ToServer::Op { op, .. } = &m {
         let bytes = match op {
             Op::Put { value, key, .. } => {
@@ -583,7 +589,9 @@ fn run(rx: Receiver<Work>) {
     while let Ok(work) = rx.recv() {
         match work {
             Work::Open(id, make) => {
-                servers.insert(id, Server::new(make()));
+                let mut server = Server::new(make());
+                server.scoped = true;
+                servers.insert(id, server);
             }
             Work::Release(id, done) => {
                 if let Some(mut s) = servers.remove(&id) {
@@ -716,6 +724,7 @@ struct Tx {
 }
 
 struct Server {
+    scoped: bool,
     backend: Box<dyn Backend>,
     dbs: HashMap<Vec<u16>, DbEntry>,
     conns: HashMap<ConnId, Conn>,
@@ -727,6 +736,7 @@ struct Server {
 impl Server {
     fn new(backend: Box<dyn Backend>) -> Self {
         Self {
+            scoped: false,
             backend,
             dbs: HashMap::new(),
             conns: HashMap::new(),
@@ -1003,6 +1013,22 @@ impl Server {
         while let Some(db) = self.dirty.pop() {
             self.step_queue(&db);
             self.schedule(&db);
+            if self.scoped
+                && self.dbs.get(&db).is_some_and(|e| {
+                    e.conns.is_empty()
+                        && e.active.is_none()
+                        && e.queue.is_empty()
+                        && e.txs.is_empty()
+                })
+            {
+                let unused = self
+                    .dbs
+                    .remove(&db)
+                    .is_some_and(|e| e.handle.as_ref().is_some_and(|h| h.meta().version == 0));
+                if unused {
+                    let _ = self.backend.delete(&db);
+                }
+            }
             rounds += 1;
             if rounds > 100_000 {
                 break;
@@ -1373,18 +1399,21 @@ impl Server {
             // quota) undoes its own writes, the key generator included.
             let sp = h.savepoint();
             let reply = charge.as_ref().map(|c| c.child());
-            let r = execute(h.as_mut(), op, &reply).and_then(|payload| {
+            let scoped = self.scoped;
+            let r = execute(h.as_mut(), op, &reply, scoped).and_then(|payload| {
                 match &payload {
-                    Payload::Value(Some(v)) => hold_value(&reply, v)?,
+                    Payload::Value(Some(v)) => hold_value(scoped, &reply, v)?,
                     Payload::Cursor(Some(hit)) => {
+                        hold_value(scoped, &reply, &hit.key)?;
+                        hold_value(scoped, &reply, &hit.pkey)?;
                         if let Some(v) = &hit.value {
-                            hold_value(&reply, v)?
+                            hold_value(scoped, &reply, v)?
                         }
                     }
-                    Payload::Key(k) => hold_value(&reply, k)?,
+                    Payload::Key(k) => hold_value(scoped, &reply, k)?,
                     Payload::Keys(keys) => {
                         for k in keys {
-                            hold_value(&reply, k)?
+                            hold_value(scoped, &reply, k)?
                         }
                     }
                     _ => (),
@@ -1669,6 +1698,7 @@ fn put(
     key: Option<Vec<u8>>,
     value: Vec<u8>,
     no_overwrite: bool,
+    scoped: bool,
 ) -> Result<Payload, Fail> {
     let store = store_meta(h, store_id)?;
     let mut value = value;
@@ -1705,6 +1735,7 @@ fn put(
             Key::Number(cur).encode()
         }
     };
+    check_size(scoped, key.len().max(value.len()))?;
     let existing = h.get(store.id, &key).map_err(from_backend)?;
     if no_overwrite && existing.is_some() {
         return Err(Fail::new(
@@ -1712,17 +1743,21 @@ fn put(
             "A record with the given key already exists in the object store.",
         ));
     }
-    // Index keys of the new value, checked for uniqueness BEFORE anything is
-    // written: the put is atomic (WPT idbobjectstore-put-unique-index-
-    // constraint-is-atomic).
+    // The request savepoint restores both the record and old index rows on failure.
+    if existing.is_some() {
+        remove_record(h, &store, &key)?;
+    }
+    let value = Arc::new(value);
+    h.put(store.id, &key, value.clone()).map_err(from_backend)?;
     let parsed = if store.indexes.is_empty() {
         None
     } else {
         Parsed::parse(&value)
     };
-    let mut new_entries: Vec<(IndexId, Vec<u8>)> = Vec::new();
+
     for ix in &store.indexes {
         for ik in index_keys(parsed.as_ref(), ix) {
+            check_size(scoped, ik.len())?;
             if ix.unique {
                 let hi = with_after(&ik);
                 let hits = h
@@ -1732,21 +1767,18 @@ fn put(
                     return Err(Fail::new("ConstraintError", "Unable to add key to index: at least one key does not satisfy the uniqueness requirements."));
                 }
             }
-            new_entries.push((ix.id, entry(&ik, &key)));
+            h.index_add(ix.id, entry(&ik, &key)).map_err(from_backend)?;
         }
-    }
-    if existing.is_some() {
-        remove_record(h, &store, &key)?;
-    }
-    h.put(store.id, &key, Arc::new(value))
-        .map_err(from_backend)?;
-    for (ix, e) in new_entries {
-        h.index_add(ix, e).map_err(from_backend)?;
     }
     Ok(Payload::Key(key))
 }
 
-fn create_index(h: &mut dyn Database, store_id: StoreId, meta: IndexMeta) -> Result<Payload, Fail> {
+fn create_index(
+    h: &mut dyn Database,
+    store_id: StoreId,
+    meta: IndexMeta,
+    scoped: bool,
+) -> Result<Payload, Fail> {
     h.create_index(store_id, meta.clone())
         .map_err(from_backend)?;
     // Populate from the records already there; a uniqueness violation aborts
@@ -1766,6 +1798,7 @@ fn create_index(h: &mut dyn Database, store_id: StoreId, meta: IndexMeta) -> Res
         };
         let parsed = Parsed::parse(&v);
         for ik in index_keys(parsed.as_ref(), &meta) {
+            check_size(scoped, k.len().max(ik.len()))?;
             if meta.unique {
                 let hi = with_after(&ik);
                 let hits = h
@@ -1822,9 +1855,20 @@ fn check_source(h: &dyn Database, source: Source) -> Result<(), Fail> {
     Ok(())
 }
 
-fn hold_value(charge: &Held, bytes: &[u8]) -> Result<(), Fail> {
+fn check_size(scoped: bool, size: usize) -> Result<(), Fail> {
+    if scoped && size > super::VALUE_LIMIT {
+        return Err(from_backend(BackendError::Quota {
+            quota: super::VALUE_LIMIT as u64,
+            requested: size as u64,
+        }));
+    }
+    Ok(())
+}
+
+fn hold_value(scoped: bool, charge: &Held, bytes: &[u8]) -> Result<(), Fail> {
+    check_size(scoped, bytes.len())?;
     if let Some(c) = charge {
-        if bytes.len() > super::VALUE_LIMIT || !c.grow(bytes.len()) {
+        if !c.grow(bytes.len()) {
             return Err(Fail::new(
                 "QuotaExceededError",
                 "The result exceeds the isolate limit.",
@@ -1834,7 +1878,20 @@ fn hold_value(charge: &Held, bytes: &[u8]) -> Result<(), Fail> {
     Ok(())
 }
 
-fn execute(h: &mut dyn Database, op: Op, reply: &Held) -> Result<Payload, Fail> {
+fn execute(h: &mut dyn Database, op: Op, reply: &Held, scoped: bool) -> Result<Payload, Fail> {
+    if scoped {
+        let path_size = |p: &KeyPath| match p {
+            KeyPath::String(s) => s.len() * 2,
+            KeyPath::List(paths) => paths.iter().map(|p| 4 + p.len() * 2).sum(),
+        };
+        let bytes = match &op {
+            Op::CreateStore(m) => m.name.len() * 2 + m.key_path.as_ref().map_or(0, path_size),
+            Op::CreateIndex(_, m) => m.name.len() * 2 + path_size(&m.key_path),
+            Op::RenameStore(_, name) | Op::RenameIndex(_, _, name) => name.len() * 2,
+            _ => 0,
+        };
+        check_size(true, bytes)?;
+    }
     match op {
         Op::CreateStore(meta) => {
             h.create_store(meta).map_err(from_backend)?;
@@ -1848,7 +1905,7 @@ fn execute(h: &mut dyn Database, op: Op, reply: &Held) -> Result<Payload, Fail> 
             h.rename_store(id, name).map_err(from_backend)?;
             Ok(Payload::Undefined)
         }
-        Op::CreateIndex(store, meta) => create_index(h, store, meta),
+        Op::CreateIndex(store, meta) => create_index(h, store, meta, scoped),
         Op::DeleteIndex(store, id) => {
             h.delete_index(store, id).map_err(from_backend)?;
             Ok(Payload::Undefined)
@@ -1862,7 +1919,7 @@ fn execute(h: &mut dyn Database, op: Op, reply: &Held) -> Result<Payload, Fail> 
             key,
             value,
             no_overwrite,
-        } => put(h, store, key, value, no_overwrite),
+        } => put(h, store, key, value, no_overwrite, scoped),
         Op::Get {
             source,
             range,
@@ -1911,7 +1968,7 @@ fn execute(h: &mut dyn Database, op: Op, reply: &Held) -> Result<Payload, Fail> 
             let mut vals = Vec::with_capacity(pks.len());
             for pk in pks {
                 if let Some(v) = h.get(source.store(), &pk).map_err(from_backend)? {
-                    hold_value(reply, &v)?;
+                    hold_value(scoped, reply, &v)?;
                     vals.push(v);
                 }
             }
@@ -2145,6 +2202,7 @@ mod inspection_tests {
         database.begin_write(Durability::Default).unwrap();
         database.put(1, b"pending", Arc::new(vec![99])).unwrap();
         let mut server = Server {
+            scoped: false,
             backend: Box::new(backend),
             dbs: HashMap::new(),
             conns: HashMap::new(),

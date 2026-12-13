@@ -1089,9 +1089,13 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
         // A lookup reads a file: on the blocking pool, never on this thread.
         let planned = if cancel.policy.as_ref().is_some_and(|p| p.cache().is_none()) {
             cache::Planned::off()
-        } else if cancel.policy.is_some()
-            || cache::reads_disk(&hops.method, hop.url.as_str(), &hop.headers, req.cache)
-        {
+        } else if cache::reads_disk(
+            cancel,
+            &hops.method,
+            hop.url.as_str(),
+            &hop.headers,
+            req.cache,
+        ) {
             let (m, mode, c) = (hops.method.clone(), req.cache, cancel.clone());
             let (planned, original) =
                 tokio::task::spawn_blocking(move || (super::plan_hop(&c, &hop, &m, mode), hop))
@@ -1216,7 +1220,7 @@ async fn from_cache(
     if let Some(charge) = &cancel.charge {
         charge
             .resize(entry.body.len())
-            .map_err(|e| network(e.to_string()))?;
+            .map_err(|e| HttpError::new(ErrorKind::OverBudget, e.to_string()))?;
     }
     let body = if entry.coded {
         decode_off_thread(

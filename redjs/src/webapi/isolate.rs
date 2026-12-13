@@ -23,6 +23,10 @@ pub trait ByteBudget: Send + Sync {
     /// `false` when the bytes do not fit; the owner then ends the isolate.
     fn reserve(&self, bytes: usize) -> bool;
     fn release(&self, bytes: usize);
+    /// A recoverable reservation for optional buffering or a fallible storage write.
+    fn try_reserve(&self, bytes: usize) -> bool {
+        self.reserve(bytes)
+    }
 }
 
 /// Bytes held against a budget, given back when dropped.
@@ -49,6 +53,22 @@ impl Charge {
         true
     }
 
+    pub(crate) fn try_resize(&self, size: usize) -> bool {
+        let held = self.bytes.load(Ordering::Acquire);
+        if size <= held {
+            self.shrink(held - size);
+            return true;
+        }
+        if !self.budget.try_reserve(size - held) {
+            return false;
+        }
+        self.bytes.fetch_add(size - held, Ordering::AcqRel);
+        true
+    }
+
+    pub(crate) fn limit(&self, max: usize) {
+        self.shrink(self.bytes.load(Ordering::Acquire).saturating_sub(max));
+    }
     pub(crate) fn shrink(&self, bytes: usize) {
         let taken = self
             .bytes
@@ -414,9 +434,9 @@ mod tests {
 
     #[cfg(feature = "storages")]
     #[test]
-    fn scoped_storage_charges_every_holder_and_releases_on_clear_and_exit() {
+    fn scoped_storage_charges_only_the_writer_and_releases_on_clear_and_exit() {
         use crate::webapi::storage::{install_scoped, StorageArea};
-        let area = Arc::new(StorageArea::new(None));
+        let area = Arc::new(StorageArea::default());
         let budgets = [0, 1].map(|_| {
             Arc::new(Counted {
                 limit: 1 << 20,
@@ -434,14 +454,25 @@ mod tests {
             &b,
             "Object.keys(localStorage).join() === 'x' && localStorage.getItem('x').length===2048",
         );
-        for budget in &budgets {
-            assert!(budget.held.load(Ordering::Acquire) >= 2048);
-        }
+        assert!(budgets[0].held.load(Ordering::Acquire) >= 2048);
+        assert_eq!(budgets[1].held.load(Ordering::Acquire), 0);
+        let full = &budgets[1];
+        assert!(full.reserve(full.limit));
+        ok(&b,"[localStorage,sessionStorage].every(area=>{try{area.setItem('z','value')}catch(e){return e.name==='QuotaExceededError' && area.getItem('z')===null}return false})");
+        ok(&a, "(localStorage.x='b'.repeat(3000),true)");
+        ok(&b, "localStorage.x.length===3000");
+        assert_eq!(full.held.load(Ordering::Acquire), full.limit);
+        full.release(full.limit);
         area.clear();
         for budget in &budgets {
             assert_eq!(budget.held.load(Ordering::Acquire), 0);
         }
         ok(&b, "(sessionStorage.x='tmp',localStorage.x='value',true)");
+        area.close();
+        area.clear();
+        assert!(!area.delete("x"));
+        assert!(area.set("x", "late".into(), 8192).is_err());
+        assert_eq!(area.get("x").as_deref(), Some("value"));
         unsafe {
             crate::agent::destroy(a.raw(), None).unwrap();
         }

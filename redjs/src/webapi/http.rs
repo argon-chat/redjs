@@ -1404,33 +1404,9 @@ fn plan_hop(
     method: &str,
     mode: cache::CacheMode,
 ) -> Result<cache::Planned, HttpError> {
-    if let Some(policy) = &cancel.policy {
-        if policy.cache().is_none() {
-            return Ok(cache::Planned::off());
-        }
-        let host = dial_host(&hop.url)?;
-        let port = hop
-            .url
-            .port_or_known_default()
-            .ok_or_else(|| HttpError::refused("Missing port"))?;
-        let mut addresses = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| HttpError::network(e.to_string()))?;
-        if !addresses.any(|a| hop.address.allows(a.ip())) {
-            return Err(HttpError::network(format!("could not resolve {host}")));
-        }
-        cancel.check()?;
-    }
-    let planned = cache::plan(cancel, method, hop.url.as_str(), &hop.headers, mode);
-    if let Some(charge) = &cancel.charge {
-        if let cache::Action::Serve { entry, .. } | cache::Action::Validate { entry, .. } =
-            &planned.action
-        {
-            charge
-                .resize(entry.body.len())
-                .map_err(|e| HttpError::network(e.to_string()))?;
-        }
-    }
+    cancel.check()?;
+    let mut planned = cache::plan(cancel, method, hop.url.as_str(), &hop.headers, mode);
+    planned.reserve(cancel)?;
     Ok(planned)
 }
 
@@ -1959,7 +1935,7 @@ fn blocking_from_cache(
     if let Some(charge) = &cancel.charge {
         charge
             .resize(entry.body.len())
-            .map_err(|e| HttpError::network(e.to_string()))?;
+            .map_err(|e| HttpError::new(ErrorKind::OverBudget, e.to_string()))?;
     }
     let body = if entry.coded {
         decode_charged(
