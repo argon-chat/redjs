@@ -100,6 +100,7 @@ pub(super) struct TxData {
     pub handles: Vec<StoreId>,
     /// Requests the abort will fire `error` at (the queued half).
     pub aborted_reqs: Vec<ReqId>,
+    pub cursors: usize,
 }
 
 pub(super) struct StoreData {
@@ -197,6 +198,7 @@ pub(super) struct Client {
     pub blocked: HashSet<ReqId>,
     /// An opaque origin (a `data:` worker): `open` throws SecurityError.
     pub opaque: bool,
+    pub opening: HashSet<ReqId>,
 }
 
 // SAFETY: JS handles are opaque and used on the VM thread. The mutex serializes Rust access.
@@ -501,6 +503,14 @@ pub(super) unsafe fn vc_event(g: *mut c_void, ty: &str, old: u64, new: Option<u6
 /// `source`, its op sent at once (the server runs it when the transaction
 /// starts). The request stays protected until its event fired.
 pub(super) unsafe fn place(g: *mut c_void, tx: u64, source: u64, op: Op) -> u64 {
+    if matches!(&op,Op::Put{value,..} if value.len()>super::VALUE_LIMIT)
+        && cl(g).lock().unwrap().inbox.partition() != 0
+    {
+        return crate::webapi::util::throw_type_error(
+            g,
+            "The value exceeds the isolate IndexedDB limit",
+        );
+    }
     let id = super::next_id();
     let req = new_request(g, id, false, source, tx);
     rearm(g, tx, req, id, op);
@@ -524,21 +534,27 @@ pub(super) unsafe fn rearm(g: *mut c_void, tx: u64, req: u64, id: ReqId, op: Op)
         c.reqs.insert(id, req);
         c.inflight += 1;
     }
-    server::send(ToServer::Op {
-        tx: txid,
-        req: id,
-        op,
-    });
+    server::send_for(
+        g,
+        ToServer::Op {
+            tx: txid,
+            req: id,
+            op,
+        },
+    );
 }
 
 /// A schema step of the upgrade (no request: a failure aborts the upgrade).
 pub(super) unsafe fn schema_op(g: *mut c_void, tx: u64, op: Op) {
     let Some(td) = tx_of(g, tx) else { return };
-    server::send(ToServer::Op {
-        tx: td.id,
-        req: 0,
-        op,
-    });
+    server::send_for(
+        g,
+        ToServer::Op {
+            tx: td.id,
+            req: 0,
+            op,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -561,7 +577,7 @@ pub(super) unsafe fn commit(g: *mut c_void, tx: u64) {
     td.commit_sent = true;
     let id = td.id;
     cl(g).lock().unwrap().inflight += 1;
-    server::send(ToServer::Commit { tx: id });
+    server::send_for(g, ToServer::Commit { tx: id });
 }
 
 /// "Abort a transaction" — the synchronous half: the state, `error`, the
@@ -599,7 +615,7 @@ pub(super) unsafe fn abort_tx(g: *mut c_void, tx: u64, err: u64, tell_server: bo
     let inbox = cl(g).lock().unwrap().inbox.clone();
     inbox.push(ToClient::AbortEvents { tx: id });
     if tell_server {
-        server::send(ToServer::Abort { tx: id });
+        server::send_for(g, ToServer::Abort { tx: id });
     }
 }
 
@@ -770,7 +786,9 @@ pub(super) unsafe fn src_drain(g: *mut c_void) -> usize {
     let start = Instant::now();
     let mut n = 0usize;
     while n < cap {
-        let Some(m) = inbox.pop() else { break };
+        let Some((m, _charge)) = inbox.take() else {
+            break;
+        };
         deliver(g, m);
         crate::web::checkpoint(g);
         n += 1;
@@ -834,7 +852,7 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
         } => on_upgrade(g, req, conn, tx, old, meta),
         ToClient::Opened { req, conn, meta } => {
             let Some(open) = take_open(g, req, false) else {
-                server::send(ToServer::Close { conn });
+                server::send_for(g, ToServer::Close { conn });
                 return;
             };
             let db = new_database(g, conn, meta);
@@ -870,7 +888,7 @@ unsafe fn deliver(g: *mut c_void, m: ToClient) {
                     });
                 }
             }
-            server::send(ToServer::VersionChangeDone { conn });
+            server::send_for(g, ToServer::VersionChangeDone { conn });
         }
         ToClient::Deleted { req, old } => {
             let Some(open) = take_open(g, req, false) else {
@@ -944,6 +962,7 @@ unsafe fn take_promise(g: *mut c_void, req: ReqId) -> Option<(u64, u64)> {
 unsafe fn take_open(g: *mut c_void, req: ReqId, _keep: bool) -> Option<u64> {
     let client = cl(g);
     let mut c = client.lock().unwrap();
+    c.opening.remove(&req);
     if !c.blocked.remove(&req) {
         c.inflight = c.inflight.saturating_sub(1);
     }
@@ -984,8 +1003,8 @@ unsafe fn fail_open(g: *mut c_void, open: u64, err: u64) {
 
 unsafe fn on_upgrade(g: *mut c_void, req: ReqId, conn: ConnId, tx: TxId, old: u64, meta: DbMeta) {
     let Some(open) = take_open(g, req, true) else {
-        server::send(ToServer::Abort { tx });
-        server::send(ToServer::Close { conn });
+        server::send_for(g, ToServer::Abort { tx });
+        server::send_for(g, ToServer::Close { conn });
         return;
     };
     let new = meta.version;
@@ -1008,6 +1027,7 @@ unsafe fn on_upgrade(g: *mut c_void, req: ReqId, conn: ConnId, tx: TxId, old: u6
         snapshot: Some(snap),
         handles: Vec::new(),
         aborted_reqs: Vec::new(),
+        cursors: 0,
     };
     let txo = new_transaction(g, data, db);
     bset(g, txo, "openRequest", open);
@@ -1177,7 +1197,7 @@ unsafe fn on_result(g: *mut c_void, req: ReqId, r: Result<Payload, Fail>) {
         // handled; it lives on (canceled), so let it go.
         if let Some(td) = tx_of(g, txo) {
             if td.state != TxState::Finished {
-                server::send(ToServer::ErrorHandled { tx: td.id });
+                server::send_for(g, ToServer::ErrorHandled { tx: td.id });
             }
         }
     }

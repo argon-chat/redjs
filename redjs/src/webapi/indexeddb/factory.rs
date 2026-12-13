@@ -59,22 +59,41 @@ unsafe fn factory_open(g: *mut c_void, cf: *mut c_void) -> u64 {
             "Access to the Indexed Database API is denied in this context.",
         );
     }
+    let full = {
+        let client = cl(g);
+        let c = client.lock().unwrap();
+        c.inbox.partition() != 0
+            && (c.conns.len() + c.opening.len() >= 64 || c.txs.len() + c.opening.len() >= 128)
+    };
+    if full {
+        return fail(
+            g,
+            "QuotaExceededError",
+            F,
+            "open",
+            "Close another database connection or wait for a transaction to finish.",
+        );
+    }
     let id = super::next_id();
     let req = new_request(g, id, true, NULL, NULL);
     protect(g, req);
     let ctx = {
         let client = cl(g);
         let mut c = client.lock().unwrap();
+        c.opening.insert(id);
         c.reqs.insert(id, req);
         c.inflight += 1;
         c.ctx
     };
-    server::send(ToServer::Open {
-        ctx,
-        req: id,
-        name,
-        version,
-    });
+    server::send_for(
+        g,
+        ToServer::Open {
+            ctx,
+            req: id,
+            name,
+            version,
+        },
+    );
     req
 }
 
@@ -108,7 +127,7 @@ unsafe fn factory_delete(g: *mut c_void, cf: *mut c_void) -> u64 {
         c.inflight += 1;
         c.ctx
     };
-    server::send(ToServer::Delete { ctx, req: id, name });
+    server::send_for(g, ToServer::Delete { ctx, req: id, name });
     req
 }
 
@@ -132,7 +151,7 @@ unsafe fn server_promise(
         c.inflight += 1;
         c.ctx
     };
-    server::send(msg(ctx, id));
+    server::send_for(g, msg(ctx, id));
     p
 }
 

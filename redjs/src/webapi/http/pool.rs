@@ -1085,34 +1085,34 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
         if let Some(c) = &cancel.charge {
             c.resize(0).expect("releasing a reservation");
         }
-        let hop = hops.next()?;
+        let mut hop = hops.next()?;
         // A lookup reads a file: on the blocking pool, never on this thread.
-        let planned = if cancel.policy.is_some() {
+        let planned = if cancel.policy.as_ref().is_some_and(|p| p.cache().is_none()) {
             cache::Planned::off()
-        } else if cache::reads_disk(&hops.method, hop.url.as_str(), &hop.headers, req.cache) {
-            let (m, u, h, mode) = (
-                hops.method.clone(),
-                hop.url.to_string(),
-                hop.headers.clone(),
-                req.cache,
-            );
-            tokio::task::spawn_blocking(move || cache::plan(&m, &u, &h, mode))
-                .await
-                .map_err(|e| network(format!("the HTTP cache lookup failed: {e}")))?
+        } else if cancel.policy.is_some()
+            || cache::reads_disk(&hops.method, hop.url.as_str(), &hop.headers, req.cache)
+        {
+            let (m, mode, c) = (hops.method.clone(), req.cache, cancel.clone());
+            let (planned, original) =
+                tokio::task::spawn_blocking(move || (super::plan_hop(&c, &hop, &m, mode), hop))
+                    .await
+                    .map_err(|e| network(format!("the HTTP cache lookup failed: {e}")))?;
+            hop = original;
+            planned?
         } else {
-            cache::plan(&hops.method, hop.url.as_str(), &hop.headers, req.cache)
+            super::plan_hop(cancel, &hop, &hops.method, req.cache)?
         };
         let (action, ctx) = planned.into_parts();
         let (validating, conditional) = match action {
             Action::Fail(e) => return Err(e),
             Action::Serve { entry, revalidate } => {
                 if revalidate {
-                    cache::revalidate_in_background(req, hop.url.as_str());
+                    cache::revalidate_in_background(req, hop.url.as_str(), cancel);
                 }
                 if hops.follow(entry.status, &entry.headers)? {
                     continue;
                 }
-                return from_cache(req, &hops, entry, Outcome::Hit, None).await;
+                return from_cache(cancel, req, &hops, entry, Outcome::Hit, None).await;
             }
             Action::Validate { entry, conditional } => (Some(entry), conditional),
             Action::Network => (None, Vec::new()),
@@ -1147,7 +1147,8 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
                     continue;
                 }
                 let net = (a.proto.name(), a.reused, a.id, a.addr);
-                return from_cache(req, &hops, entry, Outcome::Revalidated, Some(net)).await;
+                return from_cache(cancel, req, &hops, entry, Outcome::Revalidated, Some(net))
+                    .await;
             }
             Settled::Network(outcome) => {
                 if hops.after(&hop, a.status, &a.headers)? {
@@ -1193,6 +1194,7 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
 /// An answer the cache served, or a 304 refreshed (`net`: the connection that
 /// carried the 304).
 async fn from_cache(
+    cancel: &Cancel,
     req: &Request,
     hops: &Hops<'_>,
     entry: super::cache::Entry,
@@ -1211,8 +1213,18 @@ async fn from_cache(
         &entry.headers,
         &entry.body,
     );
+    if let Some(charge) = &cancel.charge {
+        charge
+            .resize(entry.body.len())
+            .map_err(|e| network(e.to_string()))?;
+    }
     let body = if entry.coded {
-        decode_off_thread(header(&entry.headers, "content-encoding"), entry.body, None).await?
+        decode_off_thread(
+            header(&entry.headers, "content-encoding"),
+            entry.body,
+            cancel.charge.clone(),
+        )
+        .await?
     } else {
         entry.body
     };

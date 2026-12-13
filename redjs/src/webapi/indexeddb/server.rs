@@ -326,7 +326,8 @@ pub enum ToClient {
 
 pub struct Inbox {
     ctx: ContextId,
-    q: Mutex<VecDeque<ToClient>>,
+    binding: OnceLock<u64>,
+    q: Mutex<VecDeque<(ToClient, Held)>>,
     len: AtomicUsize,
 }
 
@@ -334,18 +335,41 @@ impl Inbox {
     pub fn new(ctx: ContextId) -> Inbox {
         Inbox {
             ctx,
+            binding: OnceLock::new(),
             q: Mutex::new(VecDeque::new()),
             len: AtomicUsize::new(0),
         }
     }
 
+    pub(super) fn partition(&self) -> u64 {
+        self.binding.get().copied().unwrap_or_default()
+    }
+
     pub(super) fn push(&self, m: ToClient) {
-        self.q.lock().unwrap().push_back(m);
+        self.push_held(m, None)
+    }
+
+    fn push_held(&self, mut m: ToClient, held: Held) {
+        if self.partition() != 0 {
+            if let ToClient::OpenFailed { err, .. }
+            | ToClient::RequestFailed { err, .. }
+            | ToClient::Aborted { err: Some(err), .. }
+            | ToClient::DatabasesFailed { err, .. } = &mut m
+            {
+                if err.name == "UnknownError" {
+                    err.message = "The database operation failed.".into();
+                }
+            }
+        }
+        self.q.lock().unwrap().push_back((m, held));
         self.len.fetch_add(1, Ordering::Release);
         crate::web::wake(self.ctx);
     }
 
     pub fn pop(&self) -> Option<ToClient> {
+        self.take().map(|(m, _)| m)
+    }
+    pub(super) fn take(&self) -> Option<(ToClient, Held)> {
         let m = self.q.lock().unwrap().pop_front();
         if m.is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
@@ -408,31 +432,111 @@ pub fn set_backend_factory(f: BackendFactory) {
     *factory().lock().unwrap() = Some(f);
 }
 
-fn sender() -> &'static Mutex<Option<Sender<ToServer>>> {
-    static S: OnceLock<Mutex<Option<Sender<ToServer>>>> = OnceLock::new();
+type Held = Option<Arc<crate::webapi::isolate::Charge>>;
+enum Work {
+    Message(u64, ToServer, Held),
+    Open(u64, BackendFactory),
+    Measure(u64, Sender<u64>),
+    Clear(u64, Sender<Result<(), String>>),
+    Release(u64, Sender<()>),
+}
+
+/// A private database namespace on the process IndexedDB thread.
+pub struct Partition(u64);
+
+impl Partition {
+    pub fn new(make: BackendFactory) -> Self {
+        let id = super::next_id();
+        dispatch(Work::Open(id, make));
+        Self(id)
+    }
+
+    pub fn usage(&self) -> Result<u64, String> {
+        let (tx, rx) = channel();
+        dispatch(Work::Measure(self.0, tx));
+        rx.recv().map_err(|_| "IndexedDB server unavailable".into())
+    }
+
+    pub fn clear(&self) -> Result<(), String> {
+        let (tx, rx) = channel();
+        dispatch(Work::Clear(self.0, tx));
+        rx.recv().map_err(|_| "IndexedDB server unavailable")?
+    }
+
+    pub(super) fn bind(&self, inbox: &Inbox) {
+        assert!(inbox.binding.set(self.0).is_ok());
+    }
+}
+
+impl Drop for Partition {
+    fn drop(&mut self) {
+        let (tx, rx) = channel();
+        dispatch(Work::Release(self.0, tx));
+        let _ = rx.recv();
+    }
+}
+
+fn sender() -> &'static Mutex<Option<Sender<Work>>> {
+    static S: OnceLock<Mutex<Option<Sender<Work>>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(None))
 }
 
-/// Is the server running (has anything ever touched IndexedDB)?
 pub fn started() -> bool {
     sender().lock().unwrap().is_some()
 }
 
 pub fn send(m: ToServer) {
+    dispatch(Work::Message(0, m, None));
+}
+
+pub(super) fn send_for(g: *mut core::ffi::c_void, m: ToServer) {
+    let inbox = super::client::cl(g).lock().unwrap().inbox.clone();
+    let charge = if let ToServer::Op { op, .. } = &m {
+        let bytes = match op {
+            Op::Put { value, key, .. } => {
+                value.len().saturating_add(key.as_ref().map_or(0, Vec::len))
+            }
+            _ => 0,
+        };
+        let Ok(charge) = crate::webapi::isolate::charged(g, bytes) else {
+            return;
+        };
+        charge
+    } else {
+        None
+    };
+    // Order the last request before ContextGone even when termination races a native call.
+    let live = inboxes().lock().unwrap();
+    if live.contains_key(&inbox.ctx.0) {
+        dispatch(Work::Message(inbox.partition(), m, charge));
+    }
+}
+
+pub(super) fn gone(ctx: ContextId) {
+    let inbox = inboxes().lock().unwrap().remove(&ctx.0);
+    if let Some(inbox) = inbox {
+        if started() {
+            dispatch(Work::Message(
+                inbox.partition(),
+                ToServer::ContextGone { ctx },
+                None,
+            ));
+        }
+    }
+}
+
+fn dispatch(m: Work) {
     let mut s = sender().lock().unwrap();
-    if s.is_none() {
+    let tx = s.get_or_insert_with(|| {
         let (tx, rx) = channel();
-        let make = factory().lock().unwrap().take();
         std::thread::Builder::new()
             .name("redjs-indexeddb".into())
-            // Values nest as deep as the JS stack allows; the parser is
-            // iterative, but the key conversion of a deep array key is not.
             .stack_size(16 << 20)
-            .spawn(move || run(rx, make))
+            .spawn(move || run(rx))
             .expect("spawn the IndexedDB server thread");
-        *s = Some(tx);
-    }
-    let _ = s.as_ref().unwrap().send(m);
+        tx
+    });
+    let _ = tx.send(m);
 }
 
 /// Inspector messages never initialize storage or create a database.
@@ -445,12 +549,13 @@ pub fn send_inspection(
         return Ok(false);
     };
     sender
-        .send(ToServer::Inspect { query, reply })
+        .send(Work::Message(0, ToServer::Inspect { query, reply }, None))
         .map_err(|_| "IndexedDB server is unavailable".to_string())?;
     Ok(true)
 }
 
-fn run(rx: Receiver<ToServer>, make: Option<BackendFactory>) {
+fn app_server() -> Server {
+    let make = factory().lock().unwrap().take();
     let backend: Box<dyn Backend> = match make {
         Some(f) => f(),
         None => match super::host() {
@@ -470,21 +575,65 @@ fn run(rx: Receiver<ToServer>, make: Option<BackendFactory>) {
     if !backend.persistent() {
         super::advise_memory_only(&backend.describe());
     }
-    let mut s = Server {
-        backend,
-        dbs: HashMap::new(),
-        conns: HashMap::new(),
-        txs: HashMap::new(),
-        dirty: Vec::new(),
-    };
-    while let Ok(m) = rx.recv() {
-        if let ToServer::Shutdown { done } = m {
-            s.shutdown();
-            let _ = done.send(());
-            continue;
+    Server::new(backend)
+}
+
+fn run(rx: Receiver<Work>) {
+    let mut servers = HashMap::<u64, Server>::new();
+    while let Ok(work) = rx.recv() {
+        match work {
+            Work::Open(id, make) => {
+                servers.insert(id, Server::new(make()));
+            }
+            Work::Release(id, done) => {
+                if let Some(mut s) = servers.remove(&id) {
+                    s.shutdown();
+                }
+                let _ = done.send(());
+            }
+            Work::Measure(id, reply) => {
+                if let Some(s) = servers.get_mut(&id) {
+                    let _ = reply.send(s.backend.usage());
+                }
+            }
+            Work::Clear(id, reply) => {
+                if let Some(s) = servers.get_mut(&id) {
+                    let _ = reply.send(s.clear());
+                }
+            }
+            Work::Message(_, ToServer::Shutdown { done }, _) => {
+                for s in servers.values_mut() {
+                    s.shutdown()
+                }
+                let _ = done.send(());
+            }
+            Work::Message(id, m, charge) => {
+                if id == 0 && !servers.contains_key(&0) {
+                    match m {
+                        ToServer::ContextGone { .. } => continue,
+                        ToServer::Inspect { reply, .. } => {
+                            let _ = reply.send(Ok(super::inspection::Response::List {
+                                available: false,
+                                backend: String::new(),
+                                databases: Vec::new(),
+                                truncated: false,
+                            }));
+                            continue;
+                        }
+                        _ => (),
+                    }
+                }
+                let s = if id == 0 {
+                    servers.entry(0).or_insert_with(app_server)
+                } else if let Some(s) = servers.get_mut(&id) {
+                    s
+                } else {
+                    continue;
+                };
+                s.handle(m, charge);
+                s.settle();
+            }
         }
-        s.handle(m);
-        s.settle();
     }
 }
 
@@ -558,7 +707,7 @@ struct Tx {
     durability: Durability,
     scope: Vec<StoreId>,
     state: TxState,
-    ops: VecDeque<(ReqId, Op)>,
+    ops: VecDeque<(ReqId, Op, Held)>,
     commit: bool,
     /// Failed requests whose `error` event the client has not handled yet:
     /// the commit waits for them (an uncanceled error aborts, even after an
@@ -576,6 +725,61 @@ struct Server {
 }
 
 impl Server {
+    fn new(backend: Box<dyn Backend>) -> Self {
+        Self {
+            backend,
+            dbs: HashMap::new(),
+            conns: HashMap::new(),
+            txs: HashMap::new(),
+            dirty: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) -> Result<(), String> {
+        for (&conn, c) in &self.conns {
+            let old = self
+                .dbs
+                .get(&c.db)
+                .and_then(|e| e.handle.as_ref())
+                .map_or(0, |h| h.meta().version);
+            deliver(
+                c.ctx,
+                ToClient::VersionChange {
+                    conn,
+                    old,
+                    new: None,
+                },
+            );
+        }
+        self.shutdown();
+        for (conn, c) in self.conns.drain() {
+            deliver(c.ctx, ToClient::ForcedClose { conn });
+        }
+        for (_, mut e) in self.dbs.drain() {
+            if let Some(Active::Waiting { pending, .. }) = e.active {
+                e.queue.push_front(pending);
+            }
+            for pending in e.queue {
+                let ctx = pending.ctx();
+                let req = match pending {
+                    Pending::Open { req, .. } | Pending::Delete { req, .. } => req,
+                };
+                deliver(
+                    ctx,
+                    ToClient::OpenFailed {
+                        req,
+                        err: Fail::new("AbortError", "The partition was cleared."),
+                    },
+                );
+            }
+        }
+        self.dirty.clear();
+        for (name, _) in self.backend.databases().map_err(|e| format!("{e:?}"))? {
+            self.backend.delete(&name).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(())
+    }
+
     fn inspect(
         &mut self,
         query: super::inspection::Query,
@@ -641,7 +845,7 @@ impl Server {
         }
     }
 
-    fn handle(&mut self, m: ToServer) {
+    fn handle(&mut self, m: ToServer, charge: Held) {
         match m {
             ToServer::Inspect { query, reply } => {
                 let result = self.inspect(query);
@@ -714,8 +918,13 @@ impl Server {
                 durability,
             } => {
                 let Some(c) = self.conns.get(&conn) else {
-                    // The connection is gone (its context went away): nothing
-                    // will ever ask about this transaction.
+                    deliver(
+                        ctx,
+                        ToClient::Aborted {
+                            tx,
+                            err: Some(Fail::new("AbortError", "The connection closed.")),
+                        },
+                    );
                     return;
                 };
                 let db = c.db.clone();
@@ -739,7 +948,7 @@ impl Server {
             }
             ToServer::Op { tx, req, op } => {
                 if let Some(t) = self.txs.get_mut(&tx) {
-                    t.ops.push_back((req, op));
+                    t.ops.push_back((req, op, charge));
                     if t.state == TxState::Running {
                         self.run_ops(tx);
                     }
@@ -1152,7 +1361,7 @@ impl Server {
             let Some(tx) = self.txs.get_mut(&t) else {
                 return;
             };
-            let Some((req, op)) = tx.ops.pop_front() else {
+            let Some((req, op, charge)) = tx.ops.pop_front() else {
                 break;
             };
             let (ctx, db) = (tx.ctx, tx.db.clone());
@@ -1163,14 +1372,35 @@ impl Server {
             // Each request is atomic: a failure half-way (a unique index, the
             // quota) undoes its own writes, the key generator included.
             let sp = h.savepoint();
-            let r = execute(h.as_mut(), op);
+            let reply = charge.as_ref().map(|c| c.child());
+            let r = execute(h.as_mut(), op, &reply).and_then(|payload| {
+                match &payload {
+                    Payload::Value(Some(v)) => hold_value(&reply, v)?,
+                    Payload::Cursor(Some(hit)) => {
+                        if let Some(v) = &hit.value {
+                            hold_value(&reply, v)?
+                        }
+                    }
+                    Payload::Key(k) => hold_value(&reply, k)?,
+                    Payload::Keys(keys) => {
+                        for k in keys {
+                            hold_value(&reply, k)?
+                        }
+                    }
+                    _ => (),
+                }
+                Ok(payload)
+            });
             if r.is_err() {
                 h.rollback_to(sp);
             }
             match r {
                 Ok(p) => {
                     if req != 0 {
-                        deliver(ctx, ToClient::Result { req, payload: p });
+                        let inbox = inboxes().lock().unwrap().get(&ctx.0).cloned();
+                        if let Some(inbox) = inbox {
+                            inbox.push_held(ToClient::Result { req, payload: p }, reply);
+                        }
                     }
                 }
                 Err(err) if schema || req == 0 => {
@@ -1592,7 +1822,19 @@ fn check_source(h: &dyn Database, source: Source) -> Result<(), Fail> {
     Ok(())
 }
 
-fn execute(h: &mut dyn Database, op: Op) -> Result<Payload, Fail> {
+fn hold_value(charge: &Held, bytes: &[u8]) -> Result<(), Fail> {
+    if let Some(c) = charge {
+        if bytes.len() > super::VALUE_LIMIT || !c.grow(bytes.len()) {
+            return Err(Fail::new(
+                "QuotaExceededError",
+                "The result exceeds the isolate limit.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn execute(h: &mut dyn Database, op: Op, reply: &Held) -> Result<Payload, Fail> {
     match op {
         Op::CreateStore(meta) => {
             h.create_store(meta).map_err(from_backend)?;
@@ -1669,6 +1911,7 @@ fn execute(h: &mut dyn Database, op: Op) -> Result<Payload, Fail> {
             let mut vals = Vec::with_capacity(pks.len());
             for pk in pks {
                 if let Some(v) = h.get(source.store(), &pk).map_err(from_backend)? {
+                    hold_value(reply, &v)?;
                     vals.push(v);
                 }
             }

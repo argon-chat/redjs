@@ -286,7 +286,7 @@ pub struct Stats {
 /// the files.
 pub fn install(cfg: Config) -> Result<Stats, String> {
     uninstall();
-    let store = Store::open(cfg)?;
+    let store = Store::open(cfg, false)?;
     let stats = store.stats();
     *STORE.write().unwrap() = Some(store);
     Ok(stats)
@@ -309,17 +309,56 @@ pub fn stats() -> Option<Stats> {
     current().map(|s| s.stats())
 }
 
+/// A cache with its own folder, writer and eviction policy.
+pub struct Cache(Arc<Store>);
+
+impl Cache {
+    pub fn open(cfg: Config) -> Result<Arc<Self>, String> {
+        let store = Store::open(cfg, true)?;
+        if !store.writable {
+            return Err("Another process owns this cache".into());
+        }
+        Ok(Arc::new(Self(store)))
+    }
+
+    pub fn usage(&self) -> u64 {
+        self.0.flush();
+        self.0.stats().bytes
+    }
+
+    pub fn clear(&self) -> Result<u64, String> {
+        clear_store(&self.0)
+    }
+    pub fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 /// Deletes every entry. Returns the bytes freed. An instance that does not
 /// own the folder cannot, and says why.
 pub fn clear() -> Result<u64, String> {
     let s = current().ok_or_else(|| String::from("no HTTP cache is installed"))?;
+    clear_store(&s)
+}
+
+fn clear_store(s: &Store) -> Result<u64, String> {
     if !s.writable {
         return Err(String::from(
             "another instance owns the HTTP cache folder; only it can clear it",
         ));
     }
     let (tx, rx) = mpsc::channel();
-    s.send(Job::Clear(tx));
+    {
+        let mut generation = s.generation.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        s.send(Job::Clear(tx));
+    }
     rx.recv_timeout(Duration::from_secs(10))
         .map_err(|_| String::from("the cache writer did not answer"))
 }
@@ -375,6 +414,8 @@ impl Planned {
 
 /// One hop's cache context, carried from [`plan`] to [`settle`].
 pub(crate) struct Ctx {
+    generation: u64,
+    charge: Option<Arc<crate::webapi::isolate::Charge>>,
     store: Arc<Store>,
     key: String,
     hash: Hash,
@@ -436,12 +477,17 @@ pub(crate) fn reads_disk(
 /// Decides one hop. `headers` are the hop's request headers as they will be
 /// sent (the jar's `Cookie` included), `url` its URL. Reads at most one file.
 pub(crate) fn plan(
+    cancel: &super::Cancel,
     method: &str,
     url: &str,
     headers: &[(String, String)],
     mode: CacheMode,
 ) -> Planned {
-    let Some(store) = current() else {
+    let selected = match &cancel.policy {
+        Some(p) => p.cache().map(|cache| cache.0.clone()),
+        None => current(),
+    };
+    let Some(store) = selected else {
         return Planned::off();
     };
     let method = method.to_ascii_uppercase();
@@ -454,7 +500,10 @@ pub(crate) fn plan(
     }
     let unsafe_method = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
     let hash = hash_of(&key);
+    let generation = *store.generation.lock().unwrap();
     let ctx = |store_ok: bool| Ctx {
+        generation,
+        charge: cancel.charge.clone(),
         store: Arc::clone(&store),
         key: key.clone(),
         hash,
@@ -558,8 +607,10 @@ pub(crate) fn settle(
         return Settled::Network(Outcome::Off);
     };
     let store = &ctx.store;
+    let generation = store.generation.lock().unwrap();
+    let current = *generation == ctx.generation;
     if ctx.unsafe_method {
-        if (200..400).contains(&status) {
+        if current && (200..400).contains(&status) {
             store.invalidate(&ctx.key);
             for name in ["location", "content-location"] {
                 let Some(v) = header(headers, name) else {
@@ -583,14 +634,14 @@ pub(crate) fn settle(
             entry.request_time = ctx.request_time;
             entry.response_time = now_secs();
             store.c.revalidated.fetch_add(1, Ordering::Relaxed);
-            if ctx.store_ok {
-                store.put(ctx.hash, &entry);
+            if current && ctx.store_ok {
+                store.put(ctx.hash, &entry, ctx.charge.as_ref());
             }
             return Settled::Refreshed(entry);
         }
     }
     // A 304 here answered the script's own conditional request, not ours.
-    if !ctx.store_ok || !store.writable || status == 304 {
+    if !current || !ctx.store_ok || !store.writable || status == 304 {
         store.c.misses.fetch_add(1, Ordering::Relaxed);
         return Settled::Network(Outcome::Miss);
     }
@@ -612,7 +663,7 @@ pub(crate) fn settle(
                 body: body.to_vec(),
                 ..entry
             };
-            store.put(ctx.hash, &entry);
+            store.put(ctx.hash, &entry, ctx.charge.as_ref());
             store.c.stored.fetch_add(1, Ordering::Relaxed);
             Settled::Network(Outcome::Stored)
         }
@@ -629,15 +680,27 @@ pub(crate) fn settle(
 /// stale-while-revalidate: refreshes `url` off the request's path, once per
 /// URL at a time. The refresh is its own request in mode `no-cache`, with the
 /// original's headers and credentials; nobody waits for it.
-pub(crate) fn revalidate_in_background(req: &Request, url: &str) {
+pub(crate) fn revalidate_in_background(req: &Request, url: &str, parent: &super::Cancel) {
     static INFLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    let Some(key) = key_of(url) else { return };
+    let Some(mut key) = key_of(url) else { return };
+    let cancel = Arc::new(super::Cancel {
+        policy: parent.policy.clone(),
+        charge: parent.charge.as_ref().map(|c| c.child()),
+        ..Default::default()
+    });
+    if let Some(policy) = &cancel.policy {
+        if policy.closed() || policy.start(&cancel).is_err() {
+            return;
+        }
+        key = format!("{:p}/{key}", Arc::as_ptr(policy));
+    }
     if !INFLIGHT
         .lock()
         .unwrap()
         .get_or_insert_with(HashSet::new)
         .insert(key.clone())
     {
+        cancel.finished();
         return;
     }
     let r = Request {
@@ -653,16 +716,19 @@ pub(crate) fn revalidate_in_background(req: &Request, url: &str) {
         cache: CacheMode::NoCache,
     };
     let done_key = key.clone();
+    let running = cancel.clone();
     let started = super::start(
         r,
-        (*super::Cancel::new()).clone(),
+        (*cancel).clone(),
         Box::new(move |_| {
+            running.finished();
             if let Some(set) = INFLIGHT.lock().unwrap().as_mut() {
                 set.remove(&done_key);
             }
         }),
     );
     if started.is_err() {
+        cancel.finished();
         if let Some(set) = INFLIGHT.lock().unwrap().as_mut() {
             set.remove(&key);
         }
@@ -1370,7 +1436,7 @@ struct Counters {
 }
 
 enum Job {
-    Put(Hash, Vec<u8>),
+    Put(Hash, Vec<u8>, Option<Arc<crate::webapi::isolate::Charge>>),
     Remove(Hash),
     Clear(mpsc::Sender<u64>),
     Flush(mpsc::Sender<()>),
@@ -1378,6 +1444,8 @@ enum Job {
 }
 
 pub(crate) struct Store {
+    generation: Mutex<u64>,
+    private: bool,
     dir: PathBuf,
     max_bytes: u64,
     sealer: Option<Arc<dyn Sealer>>,
@@ -1417,7 +1485,7 @@ fn mode_line(sealer: Option<&dyn Sealer>) -> String {
 }
 
 impl Store {
-    fn open(cfg: Config) -> Result<Arc<Store>, String> {
+    fn open(cfg: Config, private: bool) -> Result<Arc<Store>, String> {
         let dir = cfg.dir;
         fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         let lock = take_lock(&dir);
@@ -1458,6 +1526,10 @@ impl Store {
                     continue;
                 };
                 let Ok(md) = ent.metadata() else { continue };
+                if private && writable && md.len() > cfg.max_bytes / 8 {
+                    fs::remove_file(ent.path()).map_err(|e| e.to_string())?;
+                    continue;
+                }
                 let mtime = md
                     .modified()
                     .ok()
@@ -1474,6 +1546,8 @@ impl Store {
         }
         index.dirty = false;
         let store = Arc::new(Store {
+            generation: Mutex::default(),
+            private,
             dir,
             max_bytes: cfg.max_bytes.max(1),
             sealer: cfg.sealer,
@@ -1589,9 +1663,14 @@ impl Store {
         }
     }
 
-    fn put(&self, h: Hash, e: &Entry) {
+    fn put(&self, h: Hash, e: &Entry, budget: Option<&Arc<crate::webapi::isolate::Charge>>) {
         if self.writable {
-            self.send(Job::Put(h, encode_payload(e)));
+            let payload = encode_payload(e);
+            let held = budget.map(|b| b.child());
+            if held.as_ref().is_some_and(|c| !c.grow(payload.len())) {
+                return;
+            }
+            self.send(Job::Put(h, payload, held));
         }
     }
 
@@ -1625,13 +1704,8 @@ impl Store {
         let mut last = Instant::now();
         loop {
             match rx.recv_timeout(INDEX_EVERY) {
-                Ok(Job::Put(h, payload)) => self.write_entry(h, payload),
-                Ok(Job::Remove(h)) => {
-                    let had = self.index.lock().unwrap().drop_entry(&h).is_some();
-                    if had || self.path(h).exists() {
-                        let _ = fs::remove_file(self.path(h));
-                    }
-                }
+                Ok(Job::Put(h, payload, _held)) => self.write_entry(h, payload),
+                Ok(Job::Remove(h)) => self.remove_entry(h),
                 Ok(Job::Clear(ack)) => {
                     let freed = {
                         let mut ix = self.index.lock().unwrap();
@@ -1665,6 +1739,11 @@ impl Store {
         }
     }
 
+    fn remove_entry(&self, h: Hash) {
+        self.index.lock().unwrap().drop_entry(&h);
+        let _ = fs::remove_file(self.path(h));
+    }
+
     fn write_entry(&self, h: Hash, payload: Vec<u8>) {
         let bytes = match encode_file(payload, self.sealer.as_deref()) {
             Ok(b) => b,
@@ -1674,6 +1753,10 @@ impl Store {
                 return;
             }
         };
+        if self.private && bytes.len() as u64 > self.max_bytes / 8 {
+            self.remove_entry(h);
+            return;
+        }
         let path = self.path(h);
         if let Err(e) = write_atomic(&path, &bytes) {
             self.c.errors.fetch_add(1, Ordering::Relaxed);
