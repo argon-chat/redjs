@@ -1423,6 +1423,7 @@ pub(crate) fn connect(
     cancel: &Cancel,
     address: AddressPolicy,
 ) -> Result<Stream, HttpError> {
+    let started = std::time::Instant::now();
     let host = dial_host(u)?;
     let port = u
         .port_or_known_default()
@@ -1475,7 +1476,12 @@ pub(crate) fn connect(
         return Ok(Stream::Plain(polled));
     }
     trust
-        .connect(&host, polled, cancel, connect_timeout)
+        .connect(
+            &host,
+            polled,
+            cancel,
+            connect_timeout.saturating_sub(started.elapsed()),
+        )
         .map(|s| Stream::Tls(Box::new(s)))
 }
 

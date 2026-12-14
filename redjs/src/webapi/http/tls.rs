@@ -6,8 +6,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
+
+const DIAGNOSTIC_LIMIT: Duration = Duration::from_millis(500);
 
 type DigestBytes = [u8; 32];
 type Set = Arc<Vec<DigestBytes>>;
@@ -191,7 +193,6 @@ impl Trust {
                         }
                     }
                 }
-                cancel.check()?;
                 Err(HttpError::network(format!(
                     "TLS handshake with {host} failed: {e}"
                 )))
@@ -204,10 +205,11 @@ impl Trust {
         &self,
         host: &str,
         stream: tokio::net::TcpStream,
-        addr: SocketAddr,
+        diagnostic: &mut Option<SocketAddr>,
         cancel: &Cancel,
     ) -> Result<tokio_native_tls::TlsStream<tokio::net::TcpStream>, HttpError> {
         let tls = tokio_native_tls::TlsConnector::from(connector(self.pinned(), true)?);
+        let peer = stream.peer_addr().ok();
         match tls.connect(host, stream).await {
             Ok(tls) => {
                 self.verify(cancel, || tls.get_ref().peer_certificate())?;
@@ -215,9 +217,7 @@ impl Trust {
             }
             Err(e) => {
                 if !self.pinned() {
-                    if let Some(d) = inspect_async(host, addr).await {
-                        self.refused(cancel, &d);
-                    }
+                    *diagnostic = peer;
                 }
                 Err(HttpError::network(format!(
                     "TLS handshake with {host} failed: {e}"
@@ -250,26 +250,42 @@ fn presented(leaf: Result<Option<Certificate>, native_tls::Error>) -> Option<Dig
 // native-tls drops the peer on verification failure. A diagnostic handshake to the
 // same socket address can only return a digest, never a stream or application data.
 fn inspect(host: &str, addr: SocketAddr, cancel: &Cancel, budget: Duration) -> Option<DigestBytes> {
-    let budget = budget.min(Duration::from_secs(3));
+    let budget = budget.min(DIAGNOSTIC_LIMIT);
+    if budget.is_zero() || cancel.is_aborted() {
+        return None;
+    }
+    let end = Instant::now() + budget;
     let tcp = TcpStream::connect_timeout(&addr, budget).ok()?;
     cancel.arm(&tcp).ok()?;
-    let s = Polled::new(tcp, cancel.clone(), Wait::Block { budget }).ok()?;
+    let s = Polled::new(tcp, cancel.clone(), Wait::Until(end)).ok()?;
     let tls = connector(true, false).ok()?.connect(host, s).ok()?;
     presented(tls.peer_certificate())
 }
 #[cfg(feature = "net-h2")]
-async fn inspect_async(host: &str, addr: SocketAddr) -> Option<DigestBytes> {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
-        let tls = tokio_native_tls::TlsConnector::from(connector(true, true).ok()?)
-            .connect(host, tcp)
-            .await
-            .ok()?;
-        presented(tls.get_ref().peer_certificate())
-    })
-    .await
-    .ok()
-    .flatten()
+impl Trust {
+    pub(super) async fn inspect_async(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+        cancel: &Cancel,
+        remaining: Duration,
+    ) {
+        if remaining.is_zero() || cancel.is_aborted() {
+            return;
+        }
+        let probe = tokio::time::timeout(remaining.min(DIAGNOSTIC_LIMIT), async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+            let tls = tokio_native_tls::TlsConnector::from(connector(true, true).ok()?)
+                .connect(host, tcp)
+                .await
+                .ok()?;
+            presented(tls.get_ref().peer_certificate())
+        });
+        tokio::select! {
+            result = probe => if let Ok(Some(d)) = result { self.refused(cancel, &d); },
+            _ = cancel.aborted() => {}
+        }
+    }
 }
 
 impl Cancel {
@@ -303,6 +319,50 @@ mod tests {
             cache: CacheMode::NoStore,
         }
     }
+    #[test]
+    fn certificate_pins_stalled_diagnostic_is_bounded_and_keeps_the_failure() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            time::Instant,
+        };
+        for request in [send_blocking, super::super::send] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let service = std::thread::spawn(move || {
+                let (mut first, _) = listener.accept().unwrap();
+                let mut hello = [0u8; 4096];
+                first.read_exact(&mut hello[..1]).unwrap();
+                first.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap();
+                drop(first);
+                let (mut second, _) = listener.accept().unwrap();
+                second
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let n = second.read(&mut hello).unwrap();
+                assert!(n > 0);
+                assert_eq!(hello[0], 22);
+                let mut rest = Vec::new();
+                let _ = second.read_to_end(&mut rest);
+            });
+            let cancel = Cancel::default();
+            let start = Instant::now();
+            let result = request(&get(&format!("https://{addr}")), &cancel);
+            let elapsed = start.elapsed();
+            eprintln!("diagnostic {elapsed:?}");
+            assert!(matches!(
+                result,
+                Err(HttpError {
+                    kind: super::super::ErrorKind::Network,
+                    ..
+                })
+            ));
+            assert!(cancel.state.certificate.get().is_none());
+            assert!(elapsed < Duration::from_secs(2));
+            service.join().unwrap();
+        }
+    }
+
     #[test]
     fn certificate_pins_check_the_blocking_stream_before_a_request() {
         let (port, st) = spawn_server(true);

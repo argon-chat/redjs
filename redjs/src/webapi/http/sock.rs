@@ -38,9 +38,12 @@ use super::{Cancel, POLL};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
     /// Wait for progress; give up only on abort or after `budget` of silence.
-    Block { budget: Duration },
+    Block {
+        budget: Duration,
+    },
     /// Wait at most this long, then report `WouldBlock`.
     Slice(Duration),
+    Until(Instant),
 }
 
 pub(crate) struct Polled {
@@ -93,6 +96,9 @@ impl Polled {
     ) -> io::Result<usize> {
         let started = Instant::now();
         loop {
+            if matches!(self.wait, Wait::Until(end) if Instant::now() >= end) {
+                return Err(stalled_error());
+            }
             match op(&mut self.tcp) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -123,6 +129,17 @@ impl Polled {
                         }
                         Err(e) => return Err(e),
                     }
+                }
+                Wait::Until(end) => {
+                    if self.cancel.is_aborted() {
+                        return Err(aborted_error());
+                    }
+                    wait_ready(
+                        &self.tcp,
+                        write,
+                        end.saturating_duration_since(Instant::now())
+                            .min(Self::slice()),
+                    )?;
                 }
                 Wait::Block { budget } => {
                     if self.cancel.is_aborted() {
