@@ -27,6 +27,10 @@ pub trait ByteBudget: Send + Sync {
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reserve(bytes)
     }
+    /// Whether this isolate can still access scoped storage.
+    fn storage_active(&self) -> bool {
+        true
+    }
 }
 
 /// Bytes held against a budget, given back when dropped.
@@ -36,6 +40,11 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
+    #[cfg(feature = "storages")]
+    pub(crate) fn storage_active(&self) -> bool {
+        self.budget.storage_active()
+    }
+
     pub(crate) fn child(&self) -> Arc<Self> {
         Arc::new(Self {
             budget: self.budget.clone(),
@@ -399,6 +408,7 @@ mod tests {
 
     #[derive(Default)]
     struct Counted {
+        stopped: std::sync::atomic::AtomicBool,
         limit: usize,
         held: AtomicUsize,
     }
@@ -413,6 +423,9 @@ mod tests {
         }
         fn release(&self, bytes: usize) {
             self.held.fetch_sub(bytes, Ordering::AcqRel);
+        }
+        fn storage_active(&self) -> bool {
+            !self.stopped.load(Ordering::Acquire)
         }
     }
 
@@ -468,6 +481,17 @@ mod tests {
             assert_eq!(budget.held.load(Ordering::Acquire), 0);
         }
         ok(&b, "(sessionStorage.x='tmp',localStorage.x='value',true)");
+        full.stopped.store(true, Ordering::Release);
+        for js in [
+            "localStorage.x",
+            "sessionStorage.getItem('x')",
+            "localStorage.setItem('x','late')",
+            "localStorage.clear()",
+            "Object.keys(localStorage)",
+        ] {
+            assert!(b.eval(js).is_err(), "{js}");
+        }
+        ok(&a, "localStorage.x==='value'");
         area.close();
         assert!(area.clear().is_err());
         assert!(area.delete("x").is_err());

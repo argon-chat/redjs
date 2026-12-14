@@ -137,7 +137,7 @@ struct Scheduler {
 
 /// Schedules a native task on this context's pump (spec-async operations of
 /// the native web API: Image.src loading etc). Runs on the pump thread.
-pub(crate) fn schedule_native(g: *mut c_void, delay_ms: f64, task: NativeTask) {
+pub fn schedule_native(g: *mut c_void, delay_ms: f64, task: NativeTask) {
     let deadline = now_ms() + delay_ms.max(0.0);
     let mut reg = registry().lock().unwrap();
     reg.entry(g as usize)

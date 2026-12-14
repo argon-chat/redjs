@@ -576,6 +576,14 @@ unsafe fn this_area(g: *mut c_void, cf: *mut c_void) -> Option<(bool, usize, Arc
 macro_rules! this_storage {
     ($g:expr, $cf:expr, $member:literal) => {
         match this_area($g, $cf) {
+            Some((local, _, ref classes))
+                if classes
+                    .binding(local)
+                    .and_then(|b| b.charge.as_ref())
+                    .is_some_and(|c| !c.storage_active()) =>
+            {
+                return throw_type_error($g, "The isolate has closed");
+            }
             Some(pair) => pair,
             None => {
                 return throw_type_error(

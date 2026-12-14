@@ -78,7 +78,6 @@ unsafe fn slots_of(g: *mut c_void, obj: u64) -> u64 {
 
 #[crate::host_fn]
 unsafe fn js_atob(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let _check = check_termination_on_return(g);
     let input = read_string(g, cf_arg(cf, 0)).unwrap_or_default();
     let cleaned: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     match fsutil::b64_decode(&cleaned) {
