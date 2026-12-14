@@ -1,7 +1,8 @@
 use super::*;
 use crate::api::{Context, Error, Value};
 use crate::webapi::testing::{self, private_bytes};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,97 @@ fn bare_cycle() {
     );
     unsafe { destroy(g, None).unwrap() };
     assert!(finalized.load(Ordering::SeqCst), "the heap was torn down");
+}
+
+unsafe extern "C" fn count_release(_: *mut c_void, released: *mut c_void) {
+    unsafe { &*(released as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn a_lease_stays_put_until_revoked_and_then_every_view_is_empty() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let mut memory = vec![0u8; 4096];
+        let released = Box::leak(Box::new(AtomicUsize::new(0)));
+        let ctx = released as *const AtomicUsize as *mut c_void;
+        let lease = unsafe {
+            c.arraybuffer_lease(memory.as_mut_ptr().cast(), memory.len(), count_release, ctx)
+        }
+        .unwrap();
+        c.global_set("b", lease).unwrap();
+        let seen = testing::s(
+            &c,
+            "globalThis.v = new Uint8Array(b); globalThis.d = new DataView(b); \
+             globalThis.s = v.subarray(16, 32); v[0] = 7; s[0] = 9; \
+             const copy = b.transfer(); new Uint8Array(copy)[1] = 5; \
+             const listed = (() => { try { structuredClone(b, { transfer: [b] }); return 'moved' } catch (e) { return e.name } })(); \
+             [copy.byteLength, new Uint8Array(copy)[0], listed, structuredClone(b).byteLength, b.byteLength].join()",
+        );
+        assert_eq!(seen, "4096,7,DataCloneError,4096,4096");
+        assert_eq!(
+            (memory[0], memory[1], memory[16]),
+            (7, 0, 9),
+            "the host's own bytes, which transfer() copied"
+        );
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        c.arraybuffer_revoke(lease).unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        let after = testing::s(
+            &c,
+            "const dv = (() => { try { return d.getUint8(0) } catch (e) { return e.name } })(); \
+             [b.byteLength, v.byteLength, v.length, s.length, v[0], dv].join()",
+        );
+        assert_eq!(after, "0,0,0,0,,TypeError");
+        c.arraybuffer_revoke(lease).unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 1, "released once");
+        let plain = c.eval("new ArrayBuffer(8)").unwrap();
+        assert!(c.arraybuffer_revoke(plain).is_err(), "only a lease is revoked");
+        assert_eq!(testing::s(&c, "String(v[0] = 1)"), "1");
+        assert_eq!(memory[0], 7, "a revoked lease no longer writes");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_collected_lease_is_released_and_counts_toward_no_heap_limit() {
+    on_thread(|| {
+        const SIZE: usize = 64 << 20;
+        let c = Context::new();
+        let g = c.raw();
+        let mut memory = vec![0u8; SIZE];
+        let released = Box::leak(Box::new(AtomicUsize::new(0)));
+        let ctx = released as *const AtomicUsize as *mut c_void;
+        const LEASES: usize = 16;
+        unsafe {
+            let handle = prepare(g);
+            assert!(set_heap_limit(g, 16 << 20));
+            for _ in 0..LEASES {
+                let lease = c
+                    .arraybuffer_lease(memory.as_mut_ptr().cast(), SIZE, count_release, ctx)
+                    .unwrap();
+                c.global_set("held", lease).unwrap();
+                let _ = c.eval("(globalThis.views ??= []).push(new Uint8Array(held).fill(1)); 0");
+            }
+            c.gc();
+            assert!(!exceeded_heap_limit(g), "a lease is the host's memory");
+            assert!(c.heap_usage().extra_memory < SIZE as u64);
+            let _ = c.eval("globalThis.held = undefined; globalThis.views = undefined; 0");
+            c.gc();
+            assert!(
+                released.load(Ordering::SeqCst) >= LEASES - 2,
+                "collected leases are released"
+            );
+            let _ = c.eval("globalThis.own = new ArrayBuffer(32 << 20); 0");
+            c.gc();
+            assert!(exceeded_heap_limit(g), "the VM's own buffers still count");
+            destroy(g, Some(&handle)).unwrap();
+        }
+        assert_eq!(released.load(Ordering::SeqCst), LEASES);
+        drop(memory);
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]

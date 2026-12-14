@@ -438,6 +438,33 @@ struct RjsGcStats {
 
 namespace {
 
+// Bytes of live leases (rjs_arraybuffer_lease) by VM identifier. The host owns that memory, so it
+// is left out of the heap limit and of rjs_heap_usage.
+std::mutex& leaseLock()
+{
+    static std::mutex* lock = new std::mutex;
+    return *lock;
+}
+
+std::unordered_map<uint64_t, uint64_t>& leases()
+{
+    static auto* leases = new std::unordered_map<uint64_t, uint64_t>;
+    return *leases;
+}
+
+uint64_t leasedBytes(uint64_t vm)
+{
+    std::lock_guard guard(leaseLock());
+    auto found = leases().find(vm);
+    return found == leases().end() ? 0 : found->second;
+}
+
+size_t withoutLeases(size_t bytes, uint64_t vm)
+{
+    uint64_t leased = leasedBytes(vm);
+    return bytes > leased ? bytes - static_cast<size_t>(leased) : 0;
+}
+
 // JSC may run a collection's begin and end phases on its collector thread, so
 // every field is atomic. One collection runs at a time.
 class RjsGcObserver final : public HeapObserver {
@@ -458,7 +485,8 @@ public:
         m_lastMs.store(ms, std::memory_order_relaxed);
         (eden ? m_edenCount : m_fullCount).fetch_add(1, std::memory_order_release);
         auto limit = m_limit.load(std::memory_order_acquire);
-        if (limit && m_vm.heap.sizeAfterLastCollection() > limit && !m_exceeded.exchange(true, std::memory_order_acq_rel))
+        if (limit && withoutLeases(m_vm.heap.sizeAfterLastCollection(), m_vm.identifier().toUInt64()) > limit
+            && !m_exceeded.exchange(true, std::memory_order_acq_rel))
             m_vm.notifyNeedTermination();
     }
 
@@ -599,11 +627,12 @@ extern "C" void rjs_heap_usage(void* g, RjsHeapUsage* out)
         auto found = observers.find(vm.identifier().toUInt64());
         marked = found != observers.end() ? found->second->marked(vm.heap) : RjsGcObserver::markedNow(vm.heap);
     }
-    size_t extra = vm.heap.extraMemorySize();
+    uint64_t id = vm.identifier().toUInt64();
+    size_t extra = withoutLeases(vm.heap.extraMemorySize(), id);
     out->size = marked.first + extra;
     out->capacity = vm.heap.capacity();
     out->extraMemory = extra;
-    out->arrayBuffers = vm.heap.arrayBufferSize();
+    out->arrayBuffers = withoutLeases(vm.heap.arrayBufferSize(), id);
     out->objectCount = marked.second;
     out->protectedObjectCount = vm.heap.protectedObjectCount();
 }
@@ -1727,6 +1756,59 @@ extern "C" int32_t rjs_arraybuffer_detach(void* g, uint64_t v)
     if (!jsBuf || !jsBuf->impl() || !jsBuf->impl()->isDetachable())
         return RJS_BAD_ARG;
     jsBuf->impl()->detach(vm);
+    return RJS_OK;
+}
+
+// An ArrayBuffer over host memory that script can neither detach nor move: transfer() throws and a
+// transfer list refuses it, where an unpinned external buffer would hand its bytes to a new one.
+// `release(bytes, ctx)` runs once, when rjs_arraybuffer_revoke detaches it or it is collected.
+extern "C" int32_t rjs_arraybuffer_lease(void* g, void* bytes, uint64_t length, void (*release)(void*, void*), void* ctx, uint64_t* out)
+{
+    auto* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    if (!bytes || !release)
+        return RJS_BAD_ARG;
+    uint64_t id = vm.identifier().toUInt64();
+    {
+        std::lock_guard guard(leaseLock());
+        leases()[id] += length;
+    }
+    auto destructor = createSharedTask<void(void*)>([release, ctx, id, length](void* data) {
+        {
+            std::lock_guard guard(leaseLock());
+            auto found = leases().find(id);
+            if (found != leases().end() && (found->second -= std::min(found->second, length)) == 0)
+                leases().erase(found);
+        }
+        release(data, ctx);
+    });
+    auto buffer = ArrayBuffer::createFromBytes(std::span { static_cast<const uint8_t*>(bytes), static_cast<size_t>(length) }, WTF::move(destructor));
+    buffer->pin();
+    *out = JSValue::encode(JSArrayBuffer::create(vm, global->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer)));
+    return RJS_OK;
+}
+
+// Ends a lease: every view of it reads as empty from now on, and its release runs. Refused while
+// something else still pins it.
+extern "C" int32_t rjs_arraybuffer_revoke(void* g, uint64_t v)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    auto* jsBuf = dynamicDowncast<JSArrayBuffer>(JSValue::decode(v));
+    ArrayBuffer* impl = jsBuf ? jsBuf->impl() : nullptr;
+    if (!impl || impl->isShared() || impl->isWasmMemory())
+        return RJS_BAD_ARG;
+    if (impl->isDetached())
+        return RJS_OK;
+    if (impl->isDetachable())
+        return RJS_BAD_ARG;
+    impl->unpin();
+    if (!impl->isDetachable()) {
+        impl->pin();
+        return RJS_BAD_ARG;
+    }
+    impl->detach(vm);
     return RJS_OK;
 }
 

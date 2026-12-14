@@ -497,6 +497,15 @@ extern "C" {
     pub fn rjs_typedarray_info(g: *mut c_void, v: u64, out: *mut RjsTaInfo) -> i32;
     pub fn rjs_arraybuffer_info(g: *mut c_void, v: u64, out: *mut RjsAbInfo) -> i32;
     pub fn rjs_arraybuffer_detach(g: *mut c_void, v: u64) -> i32;
+    pub fn rjs_arraybuffer_lease(
+        g: *mut c_void,
+        bytes: *mut c_void,
+        length: u64,
+        release: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ctx: *mut c_void,
+        out: *mut u64,
+    ) -> i32;
+    pub fn rjs_arraybuffer_revoke(g: *mut c_void, v: u64) -> i32;
 
     pub fn rjs_async_iterator_prototype(g: *mut c_void) -> u64;
     pub fn rjs_promise_pending(g: *mut c_void) -> u64;

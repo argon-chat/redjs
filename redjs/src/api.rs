@@ -538,6 +538,31 @@ impl Context {
         check(status, 0).map(|_| ())
     }
 
+    /// An ArrayBuffer over host memory that script cannot detach or move (`transfer()` throws, a
+    /// transfer list refuses it) and whose bytes count toward no heap limit. `release(bytes, ctx)`
+    /// runs once: on [`Context::arraybuffer_revoke`] or when the buffer is collected.
+    ///
+    /// # Safety
+    /// `bytes..bytes+len` must stay valid until `release` runs.
+    pub unsafe fn arraybuffer_lease(
+        &self,
+        bytes: *mut c_void,
+        len: usize,
+        release: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ctx: *mut c_void,
+    ) -> Result<Value> {
+        let mut out = 0u64;
+        let status = glue::rjs_arraybuffer_lease(self.g, bytes, len as u64, release, ctx, &mut out);
+        check(status, out)
+    }
+
+    /// Detaches a buffer from [`Context::arraybuffer_lease`], every view of it with it. Refused
+    /// while the engine holds it pinned for something else.
+    pub fn arraybuffer_revoke(&self, v: Value) -> Result<()> {
+        let status = unsafe { glue::rjs_arraybuffer_revoke(self.g, v.0) };
+        check(status, 0).map(|_| ())
+    }
+
     pub fn typedarray(&self, kind: TaKind, len: usize) -> Result<Value> {
         let mut out = 0u64;
         let status = unsafe { ffi::redjs_typedarray_create(self.g, kind as u32, len, &mut out) };
