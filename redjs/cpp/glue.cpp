@@ -1785,7 +1785,8 @@ extern "C" int32_t rjs_arraybuffer_lease(void* g, void* bytes, uint64_t length, 
     });
     auto buffer = ArrayBuffer::createFromBytes(std::span { static_cast<const uint8_t*>(bytes), static_cast<size_t>(length) }, WTF::move(destructor));
     buffer->pin();
-    *out = JSValue::encode(JSArrayBuffer::create(vm, global->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer)));
+    // Reported as already allocated, so a lease never schedules a collection of the VM's own heap.
+    *out = JSValue::encode(JSArrayBuffer::create(vm, global->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer), static_cast<size_t>(length)));
     return RJS_OK;
 }
 

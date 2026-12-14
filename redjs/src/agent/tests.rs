@@ -194,6 +194,44 @@ fn a_collected_lease_is_released_and_counts_toward_no_heap_limit() {
 }
 
 #[test]
+fn leases_schedule_no_collections() {
+    on_thread(|| {
+        const SIZE: usize = 8 << 20;
+        let c = Context::new();
+        let mut memory = vec![0u8; SIZE];
+        let released = Box::leak(Box::new(AtomicUsize::new(0)));
+        let ctx = released as *const AtomicUsize as *mut c_void;
+        let collections = |c: &Context| {
+            let s = c.gc_stats();
+            s.eden_collections + s.full_collections
+        };
+        c.gc();
+        let before = collections(&c);
+        for _ in 0..200 {
+            let lease = unsafe {
+                c.arraybuffer_lease(memory.as_mut_ptr().cast(), SIZE, count_release, ctx)
+            }
+            .unwrap();
+            c.global_set("held", lease).unwrap();
+            c.arraybuffer_revoke(lease).unwrap();
+        }
+        let leased = collections(&c) - before;
+        c.eval("globalThis.held = undefined").unwrap();
+        c.gc();
+        let before = collections(&c);
+        c.eval("for (let k = 0; k < 200; k++) globalThis.held = new ArrayBuffer(8 << 20); 0")
+            .unwrap();
+        let owned = collections(&c) - before;
+        assert_eq!(leased, 0, "1.6 GB of leases ran {leased} collections");
+        assert!(owned > 0, "the same bytes of the VM's own buffers do");
+        assert_eq!(released.load(Ordering::SeqCst), 200);
+        drop(memory);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn a_collection_over_the_agent_heap_limit_terminates_only_its_vm() {
     let main = Context::new();
     on_thread(|| {
