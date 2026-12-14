@@ -75,7 +75,7 @@ pub fn realm(
     host: &Context,
     loader: Rc<dyn ModuleLoader>,
     options: crate::realm::Options,
-) -> Result<Context, &'static str> {
+) -> Result<crate::realm::RealmContext, &'static str> {
     if !source_available() {
         return Err("This host has no interpreter for module source");
     }

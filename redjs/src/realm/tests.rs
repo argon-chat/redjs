@@ -31,7 +31,7 @@ fn host() -> Context {
 }
 
 struct Guest {
-    context: Context,
+    context: RealmContext,
     timed_out: Rc<Cell<u32>>,
 }
 
@@ -55,13 +55,15 @@ fn guest(host: &Context, task_ms: Option<u64>) -> Guest {
         close: noop,
         on_error: Some(reported),
     };
-    unsafe { install_isolate(context.raw(), &spec).unwrap() };
+    context
+        .turn(|c| unsafe { install_isolate(c.raw(), &spec).unwrap() })
+        .unwrap();
     Guest { context, timed_out }
 }
 
 impl Guest {
     fn run(&self, src: &str) -> Option<Value> {
-        unsafe { turn(self.context.raw(), || self.context.eval(src).ok()) }.flatten()
+        self.context.turn(|c| c.eval(src).ok()).flatten()
     }
     fn number(&self, src: &str) -> Option<f64> {
         self.run(src).and_then(|v| v.as_number())
@@ -98,6 +100,124 @@ fn host_runs(host: &Context) {
 }
 
 #[test]
+fn nested_turns_share_only_their_own_realm() {
+    let host = host();
+    let a = guest(&host, Some(1000));
+    let b = guest(&host, Some(1000));
+    a.context
+        .turn(|_| {
+            assert_eq!(a.number("40 + 2"), Some(42.0));
+            assert!(b.context.turn(|_| panic!("sibling turn ran")).is_none());
+        })
+        .unwrap();
+    assert_eq!(b.number("21 * 2"), Some(42.0));
+    assert_eq!(a.timed_out.get() + b.timed_out.get(), 0);
+    host_runs(&host);
+}
+
+#[test]
+fn unwind_disarms_the_deadline_and_completes_a_pending_close() {
+    let host = host();
+    let realm = guest(&host, Some(1000));
+    let g = realm.context.raw();
+    for closing in [false, true] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm.context.turn(|_| {
+                if closing {
+                    unsafe { close(g) };
+                }
+                panic!("task failed");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(!in_turn(g));
+        assert_eq!(is_realm(g), !closing);
+        assert_eq!(realm.number("42"), (!closing).then_some(42.0));
+        host_runs(&host);
+    }
+}
+
+#[test]
+fn deadline_expiry_stops_dispatch_before_returning_to_the_host() {
+    let host = host();
+    let realm = guest(&host, Some(100));
+    let out = realm.context.turn(|c| {
+        assert!(c.eval("for (;;) {}").is_err());
+        unsafe { renew(c.raw()) };
+        assert!(crate::web::closed(c.raw()));
+        assert!(realm.context.turn(|_| panic!("ran after expiry")).is_none());
+        assert_eq!(realm.timed_out.get(), 0);
+    });
+    assert!(out.is_none());
+    assert_eq!(realm.timed_out.get(), 1);
+    host_runs(&host);
+}
+
+#[test]
+fn interrupted_cached_module_reports_the_termination_instead_of_a_promise() {
+    let host = host();
+    let source = "export const x = 1; for (;;) {}";
+    let url = "app://redjs/realm-timeout.js";
+    let cache = host.compile_module_bytecode(source, url).unwrap();
+    let realm = guest(&host, Some(100));
+    let interrupted = Cell::new(false);
+    let out = realm.context.turn(|c| {
+        let Err(crate::api::Error::Exception(value)) = c.eval_module(source, url, Some(&cache))
+        else {
+            panic!("expected a termination exception");
+        };
+        interrupted.set(unsafe { glue::rjs_is_termination(c.raw(), value.0) } != 0);
+    });
+    assert!(interrupted.get());
+    assert!(out.is_none());
+    assert_eq!(realm.timed_out.get(), 1);
+    host_runs(&host);
+}
+
+#[test]
+fn a_replacement_host_does_not_inherit_the_previous_realms() {
+    let host = host();
+    let realm = guest(&host, None);
+    realm.run("globalThis.called = 0; setTimeout(() => called++, 0)");
+    assert_eq!(realms_of(host.raw()), vec![realm.context.id()]);
+    let previous = host.id();
+    assert_ne!(unsafe { crate::context::register(host.raw()) }, previous);
+    assert!(realms_of(host.raw()).is_empty());
+    assert!(next_work_ms(host.raw()).is_none());
+    pump(&host);
+    assert_eq!(realm.number("called"), Some(0.0));
+}
+
+#[test]
+fn closing_dispatch_skips_the_tail_of_a_frame_or_idle_batch() {
+    let host = host();
+    for api in ["requestAnimationFrame", "requestIdleCallback"] {
+        let realm = guest(&host, Some(1000));
+        let calls = Rc::new(Cell::new(0));
+        let counter = calls.clone();
+        realm
+            .context
+            .turn(|c| {
+                assert_eq!(unsafe { crate::web::install_scheduler(c.raw(), false) }, 0);
+                let callback = c
+                    .function("stopTasks", 0, move |g, _| {
+                        counter.set(counter.get() + 1);
+                        unsafe { close_to_tasks(g) };
+                        UNDEF
+                    })
+                    .unwrap();
+                c.global_set("stopTasks", callback).unwrap();
+                c.eval(&format!("{api}(stopTasks); {api}(stopTasks)"))
+                    .unwrap();
+                unsafe { crate::web::pump_realm(c.raw()) };
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1, "{api}");
+    }
+    host_runs(&host);
+}
+
+#[test]
 fn each_side_drains_only_its_own_microtasks() {
     let host = host();
     let realm = guest(&host, Some(1000));
@@ -107,7 +227,7 @@ fn each_side_drains_only_its_own_microtasks() {
     host.drain_microtasks();
     assert_eq!(number(&host, "n"), 2.0);
     assert_eq!(realm.number("n"), Some(0.0));
-    realm.context.drain_microtasks();
+    realm.context.turn(Context::drain_microtasks).unwrap();
     assert_eq!(realm.number("n"), Some(2.0));
     assert_eq!(number(&host, "n"), 2.0);
 }
@@ -128,7 +248,7 @@ fn the_host_pump_runs_the_realm_tasks() {
     assert_eq!(realm.number("t"), Some(1.0));
     let imported = realm.run("import('realm:test').then(m => globalThis.m = m.default)");
     assert!(imported.is_some());
-    realm.context.drain_microtasks();
+    realm.context.turn(Context::drain_microtasks).unwrap();
     assert_eq!(realm.number("m"), Some(42.0));
 }
 
@@ -149,7 +269,7 @@ fn an_endless_microtask_chain_is_one_task() {
     let host = host();
     let realm = guest(&host, Some(50));
     realm.run("(function f() { Promise.resolve().then(f) })()");
-    realm.context.drain_microtasks();
+    assert!(realm.context.turn(Context::drain_microtasks).is_none());
     assert_eq!(realm.timed_out.get(), 1);
     host_runs(&host);
 }
@@ -166,6 +286,34 @@ fn each_task_gets_its_own_time() {
     pump(&host);
     assert_eq!(realm.timed_out.get(), 0);
     assert_eq!(realm.number("done"), Some(6.0));
+}
+
+#[test]
+fn host_deferred_work_survives_an_interrupted_batch() {
+    let host = host();
+    let _realm = guest(&host, None);
+    host.eval(
+        "globalThis.seen = new Set(); let first = true;
+         globalThis.registries = Array.from({length: 16}, (_, i) => {
+             const registry = new FinalizationRegistry(() => {
+                 seen.add(i);
+                 if (first) { first = false; const end = Date.now() + 2000; while (Date.now() < end) {} }
+             });
+             for (let j = 0; j < 32; ++j) registry.register({}, j);
+             return registry;
+         })",
+    ).unwrap();
+    host.gc();
+    unsafe {
+        let deadline = glue::rjs_deadline_arm(host.raw(), 100.0);
+        host.drain_microtasks();
+        assert_ne!(glue::rjs_deadline_disarm(host.raw(), deadline), 0);
+    }
+    assert_eq!(number(&host, "seen.size"), 1.0);
+    host.gc();
+    host.drain_microtasks();
+    assert_eq!(number(&host, "seen.size"), 16.0);
+    host_runs(&host);
 }
 
 #[test]
@@ -202,7 +350,7 @@ fn unhandled_rejections_are_reported_in_the_realm() {
     realm.run("Promise.reject(new Error('lost')); Promise.reject(1).catch(() => {})");
     host.drain_microtasks();
     assert_eq!(realm.number("globalThis.reported ? 1 : 0"), Some(0.0));
-    realm.context.drain_microtasks();
+    realm.context.turn(Context::drain_microtasks).unwrap();
     assert_eq!(realm.number("globalThis.reported ? 1 : 0"), Some(1.0));
     assert!(host.eval("globalThis.reported").unwrap().is_undefined());
 }
@@ -237,14 +385,18 @@ fn a_realm_closed_by_its_own_script_stops_it() {
     let host = host();
     let realm = guest(&host, None);
     let g = realm.context.raw();
-    let close_self = realm
+    realm
         .context
-        .function("closeSelf", 0, move |_, _| {
-            unsafe { close(g) };
-            UNDEF
+        .turn(|c| {
+            let close_self = c
+                .function("closeSelf", 0, move |_, _| {
+                    unsafe { close(g) };
+                    UNDEF
+                })
+                .unwrap();
+            c.global_set("closeSelf", close_self).unwrap();
         })
         .unwrap();
-    realm.context.global_set("closeSelf", close_self).unwrap();
     assert!(realm.run("closeSelf(); for (;;) {}").is_none());
     assert!(!is_realm(g));
     assert_eq!(realm.timed_out.get(), 0);
@@ -262,10 +414,11 @@ fn closed_realms_leave_nothing_behind() {
         let realm = guest(host, Some(1000));
         realm.run(
             "globalThis.keep = new Array(1000).fill({}); setTimeout(() => {}, 60000);
-             Promise.resolve().then(() => {}); new FinalizationRegistry(() => {}).register({}, 1)",
+             Promise.resolve().then(() => {});
+             globalThis.registry = new FinalizationRegistry(() => {}); registry.register({}, 1)",
         );
-        let pinned = realm.context.object();
-        realm.context.protect(pinned);
+        realm.context.turn(|c| c.protect(c.object())).unwrap();
+        host.gc();
         drop(realm);
     };
     for _ in 0..8 {
@@ -275,7 +428,6 @@ fn closed_realms_leave_nothing_behind() {
     for _ in 0..64 {
         round(&host);
     }
-    pump(&host);
     let after = globals(&host);
     assert!(
         after <= before + 2,

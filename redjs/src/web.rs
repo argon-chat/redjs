@@ -873,7 +873,7 @@ const SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// Every source, within one budget. Cheap when nothing is in flight: one
 /// relaxed load per source.
-unsafe fn drain_sources(g: *mut c_void) {
+unsafe fn drain_sources(g: *mut c_void, flags: u32) {
     if !ANY_SOURCE.load(Ordering::Acquire) {
         return;
     }
@@ -888,6 +888,9 @@ unsafe fn drain_sources(g: *mut c_void) {
     loop {
         let mut ran = 0usize;
         for s in &srcs {
+            if flags & PUMP_REALM != 0 && closed(g) {
+                return;
+            }
             ran += (s.drain)(g);
         }
         let now = Instant::now();
@@ -1375,6 +1378,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         };
         let ts = [enc_double(now)];
         for (_, cb) in &batch {
+            if flags & PUMP_REALM != 0 && closed(g) {
+                break;
+            }
             fire(g, *cb, &ts, flags, "requestAnimationFrame callback");
             raf_fired += 1;
         }
@@ -1413,6 +1419,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
             glue::rjs_define(g, deadline, a, trf, 2);
             glue::rjs_atom_free(g, a);
             for (_, cb) in &idle_batch {
+                if flags & PUMP_REALM != 0 && closed(g) {
+                    break;
+                }
                 fire(g, *cb, &[deadline], flags, "requestIdleCallback callback");
             }
             for (_, cb) in &idle_batch {
@@ -1431,14 +1440,16 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         // WebSocket delivery: open/message/error/close events parsed off-thread
         // and dispatched here, on the thread that owns the VM. One relaxed
         // atomic read when no socket is connected.
-        crate::webapi::websocket::pump(g);
-        if per_task {
-            checkpoint(g);
+        if flags & PUMP_REALM == 0 || !closed(g) {
+            crate::webapi::websocket::pump(g);
+            if per_task {
+                checkpoint(g);
+            }
         }
         // Results produced on other threads (IndexedDB), delivered — and
         // waited for — within one bounded budget. One relaxed load when no
         // source is registered or nothing is in flight.
-        drain_sources(g);
+        drain_sources(g, flags);
     }
 
     #[cfg(feature = "audio")]

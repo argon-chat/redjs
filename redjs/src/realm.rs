@@ -30,6 +30,31 @@ pub struct Options {
     pub timed_out: Box<dyn Fn()>,
 }
 
+/// A realm exposes its context only during a turn on its host thread.
+pub struct RealmContext {
+    context: Context,
+    id: ContextId,
+}
+
+impl RealmContext {
+    pub fn raw(&self) -> *mut c_void {
+        self.context.raw()
+    }
+
+    pub fn id(&self) -> ContextId {
+        self.id
+    }
+
+    /// Runs one task. Returns `None` if the realm cannot run or the task was interrupted.
+    pub fn turn<R>(&self, f: impl FnOnce(&Context) -> R) -> Option<R> {
+        if crate::context::id_of(self.raw()) != Some(self.id) {
+            return None;
+        }
+        // SAFETY: this thread owns the handle and the registered context is still the same one.
+        unsafe { turn(self.raw(), || f(&self.context)) }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Live,
@@ -41,17 +66,18 @@ enum State {
 
 struct Realm {
     g: usize,
-    host: usize,
+    host: ContextId,
+    vm: *mut c_void,
     task_ms: Option<f64>,
     timed_out: Box<dyn Fn()>,
     state: Cell<State>,
-    expired: Cell<bool>,
     /// Values pinned with this realm's context, with their counts.
     pinned: RefCell<HashMap<u64, usize>>,
 }
 
 struct Turn {
     g: usize,
+    vm: *mut c_void,
     deadline: Cell<*mut c_void>,
 }
 
@@ -123,7 +149,7 @@ pub(crate) unsafe fn create(
     host: &Context,
     hooks: crate::module_loader::Hooks,
     options: Options,
-) -> Result<Context, &'static str> {
+) -> Result<RealmContext, &'static str> {
     if !cfg!(feature = "workers") {
         return Err("Realms need redjs's workers feature");
     }
@@ -151,11 +177,11 @@ pub(crate) unsafe fn create(
             g as usize,
             Rc::new(Realm {
                 g: g as usize,
-                host: host.raw() as usize,
+                host: host.id(),
+                vm: crate::capi::JSContextGetGroup(g),
                 task_ms: options.task_time.map(|t| t.as_secs_f64() * 1000.0),
                 timed_out: options.timed_out,
                 state: Cell::new(State::Live),
-                expired: Cell::new(false),
                 pinned: RefCell::new(HashMap::new()),
             }),
         )
@@ -166,7 +192,11 @@ pub(crate) unsafe fn create(
     if crate::webapi::util::is_cell(atomics) && glue::rjs_kind(g, atomics) == 8 {
         define(g, atomics, "wait", make_fn(g, "wait", 4, atomics_wait), 2);
     }
-    Ok(Context::from_raw(g))
+    let context = Context::from_raw(g);
+    Ok(RealmContext {
+        id: context.id(),
+        context,
+    })
 }
 
 /// A realm runs on its host's thread, which a blocking wait would stop past any deadline.
@@ -178,10 +208,38 @@ unsafe fn atomics_wait(g: *mut c_void, _cf: *mut c_void) -> u64 {
     )
 }
 
-/// Runs `f` as a turn of realm `g`: with nothing of the VM on the stack and under the realm's
-/// deadline. `None` when the realm cannot run now (ended, or script is on the stack) or `f` ran
-/// past the deadline. A turn inside a turn of the same realm is part of it. `f` runs as is when `g`
-/// is no realm.
+struct TurnGuard<'a>(&'a Realm);
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        let r = self.0;
+        let g = r.g as *mut c_void;
+        let turn = TURNS
+            .with(|t| t.borrow_mut().pop())
+            .expect("active realm turn");
+        debug_assert_eq!(turn.g, r.g);
+        let deadline = turn.deadline.get();
+        // SAFETY: the turn owns its deadline and holds the context until all JS has returned.
+        unsafe {
+            if !deadline.is_null() && glue::rjs_deadline_disarm(g, deadline) != 0 {
+                expire(r);
+            }
+            if r.state.get() == State::Closing {
+                close_now(g, r);
+            }
+        }
+    }
+}
+
+unsafe fn expire(r: &Realm) {
+    if r.state.get() == State::Live {
+        r.state.set(State::Ended);
+        close_to_tasks(r.g as *mut c_void);
+    }
+}
+
+/// Runs `f` under the realm's deadline, sharing an existing turn only in that same realm.
+/// Returns `None` on interruption or refused entry. Non-realm contexts run `f` directly.
 ///
 /// # Safety
 /// `g` is a live context of this thread.
@@ -189,10 +247,27 @@ pub unsafe fn turn<R>(g: *mut c_void, f: impl FnOnce() -> R) -> Option<R> {
     let Some(r) = realm(g) else {
         return Some(f());
     };
-    if in_turn(g) {
-        return Some(f());
+    if r.state.get() != State::Live {
+        return None;
     }
-    if r.state.get() != State::Live || glue::rjs_in_js(g) != 0 {
+    let active = TURNS.with(|t| {
+        t.borrow()
+            .iter()
+            .find(|t| t.vm == r.vm)
+            .map(|t| (t.g, t.deadline.get()))
+    });
+    if let Some((owner, deadline)) = active {
+        if owner != r.g {
+            return None;
+        }
+        if !deadline.is_null() && glue::rjs_deadline_fired(deadline) != 0 {
+            expire(&r);
+            return None;
+        }
+        let out = f();
+        return (r.state.get() == State::Live).then_some(out);
+    }
+    if glue::rjs_in_js(g) != 0 {
         return None;
     }
     let deadline = r
@@ -201,27 +276,21 @@ pub unsafe fn turn<R>(g: *mut c_void, f: impl FnOnce() -> R) -> Option<R> {
     TURNS.with(|t| {
         t.borrow_mut().push(Turn {
             g: g as usize,
+            vm: r.vm,
             deadline: Cell::new(deadline),
         })
     });
+    let guard = TurnGuard(&r);
     let out = f();
-    let turn = TURNS
-        .with(|t| t.borrow_mut().pop())
-        .expect("the turn just pushed");
-    let deadline = turn.deadline.get();
-    if !deadline.is_null() && glue::rjs_deadline_disarm(g, deadline) != 0 {
-        r.expired.set(true);
+    drop(guard);
+    match r.state.get() {
+        State::Live => Some(out),
+        State::Closing => None,
+        State::Ended => {
+            (r.timed_out)();
+            None
+        }
     }
-    let expired = r.expired.get();
-    if expired && r.state.get() == State::Live {
-        r.state.set(State::Ended);
-        close_to_tasks(g);
-        (r.timed_out)();
-    }
-    if r.state.get() == State::Closing {
-        close_now(g, &r);
-    }
-    (!expired).then_some(out)
 }
 
 /// The task that just completed in realm `g` gets no more time; the next one starts its own.
@@ -232,25 +301,22 @@ pub(crate) unsafe fn renew(g: *mut c_void) {
     if r.state.get() != State::Live {
         return;
     }
-    TURNS.with(|t| {
+    let expired = TURNS.with(|t| {
         let turns = t.borrow();
-        let Some(turn) = turns.last().filter(|turn| turn.g == g as usize) else {
-            return;
+        let Some(turn) = turns.iter().find(|turn| turn.g == g as usize) else {
+            return false;
         };
-        let old = turn.deadline.get();
-        if old.is_null() || r.expired.get() {
-            return;
-        }
-        if glue::rjs_deadline_fired(old) != 0 {
-            return;
-        }
+        let old = turn.deadline.replace(core::ptr::null_mut());
+        debug_assert!(!old.is_null());
         if glue::rjs_deadline_disarm(g, old) != 0 {
-            r.expired.set(true);
-            turn.deadline.set(core::ptr::null_mut());
-            return;
+            return true;
         }
         turn.deadline.set(glue::rjs_deadline_arm(g, ms));
+        false
     });
+    if expired {
+        expire(&r);
+    }
 }
 
 /// Hands the realm's unhandled rejections to [`crate::errors::report`], inside its turn.
@@ -290,10 +356,11 @@ pub unsafe fn close(g: *mut c_void) {
         close_to_tasks(g);
         TURNS.with(|t| {
             if let Some(turn) = t.borrow().iter().find(|turn| turn.g == g as usize) {
-                let old = turn.deadline.replace(glue::rjs_deadline_arm(g, 0.0));
+                let old = turn.deadline.get();
                 if !old.is_null() {
                     glue::rjs_deadline_disarm(g, old);
                 }
+                turn.deadline.set(glue::rjs_deadline_arm(g, 0.0));
             }
         });
         return;
@@ -322,10 +389,13 @@ unsafe fn close_now(g: *mut c_void, r: &Realm) {
 
 /// The realms of `host` that are still live.
 fn hosted(host: *mut c_void) -> Vec<Rc<Realm>> {
+    let Some(id) = crate::context::id_of(host) else {
+        return Vec::new();
+    };
     REALMS.with(|r| {
         r.borrow()
             .values()
-            .filter(|r| r.host == host as usize && r.state.get() == State::Live)
+            .filter(|r| r.host == id && r.state.get() == State::Live)
             .cloned()
             .collect()
     })

@@ -215,7 +215,16 @@ fn purge(gone: Gone) {
     if ANY_FORGET_HOOK.load(Ordering::Acquire) {
         let hooks: Vec<ForgetHook> = forget_hooks().read().unwrap().clone();
         for hook in hooks {
-            hook(gone.key as *mut c_void, gone.id);
+            if let Err(payload) =
+                std::panic::catch_unwind(|| hook(gone.key as *mut c_void, gone.id))
+            {
+                // The panic hook already reported it. A custom payload may panic on drop too.
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
         }
     }
 }
@@ -244,6 +253,28 @@ pub fn on_forget(hook: ForgetHook) {
 mod tests {
     use super::*;
     use crate::api::Context;
+
+    #[test]
+    fn a_panicking_forget_hook_does_not_skip_the_next_hook() {
+        static TARGET: AtomicU64 = AtomicU64::new(0);
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let c = Context::new();
+        let id = c.id();
+        TARGET.store(id.0, Ordering::Release);
+        on_forget(|_, id| {
+            if TARGET.load(Ordering::Acquire) == id.0 {
+                panic!("forget hook");
+            }
+        });
+        on_forget(|_, id| {
+            if TARGET.load(Ordering::Acquire) == id.0 {
+                SEEN.store(id.0, Ordering::Release);
+            }
+        });
+        forget(c.raw());
+        assert_eq!(SEEN.load(Ordering::Acquire), id.0);
+        assert!(!is_live(id));
+    }
 
     #[test]
     fn ids_are_monotonic_and_never_reused() {
