@@ -253,6 +253,10 @@ pub(crate) fn forget(gone: crate::context::Gone) {
                    // Wakers are keyed by id, so a late `wake` for this id finds nothing.
     let w = wakers().lock().unwrap().remove(&gone.id.0);
     drop(w);
+    // A generation change invalidates lookups, but a stale address in TLS can still root a realm.
+    if ORIGIN_CACHE.get().0 == gone.key {
+        ORIGIN_CACHE.set((0, 0, 0.0));
+    }
     if origins().lock().unwrap().remove(&gone.key).is_some() {
         ORIGIN_GENERATION.fetch_add(1, Ordering::AcqRel);
     }

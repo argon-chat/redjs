@@ -616,13 +616,13 @@ fn closing_a_realm_keeps_the_hosts_gc_observer() {
 }
 
 #[test]
-fn the_web_state_cache_does_not_keep_a_closed_realm_alive() {
+fn web_and_clock_caches_do_not_keep_a_closed_realm_alive() {
     // Let the frame holding the guest pointers leave the stack before JSC scans it.
     #[inline(never)]
     fn use_web_state(host: &Context) {
         let realm = guest(host, None);
         realm
-            .run("new URLSearchParams().entries().next(); void 0")
+            .run("new URLSearchParams().entries().next(); performance.now()")
             .unwrap();
     }
 
@@ -630,6 +630,7 @@ fn the_web_state_cache_does_not_keep_a_closed_realm_alive() {
     host.gc();
     let before = host.heap_stats().global_object_count;
     use_web_state(&host);
+    pump(&host);
     host.gc();
     host.gc();
     assert_eq!(host.heap_stats().global_object_count, before);
