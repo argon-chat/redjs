@@ -1134,7 +1134,8 @@ unsafe fn install_areas(
             .insert((g as usize, wrapped), local);
         define(g, global, name, wrapped, 1);
     }
-    events::on_listener_added(listener_added);
+    static LISTENER_HOOK: OnceLock<()> = OnceLock::new();
+    LISTENER_HOOK.get_or_init(|| events::on_listener_added(listener_added));
     0
 }
 

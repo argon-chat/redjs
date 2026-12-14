@@ -1170,6 +1170,16 @@ mod tests {
     use super::*;
     use crate::webapi::testing::*;
 
+    #[cfg(feature = "storages")]
+    #[test]
+    fn storage_reuses_its_listener_hook_across_contexts() {
+        let _first = ctx();
+        let count = hooks().read().unwrap().len();
+        assert!(count > 0);
+        let _second = ctx();
+        assert_eq!(hooks().read().unwrap().len(), count);
+    }
+
     #[crate::host_fn]
     unsafe fn force_init_gc(g: *mut c_void, _cf: *mut c_void) -> u64 {
         glue::rjs_gc(g, 0);

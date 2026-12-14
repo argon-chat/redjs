@@ -372,9 +372,8 @@ unsafe fn close_now(g: *mut c_void, r: &Realm) {
     close_to_tasks(g);
     glue::rjs_realm_close(g);
     let _closing = crate::trampoline::release_context(g);
-    glue::rjs_release_field_atoms(g);
+    // The GC observer and field atom cache belong to the shared VM and outlive its realms.
     crate::context::release_live(g);
-    glue::rjs_gc_observe(g, 0);
     REALMS.with(|realms| realms.borrow_mut().remove(&(g as usize)));
     let pinned = std::mem::take(&mut *r.pinned.borrow_mut());
     for (v, n) in pinned {

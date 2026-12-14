@@ -404,6 +404,16 @@ fn a_realm_closed_by_its_own_script_stops_it() {
 }
 
 #[test]
+fn closing_a_realm_keeps_the_hosts_gc_observer() {
+    let host = host();
+    host.gc();
+    let before = host.gc_stats().full_collections;
+    drop(guest(&host, None));
+    host.gc();
+    assert!(host.gc_stats().full_collections > before);
+}
+
+#[test]
 fn closed_realms_leave_nothing_behind() {
     let host = host();
     let globals = |host: &Context| {
