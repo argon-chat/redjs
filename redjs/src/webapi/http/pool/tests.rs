@@ -886,3 +886,21 @@ fn certificate_pins_partition_both_pools_before_writing_requests() {
         assert_eq!(stats.streams.load(Ordering::SeqCst), 4);
     }
 }
+
+#[test]
+#[cfg_attr(target_vendor = "apple", ignore = "the server has no ALPN")]
+fn certificate_pins_retire_unused_pool_keys() {
+    use crate::webapi::http::tls::{add_certificate_pin as add, remove_certificate_pin as remove};
+    let (port, _) = h2_server(Some(&["http/1.1"]), H2Mode::Normal);
+    let name = format!("https://localhost:{port}");
+    for n in 1..=3 {
+        let pin = format!("{n:064x}");
+        add(&name, &pin).unwrap();
+        assert!(send(&get(&name), &Cancel::default()).is_err());
+        remove(&name, &pin).unwrap();
+    }
+    std::thread::sleep(REAP_EVERY + Duration::from_secs(1));
+    assert!(!lock()
+        .keys()
+        .any(|key| key.port == port && key.trust.pinned()));
+}

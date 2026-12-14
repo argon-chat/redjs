@@ -640,7 +640,7 @@ async fn reaper() {
         let mut woken = Vec::new();
         {
             let mut p = lock();
-            for (key, o) in p.iter_mut() {
+            p.retain(|key, o| {
                 let before = o.idle.len();
                 o.idle.retain(|c| {
                     let keep = !c.tx.is_closed() && c.since.elapsed() < H1_IDLE;
@@ -665,7 +665,12 @@ async fn reaper() {
                 if closed > 0 || h2_idle {
                     woken.push(Arc::clone(&o.notify));
                 }
-            }
+                !key.trust.pinned()
+                    || o.h1_open != 0
+                    || o.h2.is_some()
+                    || o.probing
+                    || Arc::strong_count(&o.notify) > 1
+            });
         }
         for n in woken {
             n.notify_waiters();

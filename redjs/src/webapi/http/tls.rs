@@ -19,9 +19,10 @@ static APP: RwLock<Pins> = RwLock::new(BTreeMap::new());
 pub(crate) fn origin(raw: &str) -> Result<String, &'static str> {
     let bad = "Use an https:// or wss:// origin without credentials, path, query or fragment";
     let url = Url::parse(raw).map_err(|_| bad)?;
-    let authority = raw.split_once("://").ok_or(bad)?.1;
+    let (scheme, authority) = raw.split_once("://").ok_or(bad)?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if !matches!(url.scheme(), "https" | "wss")
+    if !scheme.eq_ignore_ascii_case(url.scheme())
+        || !matches!(url.scheme(), "https" | "wss")
         || url.host().is_none()
         || authority.is_empty()
         || authority.contains(['@', '/', '\\', '?', '#'])
@@ -136,9 +137,7 @@ impl Trust {
     fn refused(&self, cancel: &Cancel, bytes: &DigestBytes) {
         let fp = hex(bytes);
         if let Some(policy) = &cancel.policy {
-            if let Some(log) = policy.certificate_log.get() {
-                log(&self.origin, &fp);
-            }
+            policy.report_certificate(&self.origin, fp);
         } else {
             let _ = cancel.state.certificate.set((self.origin.clone(), fp));
         }
@@ -364,6 +363,31 @@ mod tests {
     }
 
     #[test]
+    fn certificate_pins_dispatch_isolate_loggers_away_from_the_caller() {
+        let policy =
+            super::super::NetworkPolicy::new(Some(&["https://example.test/*".into()]), None)
+                .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        policy
+            .on_certificate_refused(move |name, fp| {
+                let _ = sent.send((std::thread::current().id(), name.to_owned(), fp.to_owned()));
+            })
+            .unwrap();
+        let url = Url::parse("https://example.test/").unwrap();
+        let trust = Trust::select(&url, Some(&policy));
+        let cancel = Cancel {
+            policy: Some(policy),
+            ..Default::default()
+        };
+        trust.refused(&cancel, &[12; 32]);
+        let (thread, name, fp) = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(thread, std::thread::current().id());
+        assert_eq!(name, trust.origin);
+        assert_eq!(fp, hex(&[12; 32]));
+        assert!(cancel.state.certificate.get().is_none());
+    }
+
+    #[test]
     fn certificate_pins_check_the_blocking_stream_before_a_request() {
         let (port, st) = spawn_server(true);
         let name = format!("https://localhost:{port}");
@@ -375,6 +399,11 @@ mod tests {
         let (_, fp) = cancel.state.certificate.get().unwrap();
         assert_eq!(st.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
         add_certificate_pin(&name, fp).unwrap();
+        let mut cached = req.clone();
+        cached.cache = CacheMode::OnlyIfCached;
+        assert!(send_blocking(&cached, &Cancel::default()).is_err());
+        assert!(super::super::send(&cached, &Cancel::default()).is_err());
+        assert_eq!(st.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(send_blocking(&req, &Cancel::default()).is_ok());
         remove_certificate_pin(&name, fp).unwrap();
         remove_certificate_pin(&name, &wrong).unwrap();
@@ -397,6 +426,7 @@ mod tests {
             "wss://chat.test/file",
             "https://user@a.example.com:8443",
             "https://a.example.com:8443/?x",
+            "https:api.example/path://label",
         ] {
             assert!(
                 policy.bind_pins(&[(bad.into(), vec![fp.clone()])]).is_err(),

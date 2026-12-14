@@ -43,10 +43,10 @@ impl NetworkCookies for super::super::cookies::CookieJar {
     }
 }
 
-type CertificateLog = Box<dyn Fn(&str, &str) + Send + Sync>;
+type CertificateLog = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct NetworkPolicy {
-    pub(crate) certificate_log: std::sync::OnceLock<CertificateLog>,
+    certificate_log: std::sync::OnceLock<CertificateLog>,
     pub(crate) pins: super::super::http::tls::Pins,
     pub(crate) cookies: Option<Arc<dyn NetworkCookies>>,
     cache: std::sync::OnceLock<Weak<super::super::http::cache::Cache>>,
@@ -107,13 +107,40 @@ impl NetworkPolicy {
         self.websocket.is_some()
     }
 
-    /// Reports refused leaf certificates to the host on a network thread.
+    pub(crate) fn report_certificate(&self, origin: &str, fingerprint: String) {
+        use std::sync::{
+            mpsc::{sync_channel, SyncSender},
+            OnceLock,
+        };
+        type Notice = (CertificateLog, String, String);
+        static NOTICES: OnceLock<SyncSender<Notice>> = OnceLock::new();
+        let Some(log) = self.certificate_log.get() else {
+            return;
+        };
+        // A host logger may itself perform a synchronous fetch. Never wait for it on the network loop.
+        let tx = NOTICES.get_or_init(|| {
+            let (send, recv) = sync_channel::<Notice>(64);
+            let _ = std::thread::Builder::new()
+                .name("redjs-certificate-log".into())
+                .spawn(move || {
+                    for (log, name, fp) in recv {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            log(&name, &fp)
+                        }));
+                    }
+                });
+            send
+        });
+        let _ = tx.try_send((log.clone(), origin.to_owned(), fingerprint));
+    }
+
+    /// Reports refused leaf certificates asynchronously. A full log queue drops new messages.
     pub fn on_certificate_refused(
         &self,
         log: impl Fn(&str, &str) + Send + Sync + 'static,
     ) -> Result<(), &'static str> {
         self.certificate_log
-            .set(Box::new(log))
+            .set(Arc::new(log))
             .map_err(|_| "Certificate logger already installed")
     }
 

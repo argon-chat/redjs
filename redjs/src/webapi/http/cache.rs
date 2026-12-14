@@ -402,6 +402,12 @@ pub(crate) struct Planned {
     ctx: Option<Ctx>,
 }
 
+pub(super) fn miss(url: &str) -> HttpError {
+    HttpError::network(format!(
+        "{url} is not in the HTTP cache, and the request said cache: \"only-if-cached\""
+    ))
+}
+
 impl Planned {
     pub(super) fn off() -> Planned {
         Planned {
@@ -567,9 +573,7 @@ pub(crate) fn plan(
         if only {
             store.c.misses.fetch_add(1, Ordering::Relaxed);
             return Planned {
-                action: Action::Fail(HttpError::network(format!(
-                    "{url} is not in the HTTP cache, and the request said cache: \"only-if-cached\""
-                ))),
+                action: Action::Fail(miss(url)),
                 ctx: None,
             };
         }

@@ -1399,6 +1399,9 @@ fn plan_hop(
 ) -> Result<cache::Planned, HttpError> {
     cancel.check()?;
     if hop.trust.pinned() {
+        if mode == cache::CacheMode::OnlyIfCached {
+            return Err(cache::miss(hop.url.as_str()));
+        }
         return Ok(cache::Planned::off());
     }
     let mut planned = cache::plan(
