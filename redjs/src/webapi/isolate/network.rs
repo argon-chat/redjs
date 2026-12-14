@@ -217,7 +217,7 @@ impl NetworkPolicy {
                 allowed = true;
                 // URLPattern escapes colons in literal IPv6 hostnames.
                 literal |= pattern.hostname().replace("\\:", ":") == host;
-            } else if !websocket && url.domain().is_some() && pattern.protocol() == url.scheme() {
+            } else if !websocket && url.domain().is_some() {
                 let name = pattern.hostname().replace("\\:", ":");
                 if let Ok(ip) = name.trim_matches(['[', ']']).parse::<IpAddr>() {
                     let mut destination = url.clone();
@@ -454,6 +454,8 @@ mod tests {
         let policy = NetworkPolicy::new(
             Some(&[
                 "http://box.test:8096/*".into(),
+                "https://box.test:8096/*".into(),
+                "*://10.0.0.4:8096/*".into(),
                 "http://127.0.0.1:8096/*".into(),
                 "http://10.0.0.1:1234/*".into(),
                 "https://10.0.0.2:8096/*".into(),
@@ -464,6 +466,10 @@ mod tests {
         )
         .unwrap();
         let p = policy.check("http://box.test:8096/home", false).unwrap();
+        let tls = policy.check("https://box.test:8096/home", false).unwrap();
+        let wildcard = "10.0.0.4".parse().unwrap();
+        assert!(tls.allows(wildcard));
+        assert!(!p.allows(wildcard));
         for ip in ["127.0.0.1", "198.19.1.1"] {
             assert!(p.allows(ip.parse().unwrap()));
         }
