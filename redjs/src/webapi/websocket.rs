@@ -850,6 +850,7 @@ fn io_thread(ctx: Ctx, id: u64, sh: Arc<Shared>, ws_url: url::Url, protocols: Ve
             failure: Some(msg),
         },
     };
+    sh.cancel.disarm();
     if let Some(ref why) = end.failure {
         // The JS-visible `error` event carries no detail, by specification. The
         // reason still has to be findable, so it goes here.

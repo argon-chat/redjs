@@ -266,6 +266,7 @@ struct CancelState {
 /// own copy, so a request can be cancelled from anywhere that holds one.
 #[derive(Default, Clone)]
 pub struct Cancel {
+    diagnose_certificate: bool,
     state: Arc<CancelState>,
     pub(crate) policy: Option<Arc<NetworkPolicy>>,
     pub(crate) charge: Option<Arc<super::isolate::Charge>>,
@@ -281,6 +282,7 @@ impl Cancel {
         let charge = policy.as_ref().and_then(|_| super::isolate::charge(g));
         let cancel = Arc::new(Self {
             state: Arc::default(),
+            diagnose_certificate: true,
             policy,
             charge,
         });
@@ -302,6 +304,7 @@ impl Cancel {
         }
         Arc::new(Self {
             state: self.state.clone(),
+            diagnose_certificate: false,
             policy: None,
             charge: None,
         })
@@ -360,8 +363,7 @@ impl Cancel {
         self.check()
     }
 
-    #[cfg_attr(feature = "net-h2", allow(dead_code))]
-    fn disarm(&self) {
+    pub(crate) fn disarm(&self) {
         *self.state.socket.lock().unwrap() = None;
     }
 }
@@ -1447,7 +1449,13 @@ pub(crate) fn connect(
     let mut tcp: Option<TcpStream> = None;
     for a in interleave(addrs) {
         cancel.check()?;
-        match TcpStream::connect_timeout(&a, connect_timeout) {
+        let remaining = connect_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(HttpError::network(format!(
+                "connection to {host}:{port} timed out"
+            )));
+        }
+        match TcpStream::connect_timeout(&a, remaining) {
             Ok(s) => {
                 tcp = Some(s);
                 break;
@@ -1466,14 +1474,14 @@ pub(crate) fn connect(
 
     // Armed BEFORE the TLS handshake so an abort during it lands too.
     cancel.arm(&tcp)?;
-    let polled = Polled::new(
-        tcp,
-        cancel.clone(),
-        Wait::Block {
+    let wait = started
+        .checked_add(connect_timeout)
+        .map(Wait::Until)
+        .unwrap_or(Wait::Block {
             budget: connect_timeout,
-        },
-    )
-    .map_err(|e| HttpError::network(format!("could not configure the socket: {e}")))?;
+        });
+    let polled = Polled::new(tcp, cancel.clone(), wait)
+        .map_err(|e| HttpError::network(format!("could not configure the socket: {e}")))?;
 
     if !secure {
         return Ok(Stream::Plain(polled));

@@ -171,25 +171,32 @@ impl Trust {
         cancel: &Cancel,
         budget: Duration,
     ) -> Result<TlsStream<Polled>, HttpError> {
-        let peer = stream.tcp().peer_addr().ok();
+        let peer = (cancel.diagnose_certificate && !self.pinned())
+            .then(|| stream.tcp().peer_addr().ok())
+            .flatten();
         let start = std::time::Instant::now();
         match connector(self.pinned(), false)?.connect(host, stream) {
             Ok(tls) => {
                 self.verify(cancel, || tls.peer_certificate())?;
                 Ok(tls)
             }
+            Err(_) if cancel.is_aborted() => Err(HttpError::new(
+                super::ErrorKind::Aborted,
+                "the request was aborted",
+            )),
+            Err(_) if start.elapsed() >= budget => Err(HttpError::network(format!(
+                "TLS handshake with {host} timed out"
+            ))),
             Err(native_tls::HandshakeError::WouldBlock(_)) => Err(HttpError::network(format!(
                 "TLS handshake with {host} stalled"
             ))),
             Err(native_tls::HandshakeError::Failure(e)) => {
-                cancel.check()?;
-                if !self.pinned() {
-                    if let Some(addr) = peer {
-                        if let Some(d) =
-                            inspect(host, addr, cancel, budget.saturating_sub(start.elapsed()))
-                        {
-                            self.refused(cancel, &d);
-                        }
+                if let Some(addr) = peer.filter(|_| certificate_error(&e)) {
+                    cancel.disarm();
+                    if let Some(d) =
+                        inspect(host, addr, cancel, budget.saturating_sub(start.elapsed()))
+                    {
+                        self.refused(cancel, &d);
                     }
                 }
                 Err(HttpError::network(format!(
@@ -208,21 +215,63 @@ impl Trust {
         cancel: &Cancel,
     ) -> Result<tokio_native_tls::TlsStream<tokio::net::TcpStream>, HttpError> {
         let tls = tokio_native_tls::TlsConnector::from(connector(self.pinned(), true)?);
-        let peer = stream.peer_addr().ok();
+        let peer = (cancel.diagnose_certificate && !self.pinned())
+            .then(|| stream.peer_addr().ok())
+            .flatten();
         match tls.connect(host, stream).await {
             Ok(tls) => {
                 self.verify(cancel, || tls.get_ref().peer_certificate())?;
                 Ok(tls)
             }
             Err(e) => {
-                if !self.pinned() {
-                    *diagnostic = peer;
-                }
+                *diagnostic = peer.filter(|_| certificate_error(&e));
                 Err(HttpError::network(format!(
                     "TLS handshake with {host} failed: {e}"
                 )))
             }
         }
+    }
+}
+
+// native-tls erases the backend error types. Match only local verification
+// failures, never protocol alerts, client certificate requests or I/O errors.
+fn certificate_error(error: &native_tls::Error) -> bool {
+    #[cfg(windows)]
+    {
+        let message = error.to_string();
+        // Schannel reports a CERT_E_* chain status or a corresponding SEC_E_*.
+        (0x800b0101u32..=0x800b0114)
+            .chain([0x80090322, 0x80090325, 0x80090327, 0x80090328])
+            .any(|code| message.ends_with(&format!("(os error {})", code as i32)))
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        // Security.framework exposes the numeric OSStatus only in Debug.
+        let detail = format!("{error:?}");
+        let status = detail
+            .strip_prefix("Error { code: ")
+            .and_then(|s| s.split([',', ' ']).next())
+            .and_then(|s| s.parse::<i32>().ok());
+        matches!(
+            status,
+            Some(
+                -9807
+                    | -9808
+                    | -9812
+                    | -9813
+                    | -9814
+                    | -9815
+                    | -9843
+                    | -67843
+                    | -67818
+                    | -67819
+                    | -67602
+            )
+        )
+    }
+    #[cfg(not(any(windows, target_vendor = "apple")))]
+    {
+        error.to_string().contains("certificate verify failed")
     }
 }
 
@@ -255,7 +304,7 @@ fn inspect(host: &str, addr: SocketAddr, cancel: &Cancel, budget: Duration) -> O
     }
     let end = Instant::now() + budget;
     let tcp = TcpStream::connect_timeout(&addr, budget).ok()?;
-    cancel.arm(&tcp).ok()?;
+    // The absolute wait checks cancellation every slice. Keep no duplicate of this socket.
     let s = Polled::new(tcp, cancel.clone(), Wait::Until(end)).ok()?;
     let tls = connector(true, false).ok()?.connect(host, s).ok()?;
     presented(tls.peer_certificate())
@@ -281,8 +330,9 @@ impl Trust {
             presented(tls.get_ref().peer_certificate())
         });
         tokio::select! {
+            biased;
+            _ = cancel.aborted() => {},
             result = probe => if let Ok(Some(d)) = result { self.refused(cancel, &d); },
-            _ = cancel.aborted() => {}
         }
     }
 }
@@ -319,11 +369,36 @@ mod tests {
         }
     }
     #[test]
-    fn certificate_pins_stalled_diagnostic_is_bounded_and_keeps_the_failure() {
+    fn certificate_pins_only_probe_for_an_interactive_verification_failure() {
+        let (port, stats) = spawn_server(true);
+        let host = "different.test";
+        let trust = Trust::select(&Url::parse("https://different.test").unwrap(), None);
+        for interactive in [false, true] {
+            let cancel = Cancel {
+                diagnose_certificate: interactive,
+                ..Default::default()
+            };
+            let budget = Duration::from_secs(5);
+            let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let socket =
+                Polled::new(tcp, cancel.clone(), Wait::Until(Instant::now() + budget)).unwrap();
+            let error = trust.connect(host, socket, &cancel, budget).err().unwrap();
+            assert_eq!(
+                cancel.state.certificate.get().is_some(),
+                interactive,
+                "{}",
+                error.message
+            );
+            assert!(cancel.state.socket.lock().unwrap().is_none());
+        }
+        assert_eq!(stats.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn certificate_pins_ignore_protocol_failures() {
         use std::{
             io::{Read, Write},
             net::TcpListener,
-            time::Instant,
         };
         for request in [send_blocking, super::super::send] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -331,24 +406,15 @@ mod tests {
             let service = std::thread::spawn(move || {
                 let (mut first, _) = listener.accept().unwrap();
                 let mut hello = [0u8; 4096];
-                first.read_exact(&mut hello[..1]).unwrap();
+                assert!(first.read(&mut hello).unwrap() > 0);
                 first.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap();
-                drop(first);
-                let (mut second, _) = listener.accept().unwrap();
-                second
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let n = second.read(&mut hello).unwrap();
-                assert!(n > 0);
-                assert_eq!(hello[0], 22);
-                let mut rest = Vec::new();
-                let _ = second.read_to_end(&mut rest);
+                listener
             });
-            let cancel = Cancel::default();
-            let start = Instant::now();
+            let cancel = Cancel {
+                diagnose_certificate: true,
+                ..Default::default()
+            };
             let result = request(&get(&format!("https://{addr}")), &cancel);
-            let elapsed = start.elapsed();
-            eprintln!("diagnostic {elapsed:?}");
             assert!(matches!(
                 result,
                 Err(HttpError {
@@ -356,9 +422,99 @@ mod tests {
                     ..
                 })
             ));
+            let listener = service.join().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
             assert!(cancel.state.certificate.get().is_none());
-            assert!(elapsed < Duration::from_secs(2));
-            service.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn certificate_pins_stalled_diagnostic_releases_socket_within_remaining_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Cancel::default();
+        let start = Instant::now();
+        assert!(inspect("localhost", addr, &cancel, Duration::from_millis(100)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(cancel.state.socket.lock().unwrap().is_none());
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut tcp, &mut bytes).unwrap();
+        // The deadline can expire while the platform constructs its connector.
+        assert!(bytes.is_empty() || bytes[0] == 22);
+    }
+
+    #[test]
+    #[cfg(feature = "net-h2")]
+    fn certificate_pins_cancel_during_async_probe() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cancel = Cancel::default();
+            let trust = Trust::select(&Url::parse("https://localhost/").unwrap(), None);
+            let probe = trust.inspect_async("localhost", addr, &cancel, Duration::from_secs(5));
+            tokio::pin!(probe);
+            let (_socket, _) = tokio::select! {
+                result = listener.accept() => result.unwrap(),
+                _ = &mut probe => panic!("probe ended before connecting"),
+            };
+            cancel.abort();
+            tokio::select! {
+                biased;
+                _ = &mut probe => {},
+                _ = std::future::ready(()) => panic!("probe ignored abort"),
+            }
+            assert!(cancel.state.certificate.get().is_none());
+        });
+    }
+
+    #[test]
+    fn certificate_pins_blocking_handshake_obeys_deadline_and_abort() {
+        use super::super::ErrorKind;
+        for abort in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut req = get(&format!("https://{}", listener.local_addr().unwrap()));
+            let cancel = Cancel {
+                diagnose_certificate: true,
+                ..Default::default()
+            };
+            if !abort {
+                req.connect_timeout = Duration::from_millis(200);
+            }
+            let start = Instant::now();
+            let control = cancel.clone();
+            let client =
+                std::thread::spawn(move || send_blocking(&req, &control).err().unwrap().kind);
+            let (_socket, _) = listener.accept().unwrap();
+            if abort {
+                cancel.abort();
+            }
+            let kind = client.join().unwrap();
+            assert_eq!(
+                kind,
+                if abort {
+                    ErrorKind::Aborted
+                } else {
+                    ErrorKind::Network
+                }
+            );
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(cancel.state.certificate.get().is_none());
+            assert!(cancel.state.socket.lock().unwrap().is_none());
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
     }
 
@@ -454,16 +610,53 @@ mod tests {
         assert!(!Trust::select(&Url::parse("https://chat.test/").unwrap(), Some(&policy)).pinned());
     }
     #[test]
-    #[ignore = "requires public HTTPS access"]
-    fn certificate_pins_replace_public_trust() {
-        let name = "https://example.com";
-        let req = get(name);
-        send_blocking(&req, &Cancel::default()).unwrap();
-        let wrong = "00".repeat(32);
-        add_certificate_pin(name, &wrong).unwrap();
-        let cancel = Cancel::default();
-        assert!(send_blocking(&req, &cancel).is_err());
-        assert!(cancel.state.certificate.get().is_some());
-        remove_certificate_pin(name, &wrong).unwrap();
+    fn certificate_pins_override_a_trusted_local_chain() {
+        for request in [send_blocking, super::super::send] {
+            let (port, stats) = spawn_server(true);
+            let name = format!("https://localhost:{port}");
+            let req = get(&name);
+            request(&req, &Cancel::default()).unwrap();
+            let wrong = "00".repeat(32);
+            add_certificate_pin(&name, &wrong).unwrap();
+            let cancel = Cancel::default();
+            assert!(request(&req, &cancel).is_err());
+            assert!(cancel.state.certificate.get().is_some());
+            assert_eq!(stats.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+            remove_certificate_pin(&name, &wrong).unwrap();
+        }
+    }
+
+    #[test]
+    fn certificate_pins_removal_during_dial_preserves_the_inflight_check() {
+        use super::super::stress_tests::{TEST_P12, TEST_P12_PASSWORD};
+        for request in [send_blocking, super::super::send] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let name = format!(
+                "https://localhost:{}",
+                listener.local_addr().unwrap().port()
+            );
+            let wrong = "00".repeat(32);
+            add_certificate_pin(&name, &wrong).unwrap();
+            let acceptor = native_tls::TlsAcceptor::new(
+                native_tls::Identity::from_pkcs12(TEST_P12, TEST_P12_PASSWORD).unwrap(),
+            )
+            .unwrap();
+            let req = get(&name);
+            let client = std::thread::spawn(move || {
+                let cancel = Cancel::default();
+                assert!(request(&req, &cancel).is_err());
+                assert!(cancel.state.certificate.get().is_some());
+            });
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            assert!(remove_certificate_pin(&name, &wrong).unwrap());
+            let mut socket = acceptor.accept(stream).unwrap();
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut socket, &mut bytes);
+            assert!(bytes.is_empty());
+            client.join().unwrap();
+        }
     }
 }

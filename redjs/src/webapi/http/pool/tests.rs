@@ -857,10 +857,13 @@ fn happy_eyeballs_orders_families_alternately() {
 }
 
 #[test]
-#[cfg_attr(target_vendor = "apple", ignore = "the server has no ALPN")]
 fn certificate_pins_partition_both_pools_before_writing_requests() {
     use crate::webapi::http::tls::{add_certificate_pin as add, remove_certificate_pin as remove};
     for protocol in ["http/1.1", "h2"] {
+        // Security.framework's test acceptor cannot select h2 via ALPN.
+        if cfg!(target_vendor = "apple") && protocol == "h2" {
+            continue;
+        }
         let (port, stats) = h2_server(Some(&[protocol]), H2Mode::Normal);
         let origin = format!("https://localhost:{port}");
         let req = get(&format!("{origin}/n/1"));
@@ -888,7 +891,6 @@ fn certificate_pins_partition_both_pools_before_writing_requests() {
 }
 
 #[test]
-#[cfg_attr(target_vendor = "apple", ignore = "the server has no ALPN")]
 fn certificate_pins_retire_unused_pool_keys() {
     use crate::webapi::http::tls::{add_certificate_pin as add, remove_certificate_pin as remove};
     let (port, _) = h2_server(Some(&["http/1.1"]), H2Mode::Normal);
