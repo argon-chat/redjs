@@ -266,6 +266,7 @@ pub unsafe fn arg_num(g: *mut c_void, cf: *mut c_void, i: u32, default: f64) -> 
 }
 
 pub unsafe fn make_u8(g: *mut c_void, bytes: &[u8]) -> u64 {
+    let _check = check_termination_on_return(g);
     let mut out = UNDEF;
     if crate::ffi::redjs_typedarray_create(g, 2, bytes.len(), &mut out) != 0 {
         return UNDEF;
@@ -902,6 +903,7 @@ pub unsafe fn define_class_unpublished(g: *mut c_void, spec: &ClassSpec) -> Clas
 /// Spec OrdinaryCreateFromConstructor: instance prototype comes from
 /// new.target.prototype (subclassing works), with a class default fallback.
 pub unsafe fn ordinary_create(g: *mut c_void, new_target: u64, fallback_proto: u64) -> u64 {
+    let _check = check_termination_on_return(g);
     let mut proto = if is_cell(new_target) {
         get(g, new_target, "prototype")
     } else {
