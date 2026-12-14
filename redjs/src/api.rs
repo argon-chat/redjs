@@ -538,7 +538,7 @@ impl Context {
         check(status, 0).map(|_| ())
     }
 
-    /// An ArrayBuffer over host memory that script cannot detach or move (`transfer()` throws, a
+    /// An ArrayBuffer over host memory that script cannot detach or move (`transfer()` copies, a
     /// transfer list refuses it) and whose bytes count toward no heap limit. `release(bytes, ctx)`
     /// runs once: on [`Context::arraybuffer_revoke`] or when the buffer is collected.
     ///
@@ -563,20 +563,11 @@ impl Context {
         check(status, 0).map(|_| ())
     }
 
-    /// Keeps the bytes under `v`, a buffer or a view, where they are until
-    /// [`Context::arraybuffer_unhold`] with the same value: detaching, transferring or revoking it
-    /// is refused or copies meanwhile. Hold a buffer whose address native code keeps while script
-    /// may run. False when there was nothing to hold (a typed array whose storage is the engine's).
-    pub fn arraybuffer_hold(&self, v: Value) -> Result<bool> {
-        let mut held = 0;
-        let status = unsafe { glue::rjs_arraybuffer_hold(self.g, v.0, 1, &mut held) };
-        check(status, 0).map(|_| held != 0)
-    }
-
-    /// Ends one [`Context::arraybuffer_hold`] of `v` that returned true.
-    pub fn arraybuffer_unhold(&self, v: Value) {
-        let mut held = 0;
-        unsafe { glue::rjs_arraybuffer_hold(self.g, v.0, 0, &mut held) };
+    /// Keeps the bytes under `v`, a buffer or a view, where they are while the result lives:
+    /// detaching, transferring or revoking it is refused or copies meanwhile.
+    pub fn arraybuffer_hold(&self, v: Value) -> crate::webapi::util::Held<'_> {
+        // SAFETY: the result borrows `self`, which owns `g` on this thread.
+        unsafe { crate::webapi::util::Held::new(self.g, v.0) }
     }
 
     pub fn typedarray(&self, kind: TaKind, len: usize) -> Result<Value> {

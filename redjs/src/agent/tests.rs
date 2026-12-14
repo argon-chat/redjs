@@ -198,6 +198,113 @@ fn a_collected_lease_is_released_and_counts_toward_no_heap_limit() {
 }
 
 #[test]
+fn a_revoked_lease_stops_counting_before_the_next_full_collection() {
+    on_thread(|| {
+        const SIZE: usize = 48 << 20;
+        let c = Context::new();
+        let g = c.raw();
+        let mut memory = vec![0u8; SIZE];
+        let released = Box::leak(Box::new(AtomicUsize::new(0)));
+        let ctx = released as *const AtomicUsize as *mut c_void;
+        unsafe {
+            let handle = prepare(g);
+            assert!(set_heap_limit(g, 64 << 20));
+            let lease = c
+                .arraybuffer_lease(memory.as_mut_ptr().cast(), SIZE, count_release, ctx)
+                .unwrap();
+            c.global_set("held", lease).unwrap();
+            c.gc();
+            c.arraybuffer_revoke(lease).unwrap();
+            let _ = c.eval("globalThis.own = new ArrayBuffer(24 << 20); 0");
+            let own = |c: &Context| {
+                let bytes = c.heap_usage().array_buffers;
+                assert!(
+                    ((24 << 20)..(32 << 20)).contains(&bytes),
+                    "{bytes} bytes of buffers where the VM has 24 MiB"
+                );
+            };
+            glue::rjs_gc(g, 1);
+            own(&c);
+            assert!(!exceeded_heap_limit(g), "a revoked lease counts no more");
+            c.gc();
+            own(&c);
+
+            let fresh = c
+                .arraybuffer_lease(memory.as_mut_ptr().cast(), SIZE, count_release, ctx)
+                .unwrap();
+            c.arraybuffer_revoke(fresh).unwrap();
+            own(&c);
+            glue::rjs_gc(g, 1);
+            own(&c);
+            c.gc();
+            own(&c);
+            assert!(!exceeded_heap_limit(g));
+            destroy(g, Some(&handle)).unwrap();
+        }
+        assert_eq!(released.load(Ordering::SeqCst), 2);
+        drop(memory);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn optimized_code_sees_a_lease_revoked_inside_its_loop() {
+    on_thread(|| {
+        let c = Context::new();
+        let g = c.raw();
+        let mut memory = vec![0u8; 4096];
+        let released = Box::leak(Box::new(AtomicUsize::new(0)));
+        let ctx = released as *const AtomicUsize as *mut c_void;
+        let lease =
+            unsafe { c.arraybuffer_lease(memory.as_mut_ptr().cast(), 4096, count_release, ctx) }
+                .unwrap();
+        c.global_set("lease", lease).unwrap();
+        let at = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
+        let target = at.clone();
+        let poke = c
+            .function("poke", 1, move |_, cf| {
+                use crate::webapi::util::{cf_arg, read_number, UNDEF};
+                let i = unsafe { read_number(g, cf_arg(cf, 0)) };
+                if i as i64 == target.load(Ordering::SeqCst) {
+                    assert_eq!(unsafe { glue::rjs_arraybuffer_revoke(g, lease.0) }, 0);
+                }
+                UNDEF
+            })
+            .unwrap();
+        c.global_set("poke", poke).unwrap();
+        testing::s(
+            &c,
+            "const bytes = new Uint8Array(lease); const words = new Int32Array(lease); \
+             const data = new DataView(lease); \
+             function step(i, at) { \
+               poke(i); \
+               bytes[i & 4095] = (i & 127) + 1; words[(i >> 2) & 1023] |= 0; \
+               return i > at ? `${bytes.length},${words.length},${bytes[i & 4095]},${words[0]}` : ''; \
+             } \
+             globalThis.run = (n, at) => { const seen = new Set(); \
+               for (let i = 0; i < n; i++) { const s = step(i, at); if (s) seen.add(s); } \
+               let read; try { read = data.getUint8(0); } catch (e) { read = e.name; } \
+               return [...seen].join('|') + ';' + read; }; \
+             for (let k = 0; k < 400; k++) run(10000, -1); ''",
+        );
+        memory.fill(0);
+        at.store(100, Ordering::SeqCst);
+        let seen = testing::s(&c, "run(10000, 100)");
+        assert_eq!(
+            seen, "0,0,undefined,undefined;TypeError",
+            "every access after the revoke"
+        );
+        assert!(memory[..100].iter().all(|b| *b != 0), "writes before it land");
+        assert!(memory[100..].iter().all(|b| *b == 0), "no write after it lands");
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        drop(memory);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn a_held_buffer_keeps_its_bytes_until_unheld() {
     on_thread(|| {
         let c = Context::new();
@@ -209,7 +316,8 @@ fn a_held_buffer_keeps_its_bytes_until_unheld() {
                 .unwrap();
         c.global_set("lease", lease).unwrap();
         let view = c.eval("new Uint8Array(lease, 16)").unwrap();
-        assert!(c.arraybuffer_hold(view).unwrap(), "a view holds its buffer");
+        let held = c.arraybuffer_hold(view);
+        assert!(held.is_held(), "a view holds its buffer");
         assert!(
             c.arraybuffer_revoke(lease).is_err(),
             "a held lease is not revoked"
@@ -220,14 +328,22 @@ fn a_held_buffer_keeps_its_bytes_until_unheld() {
                 .unwrap(),
             "4096"
         );
-        c.arraybuffer_unhold(view);
+        let bytes = unsafe { crate::webapi::util::bufferish(c.raw(), view.0) }.unwrap();
+        assert_eq!((bytes.len(), bytes[0]), (4096 - 16, 7));
+        drop(held);
+        assert!(
+            c.arraybuffer_revoke(lease).is_err(),
+            "borrowed bytes hold it too"
+        );
+        drop(bytes);
         c.arraybuffer_revoke(lease).unwrap();
         assert_eq!(released.load(Ordering::SeqCst), 1);
 
         let plain = c
             .eval("globalThis.plain = new ArrayBuffer(64); plain")
             .unwrap();
-        assert!(c.arraybuffer_hold(plain).unwrap());
+        let held = c.arraybuffer_hold(plain);
+        assert!(held.is_held());
         let at = c.arraybuffer_info(plain).unwrap().data as usize;
         let moved = c
             .eval("const t = plain.transfer(); String([plain.byteLength, t.byteLength])")
@@ -235,12 +351,12 @@ fn a_held_buffer_keeps_its_bytes_until_unheld() {
         assert_eq!(c.read_string(moved).unwrap(), "64,64", "transfer() copies");
         assert_eq!(c.arraybuffer_info(plain).unwrap().data as usize, at);
         assert!(c.arraybuffer_detach(plain).is_err());
-        c.arraybuffer_unhold(plain);
+        drop(held);
         c.arraybuffer_detach(plain).unwrap();
 
         let small = c.eval("new Uint8Array(4)").unwrap();
-        assert!(!c.arraybuffer_hold(small).unwrap(), "nothing to hold");
-        assert!(c.arraybuffer_hold(c.eval("({})").unwrap()).is_err());
+        assert!(!c.arraybuffer_hold(small).is_held(), "nothing to hold");
+        assert!(!c.arraybuffer_hold(c.eval("({})").unwrap()).is_held());
         drop(memory);
     })
     .join()

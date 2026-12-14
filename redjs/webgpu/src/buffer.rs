@@ -414,10 +414,9 @@ unsafe fn unmap_inner(g: *mut c_void, obj: u64, b: &Buffer, write: bool) {
     };
     for r in ranges {
         if write && mode == 2 && r.size != 0 && b.valid && !b.destroyed.load(Ordering::Acquire) {
-            let bytes = bufferish(g, r.ab).unwrap_or(&[]);
-            if bytes.len() == r.size as usize {
+            if let Some(bytes) = bufferish(g, r.ab).filter(|b| b.len() == r.size as usize) {
                 if let Ok(mut view) = b.raw.get_mapped_range_mut(r.offset..r.offset + r.size) {
-                    view.copy_from_slice(bytes);
+                    view.copy_from_slice(&bytes);
                 }
             }
         }

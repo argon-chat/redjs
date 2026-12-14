@@ -231,17 +231,15 @@ unsafe fn decode(g: *mut c_void, cf: *mut c_void) -> u64 {
     let opts = cf_arg(cf, 1);
     let stream = is_cell(opts) && to_bool(g, get(g, opts, "stream"));
     let v = cf_arg(cf, 0);
-    let bytes: &[u8] = if v == UNDEF {
-        &[]
-    } else {
-        match bufferish(g, v) {
-            Some(bytes) => bytes,
-            None => {
-                return throw_type_error(
-                    g,
-                    "TextDecoder.decode: expected an ArrayBuffer or ArrayBufferView",
-                );
-            }
+    let held = if v == UNDEF { None } else { bufferish(g, v) };
+    let bytes: &[u8] = match &held {
+        Some(bytes) => bytes,
+        None if v == UNDEF => &[],
+        None => {
+            return throw_type_error(
+                g,
+                "TextDecoder.decode: expected an ArrayBuffer or ArrayBufferView",
+            );
         }
     };
     // Borrowed only now: the `stream` getter can call decode() on the same decoder.
