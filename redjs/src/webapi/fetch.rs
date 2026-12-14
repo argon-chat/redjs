@@ -736,6 +736,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
                 ),
                 _ => make_error(g, TYPE_ERR, "", &format!("Failed to fetch {}", e.message)),
             };
+            d.cancel.attach_certificate(g, err);
             let _ = call(g, d.reject, UNDEF, &[err]);
         }
     }

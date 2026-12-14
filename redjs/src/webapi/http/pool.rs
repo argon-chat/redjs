@@ -71,8 +71,8 @@ use tokio::sync::Notify;
 
 use super::{
     dial_host, header, interleave, is_final, is_transport_header, needs_length, next_connection_id,
-    tls_builder, validate_header, Cancel, Done, ErrorKind, Hops, HttpError, Observer, ProgressHead,
-    Request, Response, MAX_BODY, PROTO_H1, PROTO_H2,
+    validate_header, Cancel, Done, ErrorKind, Hops, HttpError, Observer, ProgressHead, Request,
+    Response, MAX_BODY, PROTO_H1, PROTO_H2,
 };
 
 /// HTTP/1.1 connections per origin — Chromium's and Firefox's default.
@@ -206,6 +206,7 @@ pub(super) fn send(req: &Request, cancel: &Cancel) -> Result<Response, HttpError
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    trust: super::tls::Trust,
     address: super::AddressPolicy,
     https: bool,
     host: String,
@@ -213,12 +214,17 @@ struct Key {
 }
 
 impl Key {
-    fn of(u: &url::Url, address: super::AddressPolicy) -> Result<Key, HttpError> {
+    fn of(
+        u: &url::Url,
+        address: super::AddressPolicy,
+        trust: super::tls::Trust,
+    ) -> Result<Key, HttpError> {
         let host = dial_host(u)?;
         let port = u
             .port_or_known_default()
             .ok_or_else(|| HttpError::refused(format!("URL has no port and no default: {u}")))?;
         Ok(Key {
+            trust,
             address,
             https: u.scheme() == "https",
             host,
@@ -634,7 +640,7 @@ async fn reaper() {
         let mut woken = Vec::new();
         {
             let mut p = lock();
-            for (key, o) in p.iter_mut() {
+            p.retain(|key, o| {
                 let before = o.idle.len();
                 o.idle.retain(|c| {
                     let keep = !c.tx.is_closed() && c.since.elapsed() < H1_IDLE;
@@ -659,7 +665,12 @@ async fn reaper() {
                 if closed > 0 || h2_idle {
                     woken.push(Arc::clone(&o.notify));
                 }
-            }
+                !key.trust.pinned()
+                    || o.h1_open != 0
+                    || o.h2.is_some()
+                    || o.probing
+                    || Arc::strong_count(&o.notify) > 1
+            });
         }
         for n in woken {
             n.notify_waiters();
@@ -692,8 +703,10 @@ enum Dialed {
 /// `connect_timeout` budget for all of it, abortable throughout.
 async fn dial(key: &Key, cancel: &Cancel, connect_timeout: Duration) -> Result<Dialed, HttpError> {
     let stage = AtomicU8::new(0);
-    tokio::select! {
-        r = tokio::time::timeout(connect_timeout, dial_steps(key, &stage, cancel)) => match r {
+    let mut diagnostic = None;
+    let start = Instant::now();
+    let result = tokio::select! {
+        r = tokio::time::timeout(connect_timeout, dial_steps(key, &stage, cancel, &mut diagnostic)) => match r {
             Ok(r) => r,
             Err(_) => Err(network(match stage.load(Ordering::SeqCst) {
                 0 => format!("could not resolve {}: timed out", key.host),
@@ -703,10 +716,27 @@ async fn dial(key: &Key, cancel: &Cancel, connect_timeout: Duration) -> Result<D
             })),
         },
         _ = cancel.aborted() => Err(aborted()),
+    };
+    // Preserve the original handshake error even if the diagnostic runs out of time.
+    if let Some(addr) = diagnostic.filter(|addr| key.address.allows(addr.ip())) {
+        key.trust
+            .inspect_async(
+                &key.host,
+                addr,
+                cancel,
+                connect_timeout.saturating_sub(start.elapsed()),
+            )
+            .await;
     }
+    result
 }
 
-async fn dial_steps(key: &Key, stage: &AtomicU8, cancel: &Cancel) -> Result<Dialed, HttpError> {
+async fn dial_steps(
+    key: &Key,
+    stage: &AtomicU8,
+    cancel: &Cancel,
+    diagnostic: &mut Option<SocketAddr>,
+) -> Result<Dialed, HttpError> {
     let t0 = Instant::now();
     let resolved = tokio::net::lookup_host((key.host.as_str(), key.port))
         .await
@@ -719,15 +749,10 @@ async fn dial_steps(key: &Key, stage: &AtomicU8, cancel: &Cancel) -> Result<Dial
 
     let (io, proto): (Box<dyn Io>, Proto) = if key.https {
         stage.store(2, Ordering::SeqCst);
-        let mut b = tls_builder();
-        b.request_alpns(&["h2", "http/1.1"]);
-        let connector = b
-            .build()
-            .map_err(|e| network(format!("TLS setup failed: {e}")))?;
-        let tls = tokio_native_tls::TlsConnector::from(connector)
-            .connect(&key.host, tcp)
-            .await
-            .map_err(|e| network(format!("TLS handshake with {} failed: {e}", key.host)))?;
+        let tls = key
+            .trust
+            .connect_async(&key.host, tcp, diagnostic, cancel)
+            .await?;
         let alpn = tls.get_ref().negotiated_alpn().ok().flatten();
         let proto = if alpn.as_deref() == Some(b"h2") {
             Proto::H2
@@ -1133,7 +1158,7 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
         } else {
             (req, std::borrow::Cow::Borrowed(&hop.headers[..]))
         };
-        let key = Key::of(&hop.url, hop.address.clone())?;
+        let key = Key::of(&hop.url, hop.address.clone(), hop.trust.clone())?;
         let prepared = prepare(&hop.url, &hops.method, &headers, hops.body.as_deref())?;
         let seen = Seen {
             url: &hops.current,

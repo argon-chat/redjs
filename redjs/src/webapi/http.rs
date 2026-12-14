@@ -151,6 +151,7 @@ pub(crate) use sock::Wait;
 pub mod pool;
 
 pub mod cache;
+pub mod tls;
 
 /// Response heads larger than this are a malformed or hostile peer.
 pub(crate) const MAX_HEAD: usize = 64 * 1024;
@@ -246,6 +247,7 @@ impl std::fmt::Display for HttpError {
 
 #[derive(Default)]
 struct CancelState {
+    certificate: std::sync::OnceLock<(String, String)>,
     aborted: AtomicBool,
     /// A `try_clone` of the blocking transport's live socket, present only
     /// while one is open.
@@ -264,6 +266,7 @@ struct CancelState {
 /// own copy, so a request can be cancelled from anywhere that holds one.
 #[derive(Default, Clone)]
 pub struct Cancel {
+    diagnose_certificate: bool,
     state: Arc<CancelState>,
     pub(crate) policy: Option<Arc<NetworkPolicy>>,
     pub(crate) charge: Option<Arc<super::isolate::Charge>>,
@@ -281,6 +284,7 @@ impl Cancel {
             .and_then(|_| super::isolate::response_charge(g));
         let cancel = Arc::new(Self {
             state: Arc::default(),
+            diagnose_certificate: true,
             policy,
             charge,
         });
@@ -302,6 +306,7 @@ impl Cancel {
         }
         Arc::new(Self {
             state: self.state.clone(),
+            diagnose_certificate: false,
             policy: None,
             charge: None,
         })
@@ -360,8 +365,7 @@ impl Cancel {
         self.check()
     }
 
-    #[cfg_attr(feature = "net-h2", allow(dead_code))]
-    fn disarm(&self) {
+    pub(crate) fn disarm(&self) {
         *self.state.socket.lock().unwrap() = None;
     }
 }
@@ -1072,6 +1076,7 @@ pub(crate) struct Hops<'a> {
 
 /// One hop to make.
 pub(crate) struct Hop {
+    trust: tls::Trust,
     pub(crate) url: url::Url,
     pub(crate) address: AddressPolicy,
     /// The request's headers with this hop's `Cookie` applied (when the
@@ -1144,6 +1149,7 @@ impl<'a> Hops<'a> {
             }
         };
         Ok(Hop {
+            trust: tls::Trust::select(&u, self.policy),
             url: u,
             address,
             headers,
@@ -1422,18 +1428,6 @@ pub(crate) fn interleave(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::Sock
     }
 }
 
-/// A TLS connector with the platform's roots (plus, in test builds, the
-/// loopback test identity's certificate).
-pub(crate) fn tls_builder() -> native_tls::TlsConnectorBuilder {
-    #[allow(unused_mut)]
-    let mut b = native_tls::TlsConnector::builder();
-    #[cfg(test)]
-    b.add_root_certificate(
-        native_tls::Certificate::from_pem(TEST_ROOT_PEM).expect("test certificate"),
-    );
-    b
-}
-
 fn plan_hop(
     cancel: &Cancel,
     hop: &Hop,
@@ -1442,6 +1436,12 @@ fn plan_hop(
     read_disk: bool,
 ) -> Result<cache::Planned, HttpError> {
     cancel.check()?;
+    if hop.trust.pinned() {
+        if mode == cache::CacheMode::OnlyIfCached {
+            return Err(cache::miss(hop.url.as_str()));
+        }
+        return Ok(cache::Planned::off());
+    }
     let mut planned = cache::plan(
         cancel,
         method,
@@ -1459,10 +1459,12 @@ fn plan_hop(
 /// callers set their own budget for what follows.
 pub(crate) fn connect(
     u: &url::Url,
+    trust: &tls::Trust,
     connect_timeout: Duration,
     cancel: &Cancel,
     address: AddressPolicy,
 ) -> Result<Stream, HttpError> {
+    let started = std::time::Instant::now();
     let host = dial_host(u)?;
     let port = u
         .port_or_known_default()
@@ -1479,7 +1481,13 @@ pub(crate) fn connect(
     let mut tcp: Option<TcpStream> = None;
     for a in interleave(addrs) {
         cancel.check()?;
-        match TcpStream::connect_timeout(&a, connect_timeout) {
+        let remaining = connect_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(HttpError::network(format!(
+                "connection to {host}:{port} timed out"
+            )));
+        }
+        match TcpStream::connect_timeout(&a, remaining) {
             Ok(s) => {
                 tcp = Some(s);
                 break;
@@ -1498,45 +1506,26 @@ pub(crate) fn connect(
 
     // Armed BEFORE the TLS handshake so an abort during it lands too.
     cancel.arm(&tcp)?;
-    let polled = Polled::new(
-        tcp,
-        cancel.clone(),
-        Wait::Block {
+    let wait = started
+        .checked_add(connect_timeout)
+        .map(Wait::Until)
+        .unwrap_or(Wait::Block {
             budget: connect_timeout,
-        },
-    )
-    .map_err(|e| HttpError::network(format!("could not configure the socket: {e}")))?;
+        });
+    let polled = Polled::new(tcp, cancel.clone(), wait)
+        .map_err(|e| HttpError::network(format!("could not configure the socket: {e}")))?;
 
     if !secure {
         return Ok(Stream::Plain(polled));
     }
-    let connector = tls_builder()
-        .build()
-        .map_err(|e| HttpError::network(format!("TLS setup failed: {e}")))?;
-    // The socket blocks (in readiness waits) underneath, so the handshake runs
-    // in one call: schannel never sees `WouldBlock` or a timed-out read.
-    let started = Instant::now();
-    match connector.connect(&host, polled) {
-        Ok(s) => Ok(Stream::Tls(Box::new(s))),
-        Err(_) if cancel.is_aborted() => Err(HttpError::new(
-            ErrorKind::Aborted,
-            "the request was aborted",
-        )),
-        Err(native_tls::HandshakeError::WouldBlock(_)) => Err(HttpError::network(format!(
-            "TLS handshake with {host} stalled"
-        ))),
-        Err(native_tls::HandshakeError::Failure(e)) => {
-            if started.elapsed() >= connect_timeout {
-                Err(HttpError::network(format!(
-                    "TLS handshake with {host} timed out"
-                )))
-            } else {
-                Err(HttpError::network(format!(
-                    "TLS handshake with {host} failed: {e}"
-                )))
-            }
-        }
-    }
+    trust
+        .connect(
+            &host,
+            polled,
+            cancel,
+            connect_timeout.saturating_sub(started.elapsed()),
+        )
+        .map(|s| Stream::Tls(Box::new(s)))
 }
 
 /// The request line + headers exactly as they go on the wire (blocking
@@ -1675,8 +1664,7 @@ pub(crate) fn read_head<R: Read>(r: &mut R, cancel: &Cancel) -> Result<(Head, Ve
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "net-h2", allow(dead_code))]
 fn round_trip(
-    u: &url::Url,
-    address: AddressPolicy,
+    hop: &Hop,
     method: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
@@ -1685,7 +1673,8 @@ fn round_trip(
     url_now: &str,
     redirected: bool,
 ) -> Result<(Head, Vec<u8>, Option<std::net::SocketAddr>), HttpError> {
-    let mut stream = connect(u, req.connect_timeout, cancel, address)?;
+    let u = &hop.url;
+    let mut stream = connect(u, &hop.trust, req.connect_timeout, cancel, hop.address.clone())?;
     stream.set_wait(Wait::Block {
         budget: req.io_timeout,
     });
@@ -1879,8 +1868,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
             (req, std::borrow::Cow::Borrowed(&hop.headers[..]))
         };
         let result = round_trip(
-            &hop.url,
-            hop.address.clone(),
+            &hop,
             &hops.method,
             &headers,
             hops.body.as_deref(),

@@ -850,6 +850,7 @@ fn io_thread(ctx: Ctx, id: u64, sh: Arc<Shared>, ws_url: url::Url, protocols: Ve
             failure: Some(msg),
         },
     };
+    sh.cancel.disarm();
     if let Some(ref why) = end.failure {
         // The JS-visible `error` event carries no detail, by specification. The
         // reason still has to be findable, so it goes here.
@@ -873,7 +874,8 @@ fn connect_and_run(
     protocols: Vec<String>,
 ) -> Result<LoopEnd, String> {
     let http_url = to_http_url(&ws_url)?;
-    let mut stream = http::connect(&http_url, CONNECT_TIMEOUT, &sh.cancel, sh.address.clone())
+    let trust = http::tls::Trust::select(&ws_url, sh.cancel.policy.as_deref());
+    let mut stream = http::connect(&ws_url, &trust, CONNECT_TIMEOUT, &sh.cancel, sh.address.clone())
         .map_err(|e| e.message)?;
 
     let mut key = [0u8; 16];
@@ -1888,6 +1890,7 @@ unsafe fn deliver(
     origin: &str,
     binary: BinaryType,
     ev: Incoming,
+    cancel: &http::Cancel,
 ) -> bool {
     match ev {
         Incoming::Open => {
@@ -1914,9 +1917,8 @@ unsafe fn deliver(
             false
         }
         Incoming::Error(_) => {
-            // Browsers dispatch a plain Event here and expose no reason; the
-            // reason went to stderr from the I/O thread.
             let e = events::new_trusted_event(g, "error");
+            cancel.attach_certificate(g, e);
             events::dispatch(g, obj, e);
             false
         }
@@ -1976,7 +1978,7 @@ pub unsafe fn pump(g: *mut c_void) {
                 Some(d) => (d.origin.clone(), d.binary_type),
                 None => (String::new(), BinaryType::Blob),
             };
-            if deliver(g, obj, &origin, binary, ev) {
+            if deliver(g, obj, &origin, binary, ev, &sh.cancel) {
                 // `close` was the last event this socket can produce.
                 finished.push(id);
                 break;

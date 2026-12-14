@@ -855,3 +855,54 @@ fn happy_eyeballs_orders_families_alternately() {
     );
     assert_eq!(interleave(vec![v4(1), v6(1)]), vec![v4(1), v6(1)]);
 }
+
+#[test]
+fn certificate_pins_partition_both_pools_before_writing_requests() {
+    use crate::webapi::http::tls::{add_certificate_pin as add, remove_certificate_pin as remove};
+    for protocol in ["http/1.1", "h2"] {
+        // Security.framework's test acceptor cannot select h2 via ALPN.
+        if cfg!(target_vendor = "apple") && protocol == "h2" {
+            continue;
+        }
+        let (port, stats) = h2_server(Some(&[protocol]), H2Mode::Normal);
+        let origin = format!("https://localhost:{port}");
+        let req = get(&format!("{origin}/n/1"));
+        let first = send(&req, &Cancel::default()).unwrap();
+        let wrong = "00".repeat(32);
+        add(&origin, &wrong).unwrap();
+        let refused = Cancel::default();
+        assert!(send(&req, &refused).is_err());
+        assert_eq!(stats.streams.load(Ordering::SeqCst), 1);
+        let (name, fp) = refused.state.certificate.get().unwrap();
+        assert_eq!(name, &origin);
+        add(&origin, fp).unwrap();
+        let pinned = send(&req, &Cancel::default()).unwrap();
+        assert_ne!(first.connection_id, pinned.connection_id);
+        assert!(send(&req, &Cancel::default()).unwrap().reused);
+        remove(&origin, fp).unwrap();
+        assert!(send(&req, &Cancel::default()).is_err());
+        remove(&origin, &wrong).unwrap();
+        assert_ne!(
+            send(&req, &Cancel::default()).unwrap().connection_id,
+            pinned.connection_id
+        );
+        assert_eq!(stats.streams.load(Ordering::SeqCst), 4);
+    }
+}
+
+#[test]
+fn certificate_pins_retire_unused_pool_keys() {
+    use crate::webapi::http::tls::{add_certificate_pin as add, remove_certificate_pin as remove};
+    let (port, _) = h2_server(Some(&["http/1.1"]), H2Mode::Normal);
+    let name = format!("https://localhost:{port}");
+    for n in 1..=3 {
+        let pin = format!("{n:064x}");
+        add(&name, &pin).unwrap();
+        assert!(send(&get(&name), &Cancel::default()).is_err());
+        remove(&name, &pin).unwrap();
+    }
+    std::thread::sleep(REAP_EVERY + Duration::from_secs(1));
+    assert!(!lock()
+        .keys()
+        .any(|key| key.port == port && key.trust.pinned()));
+}
