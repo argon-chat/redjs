@@ -15,6 +15,7 @@ pub type ErrorHandler = unsafe fn(*mut c_void, u64);
 thread_local! {
     static ERRORS: RefCell<HashMap<usize, ErrorHandler>> = RefCell::new(HashMap::new());
     static POLICIES: RefCell<HashMap<usize, Arc<NetworkPolicy>>> = RefCell::new(HashMap::new());
+    static FAILED: RefCell<HashMap<usize, (usize, std::time::Instant)>> = RefCell::new(HashMap::new());
     static BUDGETS: RefCell<HashMap<usize, Arc<dyn ByteBudget>>> = RefCell::new(HashMap::new());
 }
 
@@ -23,22 +24,37 @@ pub trait ByteBudget: Send + Sync {
     /// `false` when the bytes do not fit; the owner then ends the isolate.
     fn reserve(&self, bytes: usize) -> bool;
     fn release(&self, bytes: usize);
+    /// Total held bytes for deciding whether a failed response retry can collect again.
+    fn held_bytes(&self) -> usize {
+        0
+    }
     /// A recoverable reservation for optional buffering or a fallible storage write.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reserve(bytes)
+    }
+    /// Whether this isolate can still access scoped storage.
+    fn storage_active(&self) -> bool {
+        true
     }
 }
 
 /// Bytes held against a budget, given back when dropped.
 pub(crate) struct Charge {
     budget: Arc<dyn ByteBudget>,
+    response: Option<crate::context::ContextId>,
     bytes: AtomicUsize,
 }
 
 impl Charge {
+    #[cfg(feature = "storages")]
+    pub(crate) fn storage_active(&self) -> bool {
+        self.budget.storage_active()
+    }
+
     pub(crate) fn child(&self) -> Arc<Self> {
         Arc::new(Self {
             budget: self.budget.clone(),
+            response: self.response,
             bytes: AtomicUsize::new(0),
         })
     }
@@ -83,6 +99,15 @@ impl Charge {
 
     pub(crate) fn resize(&self, size: usize) -> std::io::Result<()> {
         let held = self.bytes.load(Ordering::Acquire);
+        if let Some(owner) = self.response {
+            if self.try_resize(size) || self.retry(owner, held, size) {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                OVER_BUDGET,
+            ));
+        }
         if size > held && !self.grow(size - held) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::OutOfMemory,
@@ -93,6 +118,101 @@ impl Charge {
             self.shrink(held - size);
         }
         Ok(())
+    }
+}
+
+pub(crate) fn response_charge(g: *mut c_void) -> Option<Arc<Charge>> {
+    let mut charge = charge(g)?;
+    Arc::get_mut(&mut charge)?.response = Some(crate::context::id_of(g)?);
+    Some(charge)
+}
+
+#[cfg(test)]
+thread_local! { static FORCED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "workers")]
+impl Charge {
+    fn retry(&self, owner: crate::context::ContextId, held: usize, size: usize) -> bool {
+        use std::time::{Duration, Instant};
+        // Every realm on the app thread shares a heap and a collection cooldown.
+        thread_local! { static NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+        let bytes = size - held;
+        for attempt in 0..2 {
+            let reservation = self.child();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let queued = super::messaging::run_on(owner, move |g| {
+                let reserve = || reservation.try_resize(bytes);
+                if !reserve() {
+                    let key = g as usize;
+                    // This response will be dropped on rejection. Its partially buffered
+                    // bytes must not count as a release that permits another collection.
+                    let used = || reservation.budget.held_bytes().saturating_sub(held);
+                    let blocked = FAILED.with(|failed| {
+                        failed.borrow().get(&key).is_some_and(|(floor, at)| {
+                            at.elapsed() < Duration::from_secs(5) && used() >= *floor
+                        })
+                    });
+                    if blocked {
+                        return;
+                    }
+                    if let Some(delay) = NEXT
+                        .get()
+                        .and_then(|next| next.checked_duration_since(Instant::now()))
+                    {
+                        let _ = tx.send(Err(delay));
+                        return;
+                    }
+                    #[cfg(test)]
+                    FORCED.with(|n| n.set(n.get() + 1));
+                    // SAFETY: this task runs on the live context's own thread.
+                    unsafe { glue::rjs_gc(g, 0) };
+                    let fits = reserve();
+                    let now = Instant::now();
+                    let cooldown = if !fits && crate::realm::is_realm(g) {
+                        1000
+                    } else {
+                        25
+                    };
+                    NEXT.set(Some(now + Duration::from_millis(cooldown)));
+                    FAILED.with(|failed| {
+                        let mut failed = failed.borrow_mut();
+                        if fits {
+                            failed.remove(&key);
+                        } else {
+                            failed.insert(key, (used(), now));
+                        }
+                    });
+                    if !fits {
+                        return;
+                    }
+                }
+                // Dropping an unanswered or late reply releases its reservation.
+                let _ = tx.send(Ok(reservation));
+            });
+            if !queued {
+                return false;
+            }
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(reserved)) => {
+                    self.bytes
+                        .fetch_add(reserved.bytes.swap(0, Ordering::AcqRel), Ordering::AcqRel);
+                    return true;
+                }
+                // Only the blocking body reader waits. The owner must keep pumping.
+                Ok(Err(delay)) if attempt == 0 && delay <= Duration::from_millis(25) => {
+                    std::thread::sleep(delay)
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(feature = "workers"))]
+impl Charge {
+    fn retry(&self, _: crate::context::ContextId, _: usize, _: usize) -> bool {
+        false
     }
 }
 
@@ -114,6 +234,7 @@ pub(crate) fn charge(g: *mut c_void) -> Option<Arc<Charge>> {
         b.borrow().get(&(g as usize)).map(|budget| {
             Arc::new(Charge {
                 budget: budget.clone(),
+                response: None,
                 bytes: AtomicUsize::new(0),
             })
         })
@@ -144,6 +265,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     if let Some(policy) = POLICIES.with(|p| p.borrow_mut().remove(&gone.key)) {
         policy.close();
     }
+    FAILED.with(|f| f.borrow_mut().remove(&gone.key));
     BUDGETS.with(|b| b.borrow_mut().remove(&gone.key));
     ERRORS.with(|errors| errors.borrow_mut().remove(&gone.key));
 }
@@ -399,11 +521,15 @@ mod tests {
 
     #[derive(Default)]
     struct Counted {
+        stopped: std::sync::atomic::AtomicBool,
         limit: usize,
         held: AtomicUsize,
     }
 
     impl ByteBudget for Counted {
+        fn held_bytes(&self) -> usize {
+            self.held.load(Ordering::Acquire)
+        }
         fn reserve(&self, bytes: usize) -> bool {
             self.held
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -414,6 +540,48 @@ mod tests {
         fn release(&self, bytes: usize) {
             self.held.fetch_sub(bytes, Ordering::AcqRel);
         }
+        fn storage_active(&self) -> bool {
+            !self.stopped.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn response_pressure_backs_off_until_bytes_are_released() {
+        let budget = Arc::new(Counted {
+            limit: 4096,
+            ..Default::default()
+        });
+        let c = granted(budget.clone());
+        assert!(budget.reserve(4096));
+        let before = FORCED.get();
+        let requests = |count| {
+            let charges: Vec<_> = (0..count)
+                .map(|_| response_charge(c.raw()).unwrap())
+                .collect();
+            let work = std::thread::spawn(move || {
+                for charge in charges {
+                    assert!(charge.resize(2048).is_err());
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            });
+            while !work.is_finished() {
+                unsafe {
+                    crate::web::pump(
+                        c.raw(),
+                        crate::web::PUMP_MICROTASKS | crate::web::PUMP_TIMERS,
+                        std::ptr::null_mut(),
+                    )
+                };
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            work.join().unwrap();
+        };
+        requests(8);
+        assert_eq!(FORCED.get() - before, 1);
+        budget.release(1024);
+        requests(2);
+        assert_eq!(FORCED.get() - before, 2);
+        unsafe { crate::agent::destroy(c.raw(), None).unwrap() };
     }
 
     fn granted(budget: Arc<Counted>) -> Context {
@@ -468,6 +636,17 @@ mod tests {
             assert_eq!(budget.held.load(Ordering::Acquire), 0);
         }
         ok(&b, "(sessionStorage.x='tmp',localStorage.x='value',true)");
+        full.stopped.store(true, Ordering::Release);
+        for js in [
+            "localStorage.x",
+            "sessionStorage.getItem('x')",
+            "localStorage.setItem('x','late')",
+            "localStorage.clear()",
+            "Object.keys(localStorage)",
+        ] {
+            assert!(b.eval(js).is_err(), "{js}");
+        }
+        ok(&a, "localStorage.x==='value'");
         area.close();
         assert!(area.clear().is_err());
         assert!(area.delete("x").is_err());

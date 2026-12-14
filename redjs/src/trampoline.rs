@@ -194,7 +194,7 @@ pub fn slots_total() -> u32 {
 #[inline(always)]
 pub(crate) unsafe fn dispatch(i: usize, g: *mut c_void, cf: *mut c_void) -> u64 {
     let slot = &DISPATCH[i];
-    match slot.kind.load(Ordering::Acquire) {
+    let result = match slot.kind.load(Ordering::Acquire) {
         KIND_BARE => {
             let call: BareFn = core::mem::transmute(slot.function.load(Ordering::Relaxed));
             call(g, cf)
@@ -204,7 +204,9 @@ pub(crate) unsafe fn dispatch(i: usize, g: *mut c_void, cf: *mut c_void) -> u64 
             call(g, cf, slot.data.load(Ordering::Relaxed) as _)
         }
         _ => ENC_UNDEFINED,
-    }
+    };
+    crate::glue::rjs_check_termination(g);
+    result
 }
 
 unsafe extern "C" fn shared_closure(g: *mut c_void, cf: *mut c_void, data: *mut c_void) -> u64 {

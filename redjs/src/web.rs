@@ -146,6 +146,16 @@ pub(crate) fn schedule_native(g: *mut c_void, delay_ms: f64, task: NativeTask) {
         .push((deadline, task));
 }
 
+/// Run a native task on the requesting context, discarding it if that context has gone.
+pub fn schedule_for(
+    g: *mut c_void,
+    id: crate::context::ContextId,
+    delay_ms: f64,
+    task: NativeTask,
+) {
+    schedule_native_from(g, Some(id), delay_ms, task);
+}
+
 /// [`schedule_native`] from ANOTHER thread, for the context `id` that asked.
 /// The task is dropped unrun when the context at `g` is no longer `id`: torn
 /// down (its scheduler entry is gone and must not be re-created, or the task
@@ -1748,7 +1758,7 @@ mod native_from_tests {
         unsafe { install(g) };
         let old = crate::context::id_of(g);
         assert!(old.is_some());
-        schedule_native_from(g, old, 0.0, Box::new(|_| {}));
+        schedule_for(g, old.unwrap(), 0.0, Box::new(|_| {}));
         assert!(has_scheduler(g), "the live context gets it");
         let new = unsafe { crate::context::register(g) };
         assert_ne!(Some(new), old);
@@ -1756,7 +1766,7 @@ mod native_from_tests {
         // Dropping the task is observable: it owns this, and lets go of it.
         let owned = std::sync::Arc::new(());
         let held = std::sync::Arc::clone(&owned);
-        schedule_native_from(g, old, 0.0, Box::new(move |_| drop(held)));
+        schedule_for(g, old.unwrap(), 0.0, Box::new(move |_| drop(held)));
         assert!(!has_scheduler(g), "nothing re-created for the old context");
         assert_eq!(
             std::sync::Arc::strong_count(&owned),

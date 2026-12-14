@@ -283,6 +283,7 @@ extern "C" {
     /// See `crate::agent`.
     pub fn rjs_agent_prepare(g: *mut c_void) -> *mut c_void;
     pub fn rjs_agent_request_termination(vm: *mut c_void);
+    pub fn rjs_check_termination(g: *mut c_void);
     pub fn rjs_agent_terminating(g: *mut c_void) -> i32;
     pub fn rjs_agent_set_heap_limit(g: *mut c_void, bytes: u64) -> i32;
     pub fn rjs_source_features() -> u32;

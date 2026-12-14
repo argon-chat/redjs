@@ -875,7 +875,7 @@ fn connect_and_run(
 ) -> Result<LoopEnd, String> {
     let http_url = to_http_url(&ws_url)?;
     let trust = http::tls::Trust::select(&ws_url, sh.cancel.policy.as_deref());
-    let mut stream = http::connect(&ws_url, &trust, CONNECT_TIMEOUT, &sh.cancel, sh.address)
+    let mut stream = http::connect(&ws_url, &trust, CONNECT_TIMEOUT, &sh.cancel, sh.address.clone())
         .map_err(|e| e.message)?;
 
     let mut key = [0u8; 16];

@@ -344,6 +344,12 @@ fn terminate_stops_an_empty_loop_after_it_tiered_up() {
 }
 
 #[test]
+fn terminate_survives_nested_c_api_calls_in_constructors() {
+    let out = terminate_after("for (;;) new DOMException()", Duration::from_millis(150));
+    assert!(!out.ran_again);
+}
+
+#[test]
 fn terminate_stops_a_loop_of_native_calls() {
     let out = terminate_after(
         "const big = Array.from({ length: 5000 }, (_, i) => ({ i, s: 'v' + i })); while (true) JSON.stringify(big);",

@@ -738,14 +738,11 @@ async fn dial_steps(
     diagnostic: &mut Option<SocketAddr>,
 ) -> Result<Dialed, HttpError> {
     let t0 = Instant::now();
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((key.host.as_str(), key.port))
+    let resolved = tokio::net::lookup_host((key.host.as_str(), key.port))
         .await
-        .map_err(|e| network(format!("could not resolve {}: {e}", key.host)))?
-        .filter(|addr| key.address.allows(addr.ip()))
-        .collect();
-    if addrs.is_empty() {
-        return Err(network(format!("could not resolve {}", key.host)));
-    }
+        .map_err(|e| network(format!("could not resolve {}: {e}", key.host)))?;
+    let addrs =
+        super::permitted_addresses(&key.host, &key.address, cancel.policy.as_deref(), resolved)?;
     stage.store(1, Ordering::SeqCst);
     let (tcp, addr) = race_connect(&key.host, key.port, interleave(addrs)).await?;
     let _ = tcp.set_nodelay(true);
@@ -1161,7 +1158,7 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
         } else {
             (req, std::borrow::Cow::Borrowed(&hop.headers[..]))
         };
-        let key = Key::of(&hop.url, hop.address, hop.trust.clone())?;
+        let key = Key::of(&hop.url, hop.address.clone(), hop.trust.clone())?;
         let prepared = prepare(&hop.url, &hops.method, &headers, hops.body.as_deref())?;
         let seen = Seen {
             url: &hops.current,
@@ -1221,6 +1218,21 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
     }
 }
 
+async fn reserve_response(
+    charge: &Arc<super::super::isolate::Charge>,
+    size: usize,
+) -> Result<(), HttpError> {
+    if charge.try_resize(size) {
+        return Ok(());
+    }
+    // A collection waits for the JS thread. Keep the shared network reactor free.
+    let charge = charge.clone();
+    tokio::task::spawn_blocking(move || charge.resize(size))
+        .await
+        .map_err(|e| network(e.to_string()))?
+        .map_err(|e| HttpError::new(ErrorKind::OverBudget, e.to_string()))
+}
+
 /// An answer the cache served, or a 304 refreshed (`net`: the connection that
 /// carried the 304).
 async fn from_cache(
@@ -1244,9 +1256,7 @@ async fn from_cache(
         &entry.body,
     );
     if let Some(charge) = &cancel.charge {
-        charge
-            .resize(entry.body.len())
-            .map_err(|e| HttpError::new(ErrorKind::OverBudget, e.to_string()))?;
+        reserve_response(charge, entry.body.len()).await?;
     }
     let body = if entry.coded {
         decode_off_thread(
@@ -1279,7 +1289,7 @@ async fn decode_off_thread(
     body: Vec<u8>,
     charge: Option<Arc<super::super::isolate::Charge>>,
 ) -> Result<Vec<u8>, HttpError> {
-    if enc.is_some() && body.len() > 256 * 1024 {
+    if enc.is_some() && (charge.is_some() || body.len() > 256 * 1024) {
         let enc = enc.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             super::decode_charged(enc.as_deref(), body, charge.as_deref())
@@ -1371,6 +1381,9 @@ async fn exchange(
                 });
             }
             Err(f) => {
+                if f.error.kind == ErrorKind::OverBudget {
+                    forget_h2(key, id);
+                }
                 let reuse_rule =
                     !f.unsent && !f.answered && reused && idempotent(method) && !reuse_retry_spent;
                 if (f.unsent || reuse_rule) && retries < MAX_RETRIES && !cancel.is_aborted() {
@@ -1657,11 +1670,13 @@ async fn attempt(
                         });
                     }
                     if let Some(charge) = &cancel.charge {
-                        charge.resize(body.len() + d.len()).map_err(|e| Failure {
-                            error: HttpError::new(ErrorKind::OverBudget, e.to_string()),
-                            unsent: false,
-                            answered: true,
-                        })?;
+                        reserve_response(charge, body.len() + d.len())
+                            .await
+                            .map_err(|error| Failure {
+                                error,
+                                unsent: false,
+                                answered: true,
+                            })?;
                     }
                     body.extend_from_slice(&d);
                     if let Some(o) = observer {
