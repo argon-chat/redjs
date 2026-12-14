@@ -1112,6 +1112,9 @@ impl Server {
                 return;
             }
             let Some(p) = e.queue.pop_front() else { return };
+            if self.scoped && !inboxes().lock().unwrap().contains_key(&p.ctx().0) {
+                continue;
+            }
             match p {
                 Pending::Open { ctx, req, version } => {
                     if let Err(err) = self.ensure_handle(name) {
@@ -2257,6 +2260,28 @@ fn step(
 #[cfg(test)]
 mod inspection_tests {
     use super::*;
+    #[test]
+    fn a_queued_open_cannot_start_after_its_isolate_has_gone() {
+        let mut server = Server::new(Box::new(super::super::memory::MemoryBackend::new(1 << 20)));
+        server.scoped = true;
+        let ctx = ContextId(u64::MAX - 103);
+        register_inbox(ctx);
+        server.handle(
+            ToServer::Open {
+                ctx,
+                req: 1,
+                name: vec![111],
+                version: None,
+            },
+            None,
+        );
+        drop_inbox(ctx);
+        server.settle();
+        assert!(server.conns.is_empty());
+        assert!(server.txs.is_empty());
+        assert!(server.dbs.is_empty());
+    }
+
     #[test]
     fn inspection_refuses_active_writer_without_aborting_it() {
         let name: Vec<u16> = "busy-inspection".encode_utf16().collect();

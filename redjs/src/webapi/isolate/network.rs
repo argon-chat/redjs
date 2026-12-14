@@ -209,6 +209,9 @@ impl NetworkPolicy {
         encoded: bool,
     ) -> Result<AddressPolicy, String> {
         let url = url::Url::parse(raw).map_err(|_| "The grant requires an absolute network URL")?;
+        if self.closed() {
+            return Err("The isolate has closed".into());
+        }
         let (patterns, secure, plain) = if websocket {
             (&self.websocket, "wss", "ws")
         } else {
@@ -299,7 +302,8 @@ impl NetworkPolicy {
         !self.installed.swap(true, Ordering::AcqRel)
     }
 
-    pub(super) fn close(&self) {
+    /// Reject new requests and abort all sockets and requests of this isolate.
+    pub fn close(&self) {
         self.revoke_cookies();
         let drained: Vec<_> = self.requests.lock().unwrap().drain(..).collect();
         released(drained.len());
@@ -438,6 +442,8 @@ mod tests {
             (MAX_COOKIE_FIELDS - 1).to_string()
         );
         policy.close();
+        assert!(policy.check(a, false).is_err());
+        assert!(policy.start(&Arc::new(Cancel::default())).is_err());
         jar.clear();
         policy.store_cookies(&url::Url::parse(a).unwrap(), &headers);
         assert!(policy.cookie_request(a, Some(&["late=1"])).is_err());
