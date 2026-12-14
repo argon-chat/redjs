@@ -729,7 +729,11 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
                 http::ErrorKind::Aborted => {
                     super::domexception::create(g, "AbortError", "The operation was aborted")
                 }
-                http::ErrorKind::OverBudget => error_value(g, 2, super::isolate::OVER_BUDGET),
+                http::ErrorKind::OverBudget => super::domexception::create(
+                    g,
+                    "QuotaExceededError",
+                    super::isolate::OVER_BUDGET,
+                ),
                 _ => make_error(g, TYPE_ERR, "", &format!("Failed to fetch {}", e.message)),
             };
             let _ = call(g, d.reject, UNDEF, &[err]);

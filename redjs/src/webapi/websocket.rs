@@ -873,8 +873,8 @@ fn connect_and_run(
     protocols: Vec<String>,
 ) -> Result<LoopEnd, String> {
     let http_url = to_http_url(&ws_url)?;
-    let mut stream =
-        http::connect(&http_url, CONNECT_TIMEOUT, &sh.cancel, sh.address).map_err(|e| e.message)?;
+    let mut stream = http::connect(&http_url, CONNECT_TIMEOUT, &sh.cancel, sh.address.clone())
+        .map_err(|e| e.message)?;
 
     let mut key = [0u8; 16];
     let _ = getrandom::fill(&mut key);

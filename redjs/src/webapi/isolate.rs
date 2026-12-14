@@ -32,6 +32,7 @@ pub trait ByteBudget: Send + Sync {
 /// Bytes held against a budget, given back when dropped.
 pub(crate) struct Charge {
     budget: Arc<dyn ByteBudget>,
+    response: Option<crate::context::ContextId>,
     bytes: AtomicUsize,
 }
 
@@ -39,6 +40,7 @@ impl Charge {
     pub(crate) fn child(&self) -> Arc<Self> {
         Arc::new(Self {
             budget: self.budget.clone(),
+            response: self.response,
             bytes: AtomicUsize::new(0),
         })
     }
@@ -83,6 +85,15 @@ impl Charge {
 
     pub(crate) fn resize(&self, size: usize) -> std::io::Result<()> {
         let held = self.bytes.load(Ordering::Acquire);
+        if let Some(owner) = self.response {
+            if self.try_resize(size) || (collect(owner) && self.try_resize(size)) {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                OVER_BUDGET,
+            ));
+        }
         if size > held && !self.grow(size - held) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::OutOfMemory,
@@ -94,6 +105,38 @@ impl Charge {
         }
         Ok(())
     }
+}
+
+pub(crate) fn response_charge(g: *mut c_void) -> Option<Arc<Charge>> {
+    let mut charge = charge(g)?;
+    Arc::get_mut(&mut charge)?.response = Some(crate::context::id_of(g)?);
+    Some(charge)
+}
+
+#[cfg(feature = "workers")]
+fn collect(owner: crate::context::ContextId) -> bool {
+    use std::time::{Duration, Instant};
+    // Realms share a heap. Coalesce pressure from every realm on the same thread.
+    thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    super::messaging::run_on(owner, move |g| {
+        LAST.with(|last| {
+            if last
+                .get()
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(25))
+            {
+                last.set(Some(Instant::now()));
+                // SAFETY: this task runs on the live context's own thread.
+                unsafe { glue::rjs_gc(g, 0) };
+            }
+        });
+        let _ = tx.send(());
+    }) && rx.recv_timeout(Duration::from_secs(2)).is_ok()
+}
+
+#[cfg(not(feature = "workers"))]
+fn collect(_: crate::context::ContextId) -> bool {
+    false
 }
 
 impl Drop for Charge {
@@ -114,6 +157,7 @@ pub(crate) fn charge(g: *mut c_void) -> Option<Arc<Charge>> {
         b.borrow().get(&(g as usize)).map(|budget| {
             Arc::new(Charge {
                 budget: budget.clone(),
+                response: None,
                 bytes: AtomicUsize::new(0),
             })
         })
