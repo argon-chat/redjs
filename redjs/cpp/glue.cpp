@@ -1961,22 +1961,25 @@ extern "C" int32_t rjs_arraybuffer_revoke(void* g, uint64_t v)
         return RJS_OK;
     if (impl->isDetachable())
         return RJS_BAD_ARG;
-    impl->unpin();
-    if (!impl->isDetachable()) {
-        impl->pin();
-        return RJS_BAD_ARG;
-    }
     {
         std::lock_guard guard(leaseLock());
-        if (auto found = leaseStates().find(impl); found != leaseStates().end()) {
-            auto& state = *found->second;
-            auto& e = leases()[state.vm];
-            state.revoked = true;
-            e.live -= std::min(e.live, state.length);
-            (e.collections > state.bornAt ? e.untilFull : e.untilNext) += state.length;
-            leaseStates().erase(found);
+        auto found = leaseStates().find(impl);
+        // Not a lease: its pin is someone else's, a hold's included.
+        if (found == leaseStates().end())
+            return RJS_BAD_ARG;
+        impl->unpin();
+        if (!impl->isDetachable()) {
+            impl->pin();
+            return RJS_BAD_ARG;
         }
+        auto& state = *found->second;
+        auto& e = leases()[state.vm];
+        state.revoked = true;
+        e.live -= std::min(e.live, state.length);
+        (e.collections > state.bornAt ? e.untilFull : e.untilNext) += state.length;
+        leaseStates().erase(found);
     }
+    // Outside the lock: detaching runs the lease's release, which takes it.
     impl->detach(vm);
     return RJS_OK;
 }

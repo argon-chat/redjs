@@ -351,6 +351,11 @@ fn a_held_buffer_keeps_its_bytes_until_unheld() {
             .unwrap();
         let held = c.arraybuffer_hold(plain);
         assert!(held.is_held());
+        assert!(
+            c.arraybuffer_revoke(plain).is_err(),
+            "only a lease is revoked"
+        );
+        assert_eq!(c.arraybuffer_info(plain).unwrap().byte_length, 64);
         let at = c.arraybuffer_info(plain).unwrap().data as usize;
         let moved = c
             .eval("const t = plain.transfer(); String([plain.byteLength, t.byteLength])")
