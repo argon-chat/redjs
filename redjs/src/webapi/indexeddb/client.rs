@@ -798,7 +798,8 @@ pub(super) unsafe fn src_drain(g: *mut c_void) -> usize {
     let budget = Duration::from_micros(budget_us as u64);
     let start = Instant::now();
     let mut n = 0usize;
-    while n < cap {
+    let realm = crate::realm::is_realm(g);
+    while n < cap && (!realm || crate::realm::can_dispatch(g)) {
         let Some((m, _charge)) = inbox.take() else {
             break;
         };

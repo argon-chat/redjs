@@ -243,6 +243,7 @@ impl Context {
         bytecode: Option<&Bytecode>,
         module: bool,
     ) -> Result<(Value, bool)> {
+        crate::realm::check_script_entry(self)?;
         let bytecode =
             bytecode.filter(|cache| cache.key == self.source_cache_key(source, url, module));
         let payload = bytecode.map_or(&[][..], Bytecode::payload);

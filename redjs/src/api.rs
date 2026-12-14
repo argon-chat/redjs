@@ -224,6 +224,7 @@ impl Context {
     }
 
     pub fn eval_named(&self, src: &str, url: &str) -> Result<Value> {
+        crate::realm::check_script_entry(self)?;
         let _profile_context = crate::profiling::ContextScope::enter(self.g as usize);
         let _profile = crate::profiling::span("js", "Evaluate JavaScript");
         let mut out = 0u64;
@@ -265,6 +266,7 @@ impl Context {
 
     /// Imports a registered module, returning a promise for its namespace.
     pub fn import_module(&self, url: &str) -> Result<Value> {
+        crate::realm::check_script_entry(self)?;
         let mut out = 0;
         let status = unsafe { glue::rjs_import_module(self.g, url.as_ptr(), url.len(), &mut out) };
         check(status, out)
@@ -272,6 +274,7 @@ impl Context {
 
     /// Loads and evaluates the module without resolving a promise with its potentially thenable namespace.
     pub fn load_module(&self, url: &str) -> Result<Value> {
+        crate::realm::check_script_entry(self)?;
         let mut out = 0;
         let status = unsafe { glue::rjs_load_module(self.g, url.as_ptr(), url.len(), &mut out) };
         check(status, out)
@@ -442,6 +445,7 @@ impl Context {
     }
 
     pub fn call(&self, f: Value, this: Value, args: &[Value]) -> Result<Value> {
+        crate::realm::check_script_entry(self)?;
         let _profile = unsafe { crate::profiling::js_span(self.g, f.0, "JavaScript callback") };
         let mut out = 0u64;
         let status = unsafe {
@@ -458,6 +462,7 @@ impl Context {
     }
 
     pub fn construct(&self, ctor: Value, args: &[Value]) -> Result<Value> {
+        crate::realm::check_script_entry(self)?;
         let mut out = 0u64;
         let status = unsafe {
             glue::rjs_construct(

@@ -46,6 +46,7 @@ impl RealmContext {
     }
 
     /// Runs one task. Returns `None` if the realm cannot run or the task was interrupted.
+    /// Host script entry through `Context` returns `Error::BadArg` while this VM has a realm deadline.
     pub fn turn<R>(&self, f: impl FnOnce(&Context) -> R) -> Option<R> {
         if crate::context::id_of(self.raw()) != Some(self.id) {
             return None;
@@ -111,6 +112,26 @@ pub fn is_realm(g: *mut c_void) -> bool {
 
 fn in_turn(g: *mut c_void) -> bool {
     TURNS.with(|t| t.borrow().iter().any(|turn| turn.g == g as usize))
+}
+
+/// A task deadline belongs to the whole VM, even when a host call changes globals.
+#[inline]
+pub(crate) fn check_script_entry(context: &Context) -> crate::api::Result<()> {
+    if !any() {
+        return Ok(());
+    }
+    TURNS.with_borrow(|turns| {
+        for turn in turns {
+            if turn.g == context.raw() as usize || turn.deadline.get().is_null() {
+                continue;
+            }
+            // SAFETY: the context is live on this thread.
+            if turn.vm == unsafe { crate::capi::JSContextGetGroup(context.raw()) } {
+                return Err(crate::api::Error::BadArg);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Counts a protect (`true`) or unprotect of `v` in context `ctx`. False when the engine call must be

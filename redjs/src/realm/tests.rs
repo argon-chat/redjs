@@ -116,6 +116,41 @@ fn nested_turns_share_only_their_own_realm() {
 }
 
 #[test]
+fn a_realm_deadline_does_not_cover_host_evaluation() {
+    use crate::api::Error::BadArg;
+
+    let host = host();
+    let other = Context::new();
+    let f = host
+        .eval("function mark() { globalThis.entered = true } mark")
+        .unwrap();
+    let realm = guest(&host, Some(1000));
+    realm
+        .context
+        .turn(|c| {
+            assert!(matches!(host.eval("mark()"), Err(BadArg)));
+            assert!(matches!(
+                host.eval_named_with_bytecode("mark()", "host", None),
+                Err(BadArg)
+            ));
+            assert!(matches!(
+                host.eval_module("mark()", "host", None),
+                Err(BadArg)
+            ));
+            assert!(matches!(host.import_module("host"), Err(BadArg)));
+            assert!(matches!(host.load_module("host"), Err(BadArg)));
+            assert!(matches!(host.call(f, Value::undefined(), &[]), Err(BadArg)));
+            assert!(matches!(host.construct(f, &[]), Err(BadArg)));
+            assert_eq!(number(c, "40 + 2"), 42.0);
+            assert_eq!(number(&other, "6 * 7"), 42.0);
+        })
+        .unwrap();
+    assert_eq!(realm.timed_out.get(), 0);
+    assert_eq!(number(&host, "Number('entered' in globalThis)"), 0.0);
+    host_runs(&host);
+}
+
+#[test]
 fn unwind_disarms_the_deadline_and_completes_a_pending_close() {
     let host = host();
     let realm = guest(&host, Some(1000));
@@ -216,6 +251,41 @@ fn an_interrupted_drain_skips_hooks_and_rejections() {
     host_runs(&host);
 }
 
+#[cfg(feature = "indexeddb")]
+#[test]
+fn an_interrupted_indexeddb_checkpoint_stops_the_batch() {
+    use crate::webapi::indexeddb::{self, memory::MemoryBackend, Partition};
+
+    let host = host();
+    let partition = Partition::new(Box::new(|| {
+        Box::new(MemoryBackend::new(indexeddb::DEFAULT_QUOTA))
+    }));
+    let realm = guest(&host, Some(150));
+    realm
+        .context
+        .turn(|c| {
+            // SAFETY: this turn owns the fresh realm on its VM thread.
+            unsafe { indexeddb::install_partition(c.raw(), &partition) }.unwrap();
+            c.eval(
+                "indexedDB.databases().then(() => {
+                    const end = performance.now() + 500;
+                    while (performance.now() < end) {}
+                });
+                indexedDB.databases()",
+            )
+            .unwrap();
+        })
+        .unwrap();
+    // The server processes this query after both requests, before the host pumps.
+    partition.usage().unwrap();
+    let inbox = indexeddb::server::register_inbox(realm.context.id());
+    assert_eq!(inbox.len(), 2);
+    pump(&host);
+    assert_eq!(realm.timed_out.get(), 1);
+    assert_eq!(inbox.len(), 1);
+    host_runs(&host);
+}
+
 #[test]
 fn a_panicking_checkpoint_hook_does_not_block_the_next_drain() {
     thread_local! {
@@ -299,8 +369,8 @@ fn deferred_tasks_each_get_a_checkpoint_and_a_fresh_deadline() {
                  if (seen.has(i)) return;
                  if (drained !== seen.size) missed++;
                  seen.add(i);
-                 const end = Date.now() + 50;
-                 while (Date.now() < end) {}
+                 const end = performance.now() + 50;
+                 while (performance.now() < end) {}
                  Promise.resolve().then(() => drained++);
              });
              for (let j = 0; j < 32; ++j) registry.register({}, j);
@@ -481,7 +551,7 @@ fn each_task_gets_its_own_time() {
     let host = host();
     let realm = guest(&host, Some(80));
     realm.run(
-        "globalThis.done = 0; const spin = () => { const end = Date.now() + 30; while (Date.now() < end); done++ };
+        "globalThis.done = 0; const spin = () => { const end = performance.now() + 30; while (performance.now() < end); done++ };
          for (let i = 0; i < 6; i++) setTimeout(spin, 0)",
     );
     std::thread::sleep(Duration::from_millis(2));
@@ -499,7 +569,7 @@ fn host_deferred_work_survives_an_interrupted_batch() {
          globalThis.registries = Array.from({length: 16}, (_, i) => {
              const registry = new FinalizationRegistry(() => {
                  seen.add(i);
-                 if (first) { first = false; const end = Date.now() + 2000; while (Date.now() < end) {} }
+                 if (first) { first = false; const end = performance.now() + 2000; while (performance.now() < end) {} }
              });
              for (let j = 0; j < 32; ++j) registry.register({}, j);
              return registry;
