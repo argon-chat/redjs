@@ -63,6 +63,33 @@ pub fn context(loader: Rc<dyn ModuleLoader>) -> Result<Context, &'static str> {
     }
 }
 
+pub(crate) struct Hooks {
+    pub resolve: unsafe extern "C" fn(*mut c_void, u64, u64, bool) -> u64,
+    pub fetch: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
+    pub meta: unsafe extern "C" fn(*mut c_void, u64, u64),
+    pub report: unsafe extern "C" fn(*mut c_void, u64),
+}
+
+/// Creates a realm in `host`'s VM with private resolve and fetch hooks: see [`crate::realm`].
+pub fn realm(
+    host: &Context,
+    loader: Rc<dyn ModuleLoader>,
+    options: crate::realm::Options,
+) -> Result<Context, &'static str> {
+    if !source_available() {
+        return Err("This host has no interpreter for module source");
+    }
+    let hooks = Hooks {
+        resolve: redjs_loader_resolve,
+        fetch: redjs_loader_fetch,
+        meta: loader_meta,
+        report: loader_report,
+    };
+    let c = unsafe { crate::realm::create(host, hooks, options)? };
+    LOADERS.with(|loaders| loaders.borrow_mut().insert(c.raw() as usize, loader));
+    Ok(c)
+}
+
 /// One pending fetch. Settle it on the owning VM's thread.
 pub struct Fetch {
     context: Context,

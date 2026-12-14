@@ -207,7 +207,27 @@ pub fn next_work_ms(g: *mut c_void) -> Option<f64> {
         .into_iter()
         .chain(gc)
         .chain(polled)
+        .chain(crate::realm::next_work_ms(g))
         .reduce(f64::min)
+}
+
+/// When realm `g` next has work: its own timers and tasks, or now for a delivery that is ready.
+pub(crate) unsafe fn realm_next_ms(g: *mut c_void) -> Option<f64> {
+    let ready = sources_ready(g).then(now_ms);
+    next_scheduled_ms(g)
+        .into_iter()
+        .chain(ready)
+        .reduce(f64::min)
+}
+
+/// Realm `g` has a task due at `now` or a delivery ready.
+pub(crate) unsafe fn has_work(g: *mut c_void, now: f64) -> bool {
+    next_scheduled_ms(g).is_some_and(|at| at <= now) || sources_ready(g)
+}
+
+unsafe fn sources_ready(g: *mut c_void) -> bool {
+    (ANY_SOURCE.load(Ordering::Acquire) && sources().read().unwrap().iter().any(|s| (s.ready)(g)))
+        || crate::webapi::websocket::has_events(g)
 }
 
 fn next_scheduled_ms(g: *mut c_void) -> Option<f64> {
@@ -636,8 +656,22 @@ pub const PUMP_MICROTASKS: u32 = 4;
 /// flush timing runtime-wide, which is its own decision (m25 indexeddb-design
 /// §4.1 IDB-D1, workers-design §3.2). A worker agent's loop always sets it.
 pub const PUMP_CHECKPOINT_PER_TASK: u32 = 8;
+/// A realm's turn, inside its host's pump: the host does the VM-wide upkeep.
+const PUMP_REALM: u32 = 1 << 31;
 
 pub use crate::ffi::RjsPumpStats;
+
+/// One turn's worth of realm `g`'s tasks, each followed by a checkpoint. Deliveries take what is
+/// ready and never wait: the host's frame is paying.
+pub(crate) unsafe fn pump_realm(g: *mut c_void) {
+    let budget = THREAD_BUDGET_US.with(|b| b.replace(Some(0)));
+    pump(
+        g,
+        PUMP_TIMERS | PUMP_RAF | PUMP_MICROTASKS | PUMP_CHECKPOINT_PER_TASK | PUMP_REALM,
+        core::ptr::null_mut(),
+    );
+    THREAD_BUDGET_US.with(|b| b.set(budget));
+}
 
 unsafe fn fire(g: *mut c_void, cb: u64, args: &[u64], flags: u32, label: &'static str) {
     let mut out = 0u64;
@@ -1108,6 +1142,24 @@ pub enum Checkpoint {
 /// # Safety
 /// `g` must be a live context, on its VM thread.
 pub unsafe fn checkpoint(g: *mut c_void) -> Checkpoint {
+    if crate::realm::any() && crate::realm::is_realm(g) {
+        return crate::realm::turn(g, || realm_checkpoint(g)).unwrap_or(Checkpoint::Nested);
+    }
+    run_checkpoint(g)
+}
+
+/// A realm's checkpoint, inside its turn: its microtasks, then its unhandled rejections, then a
+/// fresh task time for what runs next.
+unsafe fn realm_checkpoint(g: *mut c_void) -> Checkpoint {
+    let done = run_checkpoint(g);
+    if done == Checkpoint::Full {
+        crate::realm::report_rejections(g);
+        crate::realm::renew(g);
+    }
+    done
+}
+
+unsafe fn run_checkpoint(g: *mut c_void) -> Checkpoint {
     let key = g as usize;
     let nested = CHECKPOINTING.with(|c| {
         let mut c = c.borrow_mut();
@@ -1409,16 +1461,20 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         checkpoint(g);
     }
 
-    if flags & (PUMP_TIMERS | PUMP_RAF) != 0 {
+    if flags & (PUMP_TIMERS | PUMP_RAF) != 0 && flags & PUMP_REALM == 0 {
         if let Some(ext) = crate::webapi::gpu_ext::get() {
             ext.pump(g);
         }
     }
 
+    if flags & PUMP_REALM == 0 && crate::realm::any() {
+        crate::realm::pump_hosted(g);
+    }
+
     // Between waves, with no JS on the stack: JSC's own timers (the GC and the
     // sweeper that shrinks the heap — glue.cpp `rjs_run_loop_cycle`), then the
     // allocator's idle sweep of this thread's heaps.
-    if glue::rjs_in_js(g) == 0 {
+    if flags & PUMP_REALM == 0 && glue::rjs_in_js(g) == 0 {
         let started = Instant::now();
         glue::rjs_run_loop_cycle();
         let us = started.elapsed().as_micros() as u64;

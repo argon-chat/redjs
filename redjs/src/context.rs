@@ -102,6 +102,7 @@ fn dec_number(v: u64) -> Option<f64> {
 
 /// Mints a fresh id for `g` and marks its global with it.
 unsafe fn adopt(g: *mut c_void) -> ContextId {
+    crate::realm::address_reused(g);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = "redjs#contextId";
     let mark = glue::rjs_atom_private(g, name.as_ptr(), name.len());
@@ -211,6 +212,32 @@ fn purge(gone: Gone) {
     crate::errors::forget(gone);
     crate::web::forget(gone);
     crate::webapi::forget(gone);
+    if ANY_FORGET_HOOK.load(Ordering::Acquire) {
+        let hooks: Vec<ForgetHook> = forget_hooks().read().unwrap().clone();
+        for hook in hooks {
+            hook(gone.key as *mut c_void, gone.id);
+        }
+    }
+}
+
+/// Told, on the context's thread and with no script to run, that a context is gone: an embedder
+/// registry keyed by its address lets go of it before another context can arrive there.
+pub type ForgetHook = fn(*mut c_void, ContextId);
+
+static ANY_FORGET_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn forget_hooks() -> &'static std::sync::RwLock<Vec<ForgetHook>> {
+    static H: std::sync::OnceLock<std::sync::RwLock<Vec<ForgetHook>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Registers a [`ForgetHook`], process-wide and for good; the same hook twice is a no-op.
+pub fn on_forget(hook: ForgetHook) {
+    let mut hooks = forget_hooks().write().unwrap();
+    if !hooks.iter().any(|h| *h as usize == hook as usize) {
+        hooks.push(hook);
+    }
+    ANY_FORGET_HOOK.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
