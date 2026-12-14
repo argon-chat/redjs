@@ -13,6 +13,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::capi;
 use crate::glue;
 
+pub(super) struct CheckTermination(*mut c_void);
+
+pub(super) unsafe fn check_termination_on_return(g: *mut c_void) -> CheckTermination {
+    CheckTermination(g)
+}
+
+impl Drop for CheckTermination {
+    fn drop(&mut self) {
+        // SAFETY: the native call holds the context until it returns to JSC.
+        unsafe { glue::rjs_check_termination(self.0) }
+    }
+}
+
 pub const UNDEF: u64 = 0xa;
 pub const NULL: u64 = 0x2;
 pub const TRUE: u64 = 0x7;
@@ -1098,6 +1111,7 @@ pub unsafe fn host_create<T>(g: *mut c_void, cls: capi::JSClassRef, proto: u64, 
     if is_cell(proto) {
         capi::JSObjectSetPrototype(g, obj, proto as usize as capi::JSValueRef);
     }
+    glue::rjs_check_termination(g);
     obj as usize as u64
 }
 

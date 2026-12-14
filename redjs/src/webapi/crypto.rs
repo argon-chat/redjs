@@ -24,6 +24,7 @@ unsafe fn is_subtle(g: *mut c_void, receiver: u64) -> bool {
 }
 #[crate::host_fn]
 unsafe fn get_subtle(g: *mut c_void, frame: *mut c_void) -> u64 {
+    let _check = check_termination_on_return(g);
     let Some(bag) = crypto_bag(g, cf_this(frame)) else {
         return throw_type_error(g, "Illegal invocation");
     };
@@ -31,6 +32,7 @@ unsafe fn get_subtle(g: *mut c_void, frame: *mut c_void) -> u64 {
 }
 #[crate::host_fn]
 unsafe fn get_random_values(g: *mut c_void, cf: *mut c_void) -> u64 {
+    let _check = check_termination_on_return(g);
     if crypto_bag(g, cf_this(cf)).is_none() {
         return throw_type_error(g, "Illegal invocation");
     }
@@ -79,6 +81,7 @@ unsafe fn get_random_values(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn random_uuid(g: *mut c_void, cf: *mut c_void) -> u64 {
+    let _check = check_termination_on_return(g);
     if crypto_bag(g, cf_this(cf)).is_none() {
         return throw_type_error(g, "Illegal invocation");
     }
@@ -101,6 +104,7 @@ pub(super) unsafe fn new_uuid(g: *mut c_void) -> u64 {
 /// `algorithm` is a name string or `{ name }` per spec.
 #[crate::host_fn]
 unsafe fn subtle_digest(g: *mut c_void, cf: *mut c_void) -> u64 {
+    let _check = check_termination_on_return(g);
     if !is_subtle(g, cf_this(cf)) {
         return throw_type_error(g, "Illegal invocation");
     }

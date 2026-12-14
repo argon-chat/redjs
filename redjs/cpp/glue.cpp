@@ -286,17 +286,20 @@ extern "C" int32_t rjs_init(const char* options)
             fprintf(stderr, "[redjs] udata_setCommonData failed: %s (%d)\n", u_errorName(err), static_cast<int>(err));
     });
 #endif
+    // JSC selects its interpreter call paths during initialization, before the first VM.
+    bool configured = false;
+    bool valid = true;
+    JSC::initialize([&] {
+        configured = true;
+        if (options && *options)
+            valid = Options::setOptions(options);
 #if REDJS_NO_WASM
-    // The archive leaves WebAssembly out; with it off the engine leaves `WebAssembly` undefined.
-    JSC::initialize([] { Options::useWasm() = false; });
-#else
-    JSC::initialize();
+        Options::useWasm() = false;
 #endif
-    if (options && *options) {
-        if (!Options::setOptions(options))
-            return RJS_BAD_ARG;
-    }
-    return RJS_OK;
+    });
+    if (!configured && options && *options)
+        valid = Options::setOptions(options);
+    return valid ? RJS_OK : RJS_BAD_ARG;
 }
 
 extern "C" int32_t rjs_set_options(const char* options)
@@ -2521,6 +2524,14 @@ extern "C" void* rjs_agent_prepare(void* g)
 extern "C" void rjs_agent_request_termination(void* vm)
 {
     static_cast<VM*>(vm)->notifyNeedTermination();
+}
+
+// C API calls can clear a termination exception while a native callback is on the stack.
+extern "C" void rjs_check_termination(void* g)
+{
+    VM& vm = G(g)->vm();
+    if (vm.hasPendingTermination() && vm.isEntered()) [[unlikely]]
+        vm.throwTerminationExceptionIfNeeded();
 }
 
 // 1 once termination was requested or has run. The agent's thread.
