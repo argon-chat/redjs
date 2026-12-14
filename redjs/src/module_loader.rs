@@ -26,7 +26,8 @@ thread_local! {
 }
 
 pub(crate) fn forget(gone: Gone) {
-    LOADERS.with(|loaders| loaders.borrow_mut().remove(&gone.key));
+    let loader = LOADERS.with(|loaders| loaders.borrow_mut().remove(&gone.key));
+    crate::context::run_cleanup(move || drop(loader));
 }
 
 /// A fresh loader thread selects no AOT image and can run source on builds with an interpreter.

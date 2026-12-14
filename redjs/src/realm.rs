@@ -238,6 +238,29 @@ unsafe fn expire(r: &Realm) {
     }
 }
 
+unsafe fn turn_live(r: &Realm) -> bool {
+    if r.state.get() != State::Live {
+        return false;
+    }
+    // A nested checkpoint can replace the deadline. Read it only while the turn is borrowed.
+    let Some(fired) = TURNS.with(|turns| {
+        let turns = turns.borrow();
+        let turn = turns.iter().find(|t| t.g == r.g)?;
+        let deadline = turn.deadline.get();
+        Some(!deadline.is_null() && glue::rjs_deadline_fired(deadline) != 0)
+    }) else {
+        return false;
+    };
+    if fired {
+        expire(r);
+    }
+    !fired
+}
+
+pub(crate) unsafe fn can_dispatch(g: *mut c_void) -> bool {
+    realm(g).is_some_and(|r| turn_live(&r))
+}
+
 /// Runs `f` under the realm's deadline, sharing an existing turn only in that same realm.
 /// Returns `None` on interruption or refused entry. Non-realm contexts run `f` directly.
 ///
@@ -250,22 +273,13 @@ pub unsafe fn turn<R>(g: *mut c_void, f: impl FnOnce() -> R) -> Option<R> {
     if r.state.get() != State::Live {
         return None;
     }
-    let active = TURNS.with(|t| {
-        t.borrow()
-            .iter()
-            .find(|t| t.vm == r.vm)
-            .map(|t| (t.g, t.deadline.get()))
-    });
-    if let Some((owner, deadline)) = active {
-        if owner != r.g {
-            return None;
-        }
-        if !deadline.is_null() && glue::rjs_deadline_fired(deadline) != 0 {
-            expire(&r);
+    let active = TURNS.with(|t| t.borrow().iter().find(|t| t.vm == r.vm).map(|t| t.g));
+    if let Some(owner) = active {
+        if owner != r.g || !turn_live(&r) {
             return None;
         }
         let out = f();
-        return (r.state.get() == State::Live).then_some(out);
+        return turn_live(&r).then_some(out);
     }
     if glue::rjs_in_js(g) != 0 {
         return None;

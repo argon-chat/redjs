@@ -215,16 +215,18 @@ fn purge(gone: Gone) {
     if ANY_FORGET_HOOK.load(Ordering::Acquire) {
         let hooks: Vec<ForgetHook> = forget_hooks().read().unwrap().clone();
         for hook in hooks {
-            if let Err(payload) =
-                std::panic::catch_unwind(|| hook(gone.key as *mut c_void, gone.id))
-            {
-                // The panic hook already reported it. A custom payload may panic on drop too.
-                if let Err(secondary) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-                {
-                    std::mem::forget(secondary);
-                }
-            }
+            run_cleanup(|| hook(gone.key as *mut c_void, gone.id));
+        }
+    }
+}
+
+/// An embedder panic must not interrupt the remaining context cleanup.
+pub(crate) fn run_cleanup(f: impl FnOnce()) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        // The panic hook already reported it. A custom payload may panic on drop too.
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(secondary);
         }
     }
 }

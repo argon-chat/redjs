@@ -341,6 +341,7 @@ extern "C" {
     ) -> *mut c_void;
     pub fn rjs_is_realm(g: *mut c_void) -> i32;
     pub fn rjs_realm_drain(g: *mut c_void) -> i32;
+    pub(crate) fn rjs_realm_run_deferred(g: *mut c_void) -> i32;
     pub fn rjs_realm_pending(g: *mut c_void) -> i32;
     pub fn rjs_realm_take_rejections(g: *mut c_void) -> u64;
     pub fn rjs_realm_close(g: *mut c_void);

@@ -3465,7 +3465,7 @@ extern "C" int32_t rjs_is_realm(void* g)
     return isRealm(G(g)) ? 1 : 0;
 }
 
-// The realm's deferred tasks, then its microtask queue. RJS_EXCEPTION when a termination stopped it.
+// Only the current task's microtasks. Module linking also uses this inside the current deadline.
 extern "C" int32_t rjs_realm_drain(void* g)
 {
     JSGlobalObject* global = G(g);
@@ -3476,6 +3476,19 @@ extern "C" int32_t rjs_realm_drain(void* g)
         return RJS_BAD_ARG;
     if (vm.hasPendingTermination())
         return RJS_EXCEPTION;
+    global->microtaskQueue().performMicrotaskCheckpoint<false>(vm, [](JSGlobalObject*, JSGlobalObject*) { });
+    return vm.hasPendingTermination() ? RJS_EXCEPTION : RJS_OK;
+}
+
+// 1 for one task, 0 for an empty queue, -1 for interruption. Rust checkpoints and renews between tasks.
+extern "C" int32_t rjs_realm_run_deferred(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    auto* host = realmHostOf(vm);
+    if (!host || !host->realms.contains(global) || vm.hasPendingTermination())
+        return -1;
     while (true) {
         std::optional<Deferred> next;
         {
@@ -3487,12 +3500,10 @@ extern "C" int32_t rjs_realm_drain(void* g)
             }
         }
         if (!next)
-            break;
-        if (!next->ticket->isCancelled() && !runDeferred(vm, global, *next))
-            return RJS_EXCEPTION;
+            return 0;
+        if (!next->ticket->isCancelled())
+            return runDeferred(vm, global, *next) ? 1 : -1;
     }
-    global->microtaskQueue().performMicrotaskCheckpoint<false>(vm, [](JSGlobalObject*, JSGlobalObject*) { });
-    return vm.hasPendingTermination() ? RJS_EXCEPTION : RJS_OK;
 }
 
 // The realm has queued microtasks, deferred work or rejections to report.

@@ -154,6 +154,208 @@ fn deadline_expiry_stops_dispatch_before_returning_to_the_host() {
 }
 
 #[test]
+fn nested_turn_rechecks_its_renewed_deadline_on_return() {
+    let host = host();
+    let realm = guest(&host, Some(100));
+    let out = realm.context.turn(|_| {
+        let nested = realm.context.turn(|c| {
+            c.drain_microtasks();
+            assert!(c.eval("for (;;) {}").is_err());
+        });
+        assert!(nested.is_none());
+        assert_eq!(realm.timed_out.get(), 0);
+    });
+    assert!(out.is_none());
+    assert_eq!(realm.timed_out.get(), 1);
+    host_runs(&host);
+}
+
+#[test]
+fn an_expired_turn_cannot_start_a_native_task() {
+    let host = host();
+    let realm = guest(&host, Some(100));
+    let out = realm.context.turn(|c| {
+        crate::web::schedule_native(c.raw(), 0.0, Box::new(|_| panic!("ran after expiry")));
+        assert!(c.eval("for (;;) {}").is_err());
+        unsafe { crate::web::pump_realm(c.raw()) };
+    });
+    assert!(out.is_none());
+    assert_eq!(realm.timed_out.get(), 1);
+    host_runs(&host);
+}
+
+#[test]
+fn an_interrupted_drain_skips_hooks_and_rejections() {
+    thread_local! {
+        static WATCH: Cell<Option<ContextId>> = const { Cell::new(None) };
+    }
+    unsafe fn hook(g: *mut c_void) {
+        if let Some(id) = WATCH.get() {
+            assert_ne!(
+                crate::context::id_of(g),
+                Some(id),
+                "hook after interruption"
+            );
+        }
+    }
+
+    let host = host();
+    let realm = guest(&host, Some(100));
+    realm
+        .run("Promise.reject(42); Promise.resolve().then(() => { for (;;) {} })")
+        .unwrap();
+    crate::web::on_checkpoint(hook);
+    WATCH.set(Some(realm.context.id()));
+    assert!(realm.context.turn(Context::drain_microtasks).is_none());
+    WATCH.set(None);
+    assert_eq!(realm.timed_out.get(), 1);
+    assert_ne!(
+        unsafe { glue::rjs_realm_take_rejections(realm.context.raw()) },
+        UNDEF
+    );
+    host_runs(&host);
+}
+
+#[test]
+fn a_panicking_checkpoint_hook_does_not_block_the_next_drain() {
+    thread_local! {
+        static PANIC_FOR: Cell<Option<ContextId>> = const { Cell::new(None) };
+    }
+    unsafe fn hook(g: *mut c_void) {
+        if PANIC_FOR
+            .get()
+            .is_some_and(|id| crate::context::id_of(g) == Some(id))
+        {
+            PANIC_FOR.set(None);
+            panic!("checkpoint hook");
+        }
+    }
+
+    let host = host();
+    let realm = guest(&host, Some(1000));
+    crate::web::on_checkpoint(hook);
+    PANIC_FOR.set(Some(realm.context.id()));
+    crate::web::set_thread_pump_budget_us(Some(1234));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        realm
+            .context
+            .turn(|c| unsafe { crate::web::pump_realm(c.raw()) })
+    }));
+    let restored = crate::web::pump_budget_us();
+    crate::web::set_thread_pump_budget_us(None);
+    assert!(result.is_err());
+    assert_eq!(restored, 1234);
+    realm
+        .run("globalThis.done = 0; Promise.resolve().then(() => done++)")
+        .unwrap();
+    realm.context.turn(Context::drain_microtasks).unwrap();
+    assert_eq!(realm.number("done"), Some(1.0));
+}
+
+#[test]
+fn a_panicking_loader_drop_does_not_interrupt_realm_teardown() {
+    struct PanickingLoader;
+    impl ModuleLoader for PanickingLoader {
+        fn resolve(&self, _: &str, _: &str) -> Result<String, String> {
+            unreachable!()
+        }
+        fn fetch(&self, _: &str, _: &str, _: Fetch) {
+            unreachable!()
+        }
+    }
+    impl Drop for PanickingLoader {
+        fn drop(&mut self) {
+            panic!("loader drop");
+        }
+    }
+
+    let host = host();
+    let realm = module_loader::realm(
+        &host,
+        Rc::new(PanickingLoader),
+        Options {
+            task_time: None,
+            timed_out: Box::new(|| unreachable!()),
+        },
+    )
+    .unwrap();
+    let g = realm.raw();
+    crate::web::schedule_native(g, 0.0, Box::new(|_| {}));
+    unsafe { close(g) };
+    assert!(!crate::web::has_scheduler(g));
+    assert!(!is_realm(g));
+    host_runs(&host);
+}
+
+#[test]
+fn deferred_tasks_each_get_a_checkpoint_and_a_fresh_deadline() {
+    let host = host();
+    let realm = guest(&host, Some(250));
+    realm
+        .run(
+            "globalThis.seen = new Set(); globalThis.drained = 0; globalThis.missed = 0;
+         globalThis.registries = Array.from({length: 8}, (_, i) => {
+             const registry = new FinalizationRegistry(() => {
+                 if (seen.has(i)) return;
+                 if (drained !== seen.size) missed++;
+                 seen.add(i);
+                 const end = Date.now() + 50;
+                 while (Date.now() < end) {}
+                 Promise.resolve().then(() => drained++);
+             });
+             for (let j = 0; j < 32; ++j) registry.register({}, j);
+             return registry;
+         })",
+        )
+        .unwrap();
+    host.gc();
+    pump(&host);
+    assert_eq!(realm.timed_out.get(), 0);
+    assert_eq!(realm.number("drained"), Some(8.0));
+    assert_eq!(realm.number("missed"), Some(0.0));
+    host_runs(&host);
+}
+
+#[test]
+fn interrupted_deferred_microtasks_stop_the_next_callback() {
+    let host = host();
+    let realm = guest(&host, Some(200));
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    realm
+        .context
+        .turn(|c| {
+            let start = c
+                .function("start", 0, move |_, _| {
+                    count.set(count.get() + 1);
+                    UNDEF
+                })
+                .unwrap();
+            c.global_set("start", start).unwrap();
+            c.eval(
+                "globalThis.registries = Array.from({length: 8}, () => {
+                 let started = false;
+                 const registry = new FinalizationRegistry(() => {
+                     if (started) return;
+                     started = true;
+                     start();
+                     Promise.resolve().then(() => { for (;;) {} });
+                 });
+                 for (let j = 0; j < 32; ++j) registry.register({}, j);
+                 return registry;
+             })",
+            )
+            .unwrap();
+        })
+        .unwrap();
+    host.gc();
+    pump(&host);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(realm.timed_out.get(), 1);
+    host_runs(&host);
+}
+
+#[test]
 fn interrupted_cached_module_reports_the_termination_instead_of_a_promise() {
     let host = host();
     let source = "export const x = 1; for (;;) {}";
