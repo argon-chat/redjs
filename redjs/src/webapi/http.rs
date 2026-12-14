@@ -1382,8 +1382,6 @@ fn permitted_addresses(
             denied = true;
             if let Some(log) = grant.and_then(|p| p.address_log.get()) {
                 log(host, *a);
-            } else {
-                eprintln!("[network] {host} resolved to {a}, outside the isolate's grant");
             }
             false
         })
