@@ -506,6 +506,7 @@ extern "C" {
         out: *mut u64,
     ) -> i32;
     pub fn rjs_arraybuffer_revoke(g: *mut c_void, v: u64) -> i32;
+    pub fn rjs_arraybuffer_hold(g: *mut c_void, v: u64, hold: i32, held: *mut i32) -> i32;
 
     pub fn rjs_async_iterator_prototype(g: *mut c_void) -> u64;
     pub fn rjs_promise_pending(g: *mut c_void) -> u64;

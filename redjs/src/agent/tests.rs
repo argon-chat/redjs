@@ -198,6 +198,56 @@ fn a_collected_lease_is_released_and_counts_toward_no_heap_limit() {
 }
 
 #[test]
+fn a_held_buffer_keeps_its_bytes_until_unheld() {
+    on_thread(|| {
+        let c = Context::new();
+        let mut memory = vec![7u8; 4096];
+        let released = Box::leak(Box::new(AtomicUsize::new(0)));
+        let ctx = released as *const AtomicUsize as *mut c_void;
+        let lease =
+            unsafe { c.arraybuffer_lease(memory.as_mut_ptr().cast(), 4096, count_release, ctx) }
+                .unwrap();
+        c.global_set("lease", lease).unwrap();
+        let view = c.eval("new Uint8Array(lease, 16)").unwrap();
+        assert!(c.arraybuffer_hold(view).unwrap(), "a view holds its buffer");
+        assert!(
+            c.arraybuffer_revoke(lease).is_err(),
+            "a held lease is not revoked"
+        );
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            c.read_string(c.eval("String(lease.byteLength)").unwrap())
+                .unwrap(),
+            "4096"
+        );
+        c.arraybuffer_unhold(view);
+        c.arraybuffer_revoke(lease).unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+
+        let plain = c
+            .eval("globalThis.plain = new ArrayBuffer(64); plain")
+            .unwrap();
+        assert!(c.arraybuffer_hold(plain).unwrap());
+        let at = c.arraybuffer_info(plain).unwrap().data as usize;
+        let moved = c
+            .eval("const t = plain.transfer(); String([plain.byteLength, t.byteLength])")
+            .unwrap();
+        assert_eq!(c.read_string(moved).unwrap(), "64,64", "transfer() copies");
+        assert_eq!(c.arraybuffer_info(plain).unwrap().data as usize, at);
+        assert!(c.arraybuffer_detach(plain).is_err());
+        c.arraybuffer_unhold(plain);
+        c.arraybuffer_detach(plain).unwrap();
+
+        let small = c.eval("new Uint8Array(4)").unwrap();
+        assert!(!c.arraybuffer_hold(small).unwrap(), "nothing to hold");
+        assert!(c.arraybuffer_hold(c.eval("({})").unwrap()).is_err());
+        drop(memory);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn leases_schedule_no_collections() {
     on_thread(|| {
         const SIZE: usize = 8 << 20;

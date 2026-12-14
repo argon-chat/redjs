@@ -1790,6 +1790,35 @@ extern "C" int32_t rjs_arraybuffer_lease(void* g, void* bytes, uint64_t length, 
     return RJS_OK;
 }
 
+// Pins (`hold` != 0) or unpins the ArrayBuffer under `v`, a buffer or a view, so that no detach,
+// transfer or lease revoke takes its bytes from native code that keeps their address while script
+// may run. `*held` is 0 for a typed array without a buffer yet: its storage is the engine's, never
+// a lease, and making a buffer for it would move it.
+extern "C" int32_t rjs_arraybuffer_hold(void* g, uint64_t v, int32_t hold, int32_t* held)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    *held = 0;
+    JSValue value = JSValue::decode(v);
+    ArrayBuffer* buffer = nullptr;
+    if (auto* jsBuf = dynamicDowncast<JSArrayBuffer>(value))
+        buffer = jsBuf->impl();
+    else if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
+        if (!view->hasArrayBuffer())
+            return RJS_OK;
+        buffer = view->possiblySharedBuffer();
+    } else
+        return RJS_BAD_ARG;
+    if (!buffer)
+        return RJS_OK;
+    if (hold)
+        buffer->pin();
+    else
+        buffer->unpin();
+    *held = 1;
+    return RJS_OK;
+}
+
 // Ends a lease: every view of it reads as empty from now on, and its release runs. Refused while
 // something else still pins it.
 extern "C" int32_t rjs_arraybuffer_revoke(void* g, uint64_t v)
