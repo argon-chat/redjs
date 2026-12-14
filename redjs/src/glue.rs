@@ -8,7 +8,7 @@ use core::ffi::{c_char, c_void};
 // The repr(C) ABI structs are defined in ffi.rs (the csbindgen input file);
 // re-exported here so internal callers can keep using `glue::RjsLayout` etc.
 pub use crate::ffi::{
-    RjsAbInfo, RjsGcStats, RjsHeapStats, RjsHeapUsage, RjsLayout, RjsStr, RjsTaInfo,
+    RjsAbInfo, RjsGcStats, RjsHeapStats, RjsHeapUsage, RjsHeldBytes, RjsLayout, RjsStr, RjsTaInfo,
 };
 
 pub const OK: i32 = 0;
@@ -508,6 +508,7 @@ extern "C" {
     pub fn rjs_arraybuffer_revoke(g: *mut c_void, v: u64) -> i32;
     pub fn rjs_arraybuffer_hold(g: *mut c_void, v: u64, token: *mut *mut c_void);
     pub fn rjs_arraybuffer_unhold(g: *mut c_void, token: *mut c_void);
+    pub fn rjs_bytes_hold(g: *mut c_void, v: u64, out: *mut RjsHeldBytes) -> i32;
 
     pub fn rjs_async_iterator_prototype(g: *mut c_void) -> u64;
     pub fn rjs_promise_pending(g: *mut c_void) -> u64;

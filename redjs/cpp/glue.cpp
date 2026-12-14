@@ -1867,6 +1867,15 @@ extern "C" int32_t rjs_arraybuffer_lease(void* g, void* bytes, uint64_t length, 
 // from native code that keeps their address while script may run. `*token` is null for anything
 // else, and for a typed array without a buffer yet: its storage is the engine's, never a lease,
 // and making a buffer for it would move it.
+static void* holdBuffer(ArrayBuffer* buffer)
+{
+    if (!buffer)
+        return nullptr;
+    buffer->pin();
+    buffer->ref();
+    return buffer;
+}
+
 extern "C" void rjs_arraybuffer_hold(void* g, uint64_t v, void** token)
 {
     *token = nullptr;
@@ -1875,16 +1884,57 @@ extern "C" void rjs_arraybuffer_hold(void* g, uint64_t v, void** token)
         return;
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
-    ArrayBuffer* buffer = nullptr;
     if (auto* jsBuf = dynamicDowncast<JSArrayBuffer>(value))
-        buffer = jsBuf->impl();
+        *token = holdBuffer(jsBuf->impl());
     else if (auto* view = dynamicDowncast<JSArrayBufferView>(value); view && view->hasArrayBuffer())
-        buffer = view->possiblySharedBuffer();
-    if (!buffer)
-        return;
-    buffer->pin();
-    buffer->ref();
-    *token = buffer;
+        *token = holdBuffer(view->possiblySharedBuffer());
+}
+
+struct RjsHeldBytes {
+    void* data; // null when detached
+    void* token; // for rjs_arraybuffer_unhold, as rjs_arraybuffer_hold's
+    uint64_t byteLength;
+    uint64_t length; // elements of a view, bytes of a buffer
+    uint64_t byteOffset;
+    uint32_t kind; // RjsTaKind of a view, 0 for a buffer
+    uint32_t view;
+    uint32_t shared;
+};
+
+// rjs_arraybuffer_hold and rjs_typedarray_info or rjs_arraybuffer_info in one call.
+extern "C" int32_t rjs_bytes_hold(void* g, uint64_t v, RjsHeldBytes* out)
+{
+    *out = {};
+    JSValue value = JSValue::decode(v);
+    if (!value.isCell())
+        return RJS_BAD_ARG;
+    RjsLock lock(G(g)->vm());
+    if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
+        out->view = 1;
+        out->kind = mapTypedArrayType(typedArrayType(view->type()));
+        out->shared = view->isShared() ? 1 : 0;
+        if (view->hasArrayBuffer())
+            out->token = holdBuffer(view->possiblySharedBuffer());
+        if (!view->isDetached()) {
+            out->data = view->vector();
+            out->length = view->length();
+            out->byteLength = view->byteLength();
+            out->byteOffset = view->byteOffset();
+        }
+        return RJS_OK;
+    }
+    auto* jsBuf = dynamicDowncast<JSArrayBuffer>(value);
+    if (!jsBuf)
+        return RJS_BAD_ARG;
+    ArrayBuffer* impl = jsBuf->impl();
+    out->token = holdBuffer(impl);
+    out->shared = impl && impl->isShared() ? 1 : 0;
+    if (impl && impl->data()) {
+        out->data = impl->data();
+        out->byteLength = impl->byteLength();
+        out->length = out->byteLength;
+    }
+    return RJS_OK;
 }
 
 extern "C" void rjs_arraybuffer_unhold(void* g, void* token)

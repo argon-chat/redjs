@@ -336,6 +336,13 @@ fn a_held_buffer_keeps_its_bytes_until_unheld() {
             "borrowed bytes hold it too"
         );
         drop(bytes);
+        let whole = unsafe { crate::webapi::util::bufferish(c.raw(), lease.0) }.unwrap();
+        assert_eq!(whole.len(), 4096);
+        assert!(
+            c.arraybuffer_revoke(lease).is_err(),
+            "a borrowed buffer holds itself"
+        );
+        drop(whole);
         c.arraybuffer_revoke(lease).unwrap();
         assert_eq!(released.load(Ordering::SeqCst), 1);
 

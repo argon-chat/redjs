@@ -171,6 +171,35 @@ impl Default for RjsAbInfo {
     }
 }
 
+/// What `rjs_bytes_hold` fills in. `data` is null for a detached buffer or view.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RjsHeldBytes {
+    pub data: *mut c_void,
+    pub token: *mut c_void,
+    pub byte_length: u64,
+    pub length: u64,
+    pub byte_offset: u64,
+    pub kind: u32,
+    pub view: u32,
+    pub shared: u32,
+}
+
+impl Default for RjsHeldBytes {
+    fn default() -> Self {
+        Self {
+            data: core::ptr::null_mut(),
+            token: core::ptr::null_mut(),
+            byte_length: 0,
+            length: 0,
+            byte_offset: 0,
+            kind: 0,
+            view: 0,
+            shared: 0,
+        }
+    }
+}
+
 /// Result of one `redjs_pump`: what fired and what is still scheduled.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]

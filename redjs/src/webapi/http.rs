@@ -1674,7 +1674,13 @@ fn round_trip(
     redirected: bool,
 ) -> Result<(Head, Vec<u8>, Option<std::net::SocketAddr>), HttpError> {
     let u = &hop.url;
-    let mut stream = connect(u, &hop.trust, req.connect_timeout, cancel, hop.address.clone())?;
+    let mut stream = connect(
+        u,
+        &hop.trust,
+        req.connect_timeout,
+        cancel,
+        hop.address.clone(),
+    )?;
     stream.set_wait(Wait::Block {
         budget: req.io_timeout,
     });
