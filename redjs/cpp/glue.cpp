@@ -438,6 +438,79 @@ struct RjsGcStats {
 
 namespace {
 
+// Lease bytes (rjs_arraybuffer_lease) the heap still counts, by VM identifier. The host owns that
+// memory, so it is left out of the heap limit and of rjs_heap_usage. The heap counts a buffer from
+// its creation until the first collection that finds it gone or empty; an eden collection keeps
+// what the last one counted for buffers older than it, so a lease revoked after a collection
+// counts until the next full one.
+struct VmLeases {
+    uint64_t live { 0 };
+    uint64_t untilNext { 0 };
+    uint64_t untilFull { 0 };
+    uint64_t collections { 0 };
+};
+
+struct LeaseState {
+    uint64_t vm;
+    uint64_t length;
+    uint64_t bornAt;
+    const ArrayBuffer* buffer { nullptr };
+    bool revoked { false };
+};
+
+std::mutex& leaseLock()
+{
+    static std::mutex* lock = new std::mutex;
+    return *lock;
+}
+
+std::unordered_map<uint64_t, VmLeases>& leases()
+{
+    static auto* leases = new std::unordered_map<uint64_t, VmLeases>;
+    return *leases;
+}
+
+std::unordered_map<const ArrayBuffer*, std::shared_ptr<LeaseState>>& leaseStates()
+{
+    static auto* states = new std::unordered_map<const ArrayBuffer*, std::shared_ptr<LeaseState>>;
+    return *states;
+}
+
+// Under leaseLock.
+void forgetIfIdle(std::unordered_map<uint64_t, VmLeases>::iterator found)
+{
+    auto& e = found->second;
+    if (!e.live && !e.untilNext && !e.untilFull)
+        leases().erase(found);
+}
+
+uint64_t leasedBytes(uint64_t vm)
+{
+    std::lock_guard guard(leaseLock());
+    auto found = leases().find(vm);
+    return found == leases().end() ? 0 : found->second.live + found->second.untilNext + found->second.untilFull;
+}
+
+size_t withoutLeases(size_t bytes, uint64_t vm)
+{
+    uint64_t leased = leasedBytes(vm);
+    return bytes > leased ? bytes - static_cast<size_t>(leased) : 0;
+}
+
+// After a collection of the VM swept its buffers.
+void leasesCollected(uint64_t vm, bool full)
+{
+    std::lock_guard guard(leaseLock());
+    auto found = leases().find(vm);
+    if (found == leases().end())
+        return;
+    found->second.collections++;
+    found->second.untilNext = 0;
+    if (full)
+        found->second.untilFull = 0;
+    forgetIfIdle(found);
+}
+
 // JSC may run a collection's begin and end phases on its collector thread, so
 // every field is atomic. One collection runs at a time.
 class RjsGcObserver final : public HeapObserver {
@@ -457,8 +530,10 @@ public:
         total.store(total.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
         m_lastMs.store(ms, std::memory_order_relaxed);
         (eden ? m_edenCount : m_fullCount).fetch_add(1, std::memory_order_release);
+        leasesCollected(m_vm.identifier().toUInt64(), !eden);
         auto limit = m_limit.load(std::memory_order_acquire);
-        if (limit && m_vm.heap.sizeAfterLastCollection() > limit && !m_exceeded.exchange(true, std::memory_order_acq_rel))
+        if (limit && withoutLeases(m_vm.heap.sizeAfterLastCollection(), m_vm.identifier().toUInt64()) > limit
+            && !m_exceeded.exchange(true, std::memory_order_acq_rel))
             m_vm.notifyNeedTermination();
     }
 
@@ -522,6 +597,19 @@ std::unordered_map<uint64_t, RjsGcObserver*>& gcObservers()
     return *observers;
 }
 
+// Under the VM's lock.
+void observe(VM& vm)
+{
+    std::lock_guard guard(gcObserversLock());
+    auto& observers = gcObservers();
+    uint64_t id = vm.identifier().toUInt64();
+    if (!observers.contains(id)) {
+        auto* observer = new RjsGcObserver(vm);
+        vm.heap.addObserver(observer);
+        observers.emplace(id, observer);
+    }
+}
+
 } // namespace
 
 // Starts (on=1) or stops (on=0) counting the collections of `g`'s VM. A stopped
@@ -531,15 +619,12 @@ extern "C" void rjs_gc_observe(void* g, int32_t on)
 {
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
+    if (on) {
+        observe(vm);
+        return;
+    }
     std::lock_guard guard(gcObserversLock());
-    auto& observers = gcObservers();
-    uint64_t id = vm.identifier().toUInt64();
-    if (on && !observers.contains(id)) {
-        auto* observer = new RjsGcObserver(vm);
-        vm.heap.addObserver(observer);
-        observers.emplace(id, observer);
-    } else if (!on)
-        observers.erase(id);
+    gcObservers().erase(vm.identifier().toUInt64());
 }
 
 extern "C" uint32_t rjs_source_features()
@@ -599,11 +684,12 @@ extern "C" void rjs_heap_usage(void* g, RjsHeapUsage* out)
         auto found = observers.find(vm.identifier().toUInt64());
         marked = found != observers.end() ? found->second->marked(vm.heap) : RjsGcObserver::markedNow(vm.heap);
     }
-    size_t extra = vm.heap.extraMemorySize();
+    uint64_t id = vm.identifier().toUInt64();
+    size_t extra = withoutLeases(vm.heap.extraMemorySize(), id);
     out->size = marked.first + extra;
     out->capacity = vm.heap.capacity();
     out->extraMemory = extra;
-    out->arrayBuffers = vm.heap.arrayBufferSize();
+    out->arrayBuffers = withoutLeases(vm.heap.arrayBufferSize(), id);
     out->objectCount = marked.second;
     out->protectedObjectCount = vm.heap.protectedObjectCount();
 }
@@ -1730,6 +1816,174 @@ extern "C" int32_t rjs_arraybuffer_detach(void* g, uint64_t v)
     return RJS_OK;
 }
 
+// An ArrayBuffer over host memory that script can neither detach nor move: transfer() copies it and
+// a transfer list refuses it, where an unpinned external buffer would hand its bytes to a new one.
+// `release(bytes, ctx)` runs once, when rjs_arraybuffer_revoke detaches it or it is collected.
+extern "C" int32_t rjs_arraybuffer_lease(void* g, void* bytes, uint64_t length, void (*release)(void*, void*), void* ctx, uint64_t* out)
+{
+    auto* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    if (!bytes || !release)
+        return RJS_BAD_ARG;
+    // Its collections tell when the heap stops counting a revoked lease.
+    observe(vm);
+    uint64_t id = vm.identifier().toUInt64();
+    auto state = std::make_shared<LeaseState>(LeaseState { id, length, 0 });
+    {
+        std::lock_guard guard(leaseLock());
+        auto& e = leases()[id];
+        e.live += length;
+        state->bornAt = e.collections;
+    }
+    auto destructor = createSharedTask<void(void*)>([release, ctx, state](void* data) {
+        {
+            std::lock_guard guard(leaseLock());
+            if (!state->revoked) {
+                if (auto found = leaseStates().find(state->buffer); found != leaseStates().end() && found->second == state)
+                    leaseStates().erase(found);
+                if (auto found = leases().find(state->vm); found != leases().end()) {
+                    found->second.live -= std::min(found->second.live, state->length);
+                    forgetIfIdle(found);
+                }
+            }
+        }
+        release(data, ctx);
+    });
+    auto buffer = ArrayBuffer::createFromBytes(std::span { static_cast<const uint8_t*>(bytes), static_cast<size_t>(length) }, WTF::move(destructor));
+    {
+        std::lock_guard guard(leaseLock());
+        state->buffer = buffer.ptr();
+        leaseStates().emplace(buffer.ptr(), state);
+    }
+    buffer->pin();
+    // Reported as already allocated, so a lease never schedules a collection of the VM's own heap.
+    *out = JSValue::encode(JSArrayBuffer::create(vm, global->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer), static_cast<size_t>(length)));
+    return RJS_OK;
+}
+
+// Pins the ArrayBuffer under `v`, a buffer or a view, and keeps a reference to it until
+// rjs_arraybuffer_unhold(`*token`), so that no detach, transfer or lease revoke takes its bytes
+// from native code that keeps their address while script may run. `*token` is null for anything
+// else, and for a typed array without a buffer yet: its storage is the engine's, never a lease,
+// and making a buffer for it would move it.
+static void* holdBuffer(ArrayBuffer* buffer)
+{
+    if (!buffer)
+        return nullptr;
+    buffer->pin();
+    buffer->ref();
+    return buffer;
+}
+
+extern "C" void rjs_arraybuffer_hold(void* g, uint64_t v, void** token)
+{
+    *token = nullptr;
+    JSValue value = JSValue::decode(v);
+    if (!value.isCell())
+        return;
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    if (auto* jsBuf = dynamicDowncast<JSArrayBuffer>(value))
+        *token = holdBuffer(jsBuf->impl());
+    else if (auto* view = dynamicDowncast<JSArrayBufferView>(value); view && view->hasArrayBuffer())
+        *token = holdBuffer(view->possiblySharedBuffer());
+}
+
+struct RjsHeldBytes {
+    void* data; // null when detached
+    void* token; // for rjs_arraybuffer_unhold, as rjs_arraybuffer_hold's
+    uint64_t byteLength;
+    uint64_t length; // elements of a view, bytes of a buffer
+    uint64_t byteOffset;
+    uint32_t kind; // RjsTaKind of a view, 0 for a buffer
+    uint32_t view;
+    uint32_t shared;
+};
+
+// rjs_arraybuffer_hold and rjs_typedarray_info or rjs_arraybuffer_info in one call.
+extern "C" int32_t rjs_bytes_hold(void* g, uint64_t v, RjsHeldBytes* out)
+{
+    *out = {};
+    JSValue value = JSValue::decode(v);
+    if (!value.isCell())
+        return RJS_BAD_ARG;
+    RjsLock lock(G(g)->vm());
+    if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
+        out->view = 1;
+        out->kind = mapTypedArrayType(typedArrayType(view->type()));
+        out->shared = view->isShared() ? 1 : 0;
+        if (view->hasArrayBuffer())
+            out->token = holdBuffer(view->possiblySharedBuffer());
+        if (!view->isDetached()) {
+            out->data = view->vector();
+            out->length = view->length();
+            out->byteLength = view->byteLength();
+            out->byteOffset = view->byteOffset();
+        }
+        return RJS_OK;
+    }
+    auto* jsBuf = dynamicDowncast<JSArrayBuffer>(value);
+    if (!jsBuf)
+        return RJS_BAD_ARG;
+    ArrayBuffer* impl = jsBuf->impl();
+    out->token = holdBuffer(impl);
+    out->shared = impl && impl->isShared() ? 1 : 0;
+    if (impl && impl->data()) {
+        out->data = impl->data();
+        out->byteLength = impl->byteLength();
+        out->length = out->byteLength;
+    }
+    return RJS_OK;
+}
+
+extern "C" void rjs_arraybuffer_unhold(void* g, void* token)
+{
+    if (!token)
+        return;
+    RjsLock lock(G(g)->vm());
+    auto* buffer = static_cast<ArrayBuffer*>(token);
+    buffer->unpin();
+    buffer->deref();
+}
+
+// Ends a lease: every view of it reads as empty from now on, and its release runs. Refused while
+// something else still pins it.
+extern "C" int32_t rjs_arraybuffer_revoke(void* g, uint64_t v)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    auto* jsBuf = dynamicDowncast<JSArrayBuffer>(JSValue::decode(v));
+    ArrayBuffer* impl = jsBuf ? jsBuf->impl() : nullptr;
+    if (!impl || impl->isShared() || impl->isWasmMemory())
+        return RJS_BAD_ARG;
+    if (impl->isDetached())
+        return RJS_OK;
+    if (impl->isDetachable())
+        return RJS_BAD_ARG;
+    {
+        std::lock_guard guard(leaseLock());
+        auto found = leaseStates().find(impl);
+        // Not a lease: its pin is someone else's, a hold's included.
+        if (found == leaseStates().end())
+            return RJS_BAD_ARG;
+        impl->unpin();
+        if (!impl->isDetachable()) {
+            impl->pin();
+            return RJS_BAD_ARG;
+        }
+        auto& state = *found->second;
+        auto& e = leases()[state.vm];
+        state.revoked = true;
+        e.live -= std::min(e.live, state.length);
+        (e.collections > state.bornAt ? e.untilFull : e.untilNext) += state.length;
+        leaseStates().erase(found);
+    }
+    // Outside the lock: detaching runs the lease's release, which takes it.
+    impl->detach(vm);
+    return RJS_OK;
+}
+
 // ---------------------------------------------------------------------------
 // Promises
 // ---------------------------------------------------------------------------
@@ -2594,6 +2848,10 @@ extern "C" int32_t rjs_agent_destroy(void* g)
             observer = found->second;
             observers.erase(found);
         }
+    }
+    {
+        std::lock_guard guard(leaseLock());
+        leases().erase(vm.identifier().toUInt64());
     }
     {
         // ~VM runs inside ~JSLockHolder, before the unlock, as ~VM requires.

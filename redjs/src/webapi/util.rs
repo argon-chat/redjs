@@ -266,30 +266,125 @@ pub unsafe fn make_u8(g: *mut c_void, bytes: &[u8]) -> u64 {
     out
 }
 
-/// Bytes of an ArrayBuffer or any typed-array view (pointer into JS memory —
-/// copy before any allocation/JS call).
-pub unsafe fn bufferish<'a>(g: *mut c_void, v: u64) -> Option<&'a [u8]> {
-    let mut ta = crate::ffi::RjsTaInfo::default();
-    if glue::rjs_typedarray_info(g, v, &mut ta) == 0 {
-        if ta.detached != 0 || ta.data.is_null() {
-            return Some(&[]);
+/// The ArrayBuffer under a buffer or a view, kept where it is while this lives: detaching,
+/// transferring or revoking it meanwhile is refused or copies. A typed array whose storage is the
+/// engine's has no buffer to keep and is never a lease; script that reads its `buffer` moves it.
+pub struct Held<'g> {
+    g: *mut c_void,
+    token: *mut c_void,
+    _context: core::marker::PhantomData<&'g ()>,
+}
+
+impl Held<'_> {
+    /// # Safety
+    /// `g` must outlive the result, which is dropped on the thread that owns `g`.
+    pub unsafe fn new(g: *mut c_void, v: u64) -> Self {
+        let mut token = core::ptr::null_mut();
+        glue::rjs_arraybuffer_hold(g, v, &mut token);
+        Self {
+            g,
+            token,
+            _context: core::marker::PhantomData,
         }
-        return Some(core::slice::from_raw_parts(
-            ta.data as *const u8,
-            ta.byte_length as usize,
-        ));
     }
-    let mut ab = crate::ffi::RjsAbInfo::default();
-    if glue::rjs_arraybuffer_info(g, v, &mut ab) == 0 {
-        if ab.detached != 0 || ab.data.is_null() {
-            return Some(&[]);
+
+    pub fn is_held(&self) -> bool {
+        !self.token.is_null()
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if self.token.is_null() {
+            return;
         }
-        return Some(core::slice::from_raw_parts(
-            ab.data as *const u8,
-            ab.byte_length as usize,
-        ));
+        // SAFETY: `new`'s contract keeps `g` alive and on this thread.
+        unsafe { glue::rjs_arraybuffer_unhold(self.g, self.token) };
     }
-    None
+}
+
+/// The bytes under an ArrayBuffer, a typed array or a DataView, held in place (see [`Held`])
+/// while `held` lives. `data` is null when it is detached.
+pub struct HeldBytes<'g> {
+    pub data: *mut u8,
+    pub byte_length: usize,
+    /// Elements of a view, bytes of a buffer.
+    pub length: usize,
+    pub byte_offset: usize,
+    /// The view's `RjsTaInfo::kind`, 0 for a buffer.
+    pub kind: u32,
+    pub view: bool,
+    pub shared: bool,
+    pub held: Held<'g>,
+}
+
+/// [`Held::new`] and the view's or buffer's info in one call into the engine.
+///
+/// # Safety
+/// As [`Held::new`].
+pub unsafe fn hold_bytes<'g>(g: *mut c_void, v: u64) -> Option<HeldBytes<'g>> {
+    let mut out = crate::ffi::RjsHeldBytes::default();
+    if glue::rjs_bytes_hold(g, v, &mut out) != 0 {
+        return None;
+    }
+    Some(HeldBytes {
+        data: out.data as *mut u8,
+        byte_length: out.byte_length as usize,
+        length: out.length as usize,
+        byte_offset: out.byte_offset as usize,
+        kind: out.kind,
+        view: out.view != 0,
+        shared: out.shared != 0,
+        held: Held {
+            g,
+            token: out.token,
+            _context: core::marker::PhantomData,
+        },
+    })
+}
+
+/// Bytes of an ArrayBuffer or a view, held in place (see [`Held`]) while this lives.
+pub struct Bytes<'g> {
+    _held: Held<'g>,
+    data: *const u8,
+    len: usize,
+}
+
+impl core::ops::Deref for Bytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: the held buffer keeps `data..data+len` in place and alive; a typed array whose
+        // storage is the engine's keeps it while no script runs, which is what the `!Send`,
+        // borrowed result allows between calls into JS.
+        unsafe { core::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl AsRef<[u8]> for Bytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+/// Bytes of an ArrayBuffer or any typed-array view, held in place while the result lives.
+///
+/// # Safety
+/// As [`Held::new`].
+pub unsafe fn bufferish<'g>(g: *mut c_void, v: u64) -> Option<Bytes<'g>> {
+    let held = hold_bytes(g, v)?;
+    Some(Bytes {
+        data: held.data,
+        len: if held.data.is_null() {
+            0
+        } else {
+            held.byte_length
+        },
+        _held: held.held,
+    })
 }
 
 // ---- properties ---------------------------------------------------------------
