@@ -43,6 +43,8 @@ impl NetworkCookies for super::super::cookies::CookieJar {
     }
 }
 
+type AddressLog = Box<dyn Fn(&str, std::net::SocketAddr) + Send + Sync>;
+
 pub struct NetworkPolicy {
     pub(crate) cookies: Option<Arc<dyn NetworkCookies>>,
     cache: std::sync::OnceLock<Weak<super::super::http::cache::Cache>>,
@@ -52,6 +54,7 @@ pub struct NetworkPolicy {
     partition: u64,
     installed: AtomicBool,
     closed: AtomicBool,
+    pub(crate) address_log: std::sync::OnceLock<AddressLog>,
 }
 
 impl NetworkPolicy {
@@ -89,6 +92,7 @@ impl NetworkPolicy {
             partition: NEXT.fetch_add(1, Ordering::Relaxed),
             installed: Default::default(),
             closed: AtomicBool::new(false),
+            address_log: Default::default(),
         }))
     }
 
@@ -119,6 +123,16 @@ impl NetworkPolicy {
             return None;
         }
         self.cache.get()?.upgrade()
+    }
+
+    /// Reports DNS answers outside the grant to the host on a network thread.
+    pub fn on_address_refused(
+        &self,
+        log: impl Fn(&str, std::net::SocketAddr) + Send + Sync + 'static,
+    ) -> Result<(), &'static str> {
+        self.address_log
+            .set(Box::new(log))
+            .map_err(|_| "Address logger already installed")
     }
 
     /// Stops cookie access as soon as the host terminates the isolate.

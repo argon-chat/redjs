@@ -693,7 +693,7 @@ enum Dialed {
 async fn dial(key: &Key, cancel: &Cancel, connect_timeout: Duration) -> Result<Dialed, HttpError> {
     let stage = AtomicU8::new(0);
     tokio::select! {
-        r = tokio::time::timeout(connect_timeout, dial_steps(key, &stage)) => match r {
+        r = tokio::time::timeout(connect_timeout, dial_steps(key, &stage, cancel)) => match r {
             Ok(r) => r,
             Err(_) => Err(network(match stage.load(Ordering::SeqCst) {
                 0 => format!("could not resolve {}: timed out", key.host),
@@ -706,12 +706,13 @@ async fn dial(key: &Key, cancel: &Cancel, connect_timeout: Duration) -> Result<D
     }
 }
 
-async fn dial_steps(key: &Key, stage: &AtomicU8) -> Result<Dialed, HttpError> {
+async fn dial_steps(key: &Key, stage: &AtomicU8, cancel: &Cancel) -> Result<Dialed, HttpError> {
     let t0 = Instant::now();
     let resolved = tokio::net::lookup_host((key.host.as_str(), key.port))
         .await
         .map_err(|e| network(format!("could not resolve {}: {e}", key.host)))?;
-    let addrs = super::permitted_addresses(&key.host, &key.address, resolved)?;
+    let addrs =
+        super::permitted_addresses(&key.host, &key.address, cancel.policy.as_deref(), resolved)?;
     stage.store(1, Ordering::SeqCst);
     let (tcp, addr) = race_connect(&key.host, key.port, interleave(addrs)).await?;
     let _ = tcp.set_nodelay(true);

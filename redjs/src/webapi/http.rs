@@ -1370,6 +1370,7 @@ pub(crate) fn dial_host(u: &url::Url) -> Result<String, HttpError> {
 fn permitted_addresses(
     host: &str,
     policy: &AddressPolicy,
+    grant: Option<&NetworkPolicy>,
     addresses: impl Iterator<Item = std::net::SocketAddr>,
 ) -> Result<Vec<std::net::SocketAddr>, HttpError> {
     let mut denied = false;
@@ -1379,7 +1380,11 @@ fn permitted_addresses(
                 return true;
             }
             denied = true;
-            eprintln!("[network] {host} resolved to {a}, outside the isolate's grant");
+            if let Some(log) = grant.and_then(|p| p.address_log.get()) {
+                log(host, *a);
+            } else {
+                eprintln!("[network] {host} resolved to {a}, outside the isolate's grant");
+            }
             false
         })
         .collect();
@@ -1470,7 +1475,7 @@ pub(crate) fn connect(
     let resolved = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| HttpError::network(format!("could not resolve {host}: {e}")))?;
-    let addrs = permitted_addresses(&host, &address, resolved)?;
+    let addrs = permitted_addresses(&host, &address, cancel.policy.as_deref(), resolved)?;
 
     let mut last: Option<std::io::Error> = None;
     let mut tcp: Option<TcpStream> = None;
@@ -2295,12 +2300,18 @@ mod tests {
         let policy = grants.check("https://box.test/data", false).unwrap();
         let denied = "10.1.1.1:443".parse().unwrap();
         let allowed = "10.1.1.2:443".parse().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        grants
+            .on_address_refused(move |name, addr| tx.send((name.to_owned(), addr)).unwrap())
+            .unwrap();
         let filter = |addrs: Vec<std::net::SocketAddr>| {
-            permitted_addresses("box.test", &policy, addrs.into_iter())
+            permitted_addresses("box.test", &policy, Some(&grants), addrs.into_iter())
         };
         assert_eq!(filter(vec![denied]).unwrap_err().kind, ErrorKind::Refused);
         assert_eq!(filter(vec![]).unwrap_err().kind, ErrorKind::Network);
         assert_eq!(filter(vec![denied, allowed]).unwrap(), vec![allowed]);
+        let reports: Vec<_> = rx.try_iter().collect();
+        assert_eq!(reports, vec![("box.test".to_owned(), denied); 2]);
     }
 
     #[test]
