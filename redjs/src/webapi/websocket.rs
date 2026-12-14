@@ -1932,6 +1932,20 @@ unsafe fn deliver(
     }
 }
 
+/// A socket of `g` has events for its next pump.
+pub(crate) fn has_events(g: *mut c_void) -> bool {
+    if LIVE_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let ids: Vec<u64> = match live().lock().unwrap().get(&(g as usize)) {
+        Some(v) => v.iter().map(|(id, _)| *id).collect(),
+        None => return false,
+    };
+    ids.into_iter()
+        .filter_map(shared_of)
+        .any(|sh| !sh.inbox.lock().unwrap().is_empty())
+}
+
 /// Drains every live socket's inbox on the JS thread. Called once per pump.
 ///
 /// Costs one relaxed atomic read when nothing is connected.

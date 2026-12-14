@@ -266,6 +266,10 @@ pub(crate) unsafe fn register_context(g: *mut c_void) {
 /// created later at the same address starts from nothing.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_context_release(ctx: *mut c_void) {
+    if crate::realm::is_realm(ctx) {
+        crate::realm::close(ctx);
+        return;
+    }
     #[cfg(feature = "native-aot")]
     crate::aot::forget_context(ctx);
     let _closing = trampoline::release_context(ctx);

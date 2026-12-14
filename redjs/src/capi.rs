@@ -20,6 +20,34 @@ pub type JSTypedArrayBytesDeallocator = Option<unsafe extern "C" fn(*mut c_void,
 
 pub type JSObjectFinalizeCallback = Option<unsafe extern "C" fn(JSObjectRef)>;
 
+#[allow(non_snake_case)]
+/// `JSValueProtect`, counted for a realm so that closing it lets go of what it pinned.
+///
+/// # Safety
+/// As `JSValueProtect`.
+#[inline]
+pub unsafe fn JSValueProtect(ctx: JSContextRef, value: JSValueRef) {
+    if crate::realm::count_protect(ctx, value as u64, true) {
+        engine_protect(ctx, value);
+    }
+}
+
+#[allow(non_snake_case)]
+/// `JSValueUnprotect`; a no-op for a realm that has been closed, which let go of its values then.
+///
+/// # Safety
+/// As `JSValueUnprotect`.
+#[inline]
+pub unsafe fn JSValueUnprotect(ctx: JSContextRef, value: JSValueRef) {
+    if crate::realm::count_protect(ctx, value as u64, false) {
+        engine_unprotect(ctx, value);
+    }
+}
+
+pub(crate) unsafe fn unprotect_uncounted(ctx: JSContextRef, value: JSValueRef) {
+    engine_unprotect(ctx, value);
+}
+
 /// C API typed-array type ids (JSValueRef.h). Note: no Float16 here.
 pub const K_JS_TYPED_ARRAY_TYPE_INT8: u32 = 0;
 pub const K_JS_TYPED_ARRAY_TYPE_INT16: u32 = 1;
@@ -110,8 +138,10 @@ extern "C" {
     pub fn JSGlobalContextRelease(ctx: JSGlobalContextRef);
     pub fn JSContextGetGlobalObject(ctx: JSContextRef) -> JSObjectRef;
 
-    pub fn JSValueProtect(ctx: JSContextRef, value: JSValueRef);
-    pub fn JSValueUnprotect(ctx: JSContextRef, value: JSValueRef);
+    #[link_name = "JSValueProtect"]
+    fn engine_protect(ctx: JSContextRef, value: JSValueRef);
+    #[link_name = "JSValueUnprotect"]
+    fn engine_unprotect(ctx: JSContextRef, value: JSValueRef);
 
     pub fn JSObjectMakeDeferredPromise(
         ctx: JSContextRef,

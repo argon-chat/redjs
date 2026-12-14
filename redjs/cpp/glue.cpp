@@ -339,16 +339,29 @@ extern "C" void rjs_unlock(void* g)
     G(g)->vm().apiLock().unlock();
 }
 
+extern "C" int32_t rjs_realm_drain(void* g);
+
+namespace {
+inline bool isRealm(JSGlobalObject*);
+void routeHostDeferred(VM&);
+void queueRealmOrVM(VM&, JSGlobalObject*, QueuedTask&&);
+}
+
 extern "C" void rjs_drain_microtasks(void* g)
 {
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
+    if (isRealm(G(g))) {
+        rjs_realm_drain(g);
+        return;
+    }
     // Async engine work (WebAssembly.instantiate compilation, Atomics.waitAsync
     // …) resolves its promises through the VM's DeferredWorkTimer, which is
     // normally serviced by a host run loop we don't run — pump it here so
     // those promises settle on the frame tick, then drain the microtasks it
     // queued.
     vm.deferredWorkTimer->doWork(vm);
+    routeHostDeferred(vm);
     vm.drainMicrotasks();
 }
 
@@ -962,7 +975,16 @@ extern "C" int32_t rjs_eval8_cached_for_source(void* global, const char* src, si
     if (module) {
         auto status = evaluateModule(WTF::move(cachedSource));
         // Linking and the bytecode lookup happen in the loader's microtasks.
-        if (status == RJS_OK)
+        if (status != RJS_OK)
+            return status;
+        if (isRealm(g)) {
+            status = rjs_realm_drain(g);
+            if (status != RJS_OK) {
+                if (out)
+                    *out = status == RJS_EXCEPTION ? JSValue::encode(vm.ensureTerminationException()->value()) : JSValue::encode(jsUndefined());
+                return status;
+            }
+        } else
             vm.drainMicrotasks();
         *used = provider->wasUsed();
         return status;
@@ -1848,7 +1870,7 @@ extern "C" int32_t rjs_queue_microtask(void* g, uint64_t fn)
     JSValue f = JSValue::decode(fn);
     if (!f.isCallable())
         return RJS_BAD_ARG;
-    vm.queueMicrotask(QueuedTask(nullptr, InternalMicrotask::InvokeFunctionJob, 0, go, f));
+    queueRealmOrVM(vm, go, QueuedTask(nullptr, InternalMicrotask::InvokeFunctionJob, 0, go, f));
     return RJS_OK;
 }
 
@@ -3234,4 +3256,346 @@ extern "C" int32_t rjs_json_build(void* g, const uint8_t* code, size_t len, uint
         return RJS_BAD_ARG;
     *out = JSValue::encode(v);
     return RJS_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Realms: a second global object in a live VM. It has its own microtask queue,
+// its own unhandled rejections and its own share of the VM's deferred engine
+// work, and the host runs all three itself, under a termination deadline.
+// ---------------------------------------------------------------------------
+
+#include <JavaScriptCore/MicrotaskQueueInlines.h>
+#include <JavaScriptCore/SimpleMarkingConstraint.h>
+#include <JavaScriptCore/TerminationDeadline.h>
+#include <wtf/Deque.h>
+
+namespace {
+
+struct Deferred {
+    Ref<DeferredWorkTimer::Ticket> ticket;
+    DeferredWorkTimer::Task task;
+    // The realm it was routed to; null while it waits to be routed.
+    JSGlobalObject* realm;
+
+    JSGlobalObject* targetGlobal() const
+    {
+        return !ticket->isCancelled() && ticket->isTargetObject() ? ticket->target()->globalObject() : nullptr;
+    }
+};
+
+struct RealmState {
+    Vector<Strong<JSPromise>> rejected;
+};
+
+// DeferredWorkTimer::doWork forbids execution in the whole VM when a task ends in a termination,
+// so a VM with realms takes its deferred work (finalization callbacks, WebAssembly compilations,
+// Atomics.waitAsync) out of the timer and runs each task in its own global's turn.
+struct RealmHost {
+    std::mutex lock;
+    Vector<Deferred> queued;
+    Deque<Deferred> ready;
+    void (*wake)();
+    HashMap<JSGlobalObject*, std::unique_ptr<RealmState>> realms;
+};
+
+std::atomic<const GlobalObjectMethodTable*> realmTable { nullptr };
+std::mutex realmHostsLock;
+
+std::unordered_map<uint64_t, RealmHost*>& realmHosts()
+{
+    static auto* hosts = new std::unordered_map<uint64_t, RealmHost*>;
+    return *hosts;
+}
+
+inline bool isRealm(JSGlobalObject* global)
+{
+    auto* table = realmTable.load(std::memory_order_acquire);
+    return table && global->globalObjectMethodTable() == table;
+}
+
+RealmHost* realmHostOf(VM& vm)
+{
+    if (!realmTable.load(std::memory_order_acquire))
+        return nullptr;
+    std::lock_guard guard(realmHostsLock);
+    auto found = realmHosts().find(vm.identifier().toUInt64());
+    return found == realmHosts().end() ? nullptr : found->second;
+}
+
+RealmHost& ensureRealmHost(VM& vm, void (*wake)())
+{
+    if (auto* host = realmHostOf(vm))
+        return *host;
+    auto* host = new RealmHost;
+    host->wake = wake;
+    vm.heap.addMarkingConstraint(makeUnique<SimpleMarkingConstraint>("Rjr"_s, "redjs realm work"_s,
+        MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([host](auto& visitor) {
+            std::lock_guard guard(host->lock);
+            auto mark = [&](auto& work) {
+                for (auto* cell : work.ticket->dependencies(true))
+                    visitor.appendUnbarriered(cell);
+            };
+            for (auto& work : host->queued)
+                mark(work);
+            for (auto& work : host->ready)
+                mark(work);
+        })),
+        ConstraintVolatility::GreyedByExecution));
+    vm.deferredWorkTimer->onScheduleWorkSoon = [host](Ref<DeferredWorkTimer::Ticket>&& ticket, DeferredWorkTimer::Task&& task) {
+        {
+            std::lock_guard guard(host->lock);
+            host->queued.append(Deferred { WTF::move(ticket), WTF::move(task), nullptr });
+        }
+        host->wake();
+    };
+    std::lock_guard guard(realmHostsLock);
+    realmHosts().emplace(vm.identifier().toUInt64(), host);
+    return *host;
+}
+
+RealmState* realmState(JSGlobalObject* global)
+{
+    auto* host = realmHostOf(global->vm());
+    return host ? host->realms.get(global) : nullptr;
+}
+
+void realmRejectionTracker(JSGlobalObject* global, JSPromise* promise, JSPromiseRejectionOperation operation)
+{
+    auto* state = realmState(global);
+    if (!state)
+        return;
+    if (operation == JSPromiseRejectionOperation::Reject)
+        state->rejected.append(Strong<JSPromise>(global->vm(), promise));
+    else
+        state->rejected.removeFirstMatching([&](auto& held) { return held.get() == promise; });
+}
+
+// Runs one deferred task in `global`. False when it ended in a termination, which stays pending.
+bool runDeferred(VM& vm, JSGlobalObject* global, Deferred& work)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    work.task(work.ticket.get());
+    Exception* exception = scope.exception();
+    if (!exception)
+        return true;
+    if (vm.isTerminationException(exception))
+        return false;
+    (void)scope.tryClearException();
+    if (global)
+        global->globalObjectMethodTable()->reportUncaughtExceptionAtEventLoop(global, exception);
+    return true;
+}
+
+// The host's turn: its own tasks run now, a realm's wait for the realm's drain, a closed realm's
+// are dropped.
+void routeDeferred(VM& vm, RealmHost& host)
+{
+    {
+        std::lock_guard guard(host.lock);
+        host.queued.removeAllMatching([&](Deferred& work) {
+            if (work.ticket->isCancelled())
+                return true;
+            if (!work.realm) {
+                if (auto* target = work.targetGlobal(); target && isRealm(target))
+                    work.realm = target;
+            }
+            if (work.realm)
+                return !host.realms.contains(work.realm);
+            host.ready.append(WTF::move(work));
+            return true;
+        });
+    }
+    // Keep the unrun tail rooted, including across a termination.
+    while (true) {
+        std::optional<Deferred> next;
+        {
+            std::lock_guard guard(host.lock);
+            if (host.ready.isEmpty())
+                return;
+            next.emplace(host.ready.takeFirst());
+        }
+        if (!next->ticket->isCancelled() && !runDeferred(vm, next->targetGlobal(), *next))
+            return;
+    }
+}
+
+void routeHostDeferred(VM& vm)
+{
+    if (auto* host = realmHostOf(vm))
+        routeDeferred(vm, *host);
+}
+
+void queueRealmOrVM(VM& vm, JSGlobalObject* global, QueuedTask&& task)
+{
+    if (isRealm(global))
+        global->microtaskQueue().enqueue(WTF::move(task));
+    else
+        vm.queueMicrotask(WTF::move(task));
+}
+}
+
+// A realm in `host`'s VM, with the module hooks of rjs_create_loader_context. `wake` is called from
+// any thread when the VM has deferred engine work to route.
+extern "C" void* rjs_realm_create(void* host, ResolveModule resolve, FetchModule fetch, ModuleMeta meta, ReportException report, void (*wake)())
+{
+    VM& vm = G(host)->vm();
+    JSLockHolder lock(vm);
+    static const ModuleMethods methods { {
+        &JSGlobalObject::supportsRichSourceInfo, &JSGlobalObject::shouldInterruptScript,
+        &JSGlobalObject::javaScriptRuntimeFlags, &JSGlobalObject::shouldInterruptScriptBeforeTimeout,
+        nullptr, importForContext, resolveForContext, fetchForContext, metaForContext, nullptr,
+        realmRejectionTracker, reportForContext,
+        &JSGlobalObject::currentScriptExecutionOwner, &JSGlobalObject::scriptExecutionStatus,
+        &JSGlobalObject::reportViolationForUnsafeEval, nullptr, nullptr, nullptr,
+        &JSGlobalObject::deriveShadowRealmGlobalObject, &JSGlobalObject::codeForEval,
+        &JSGlobalObject::canCompileStrings, &JSGlobalObject::trustedScriptStructure,
+    }, resolve, fetch, meta, report };
+    if (resolve != methods.resolve || fetch != methods.fetch || meta != methods.meta || report != methods.report || !wake)
+        return nullptr;
+    realmTable.store(&methods, std::memory_order_release);
+    auto& realms = ensureRealmHost(vm, wake);
+    auto* global = JSGlobalObject::createWithCustomMethodTable(vm, JSGlobalObject::createStructure(vm, jsNull()), &methods);
+    global->setMicrotaskQueue(MicrotaskQueue::create(vm));
+    realms.realms.add(global, std::make_unique<RealmState>());
+    return const_cast<OpaqueJSContext*>(JSGlobalContextRetain(toGlobalRef(global)));
+}
+
+extern "C" int32_t rjs_is_realm(void* g)
+{
+    return isRealm(G(g)) ? 1 : 0;
+}
+
+// Only the current task's microtasks. Module linking also uses this inside the current deadline.
+extern "C" int32_t rjs_realm_drain(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    auto* host = realmHostOf(vm);
+    if (!host || !host->realms.contains(global))
+        return RJS_BAD_ARG;
+    if (vm.hasPendingTermination())
+        return RJS_EXCEPTION;
+    global->microtaskQueue().performMicrotaskCheckpoint<false>(vm, [](JSGlobalObject*, JSGlobalObject*) { });
+    return vm.hasPendingTermination() ? RJS_EXCEPTION : RJS_OK;
+}
+
+// 1 for one task, 0 for an empty queue, -1 for interruption. Rust checkpoints and renews between tasks.
+extern "C" int32_t rjs_realm_run_deferred(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    auto* host = realmHostOf(vm);
+    if (!host || !host->realms.contains(global) || vm.hasPendingTermination())
+        return -1;
+    while (true) {
+        std::optional<Deferred> next;
+        {
+            std::lock_guard guard(host->lock);
+            auto at = host->queued.findIf([&](auto& work) { return work.realm == global; });
+            if (at != notFound) {
+                next.emplace(WTF::move(host->queued[at]));
+                host->queued.removeAt(at);
+            }
+        }
+        if (!next)
+            return 0;
+        if (!next->ticket->isCancelled())
+            return runDeferred(vm, global, *next) ? 1 : -1;
+    }
+}
+
+// The realm has queued microtasks, deferred work or rejections to report.
+extern "C" int32_t rjs_realm_pending(void* g)
+{
+    JSGlobalObject* global = G(g);
+    auto* host = realmHostOf(global->vm());
+    auto* state = host ? host->realms.get(global) : nullptr;
+    if (!state)
+        return 0;
+    if (!global->microtaskQueue().isEmpty() || !state->rejected.isEmpty())
+        return 1;
+    std::lock_guard guard(host->lock);
+    return host->queued.containsIf([&](auto& work) { return work.realm == global; }) ? 1 : 0;
+}
+
+// The reasons of the realm's rejected promises that still have no handler, as an array; undefined
+// when there are none.
+extern "C" uint64_t rjs_realm_take_rejections(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    auto* state = realmState(global);
+    if (!state || state->rejected.isEmpty())
+        return JSValue::encode(jsUndefined());
+    auto rejected = std::exchange(state->rejected, { });
+    MarkedArgumentBuffer reasons;
+    for (auto& promise : rejected) {
+        if (!promise->isHandled())
+            reasons.append(promise->result());
+    }
+    if (reasons.isEmpty())
+        return JSValue::encode(jsUndefined());
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    auto* array = constructArray(global, static_cast<ArrayAllocationProfile*>(nullptr), reasons);
+    if (scope.exception()) {
+        (void)scope.tryClearException();
+        return JSValue::encode(jsUndefined());
+    }
+    return JSValue::encode(array);
+}
+
+// Nothing of the realm runs again: its queue, deferred work and rejections are dropped. The caller
+// then releases the context.
+extern "C" void rjs_realm_close(void* g)
+{
+    JSGlobalObject* global = G(g);
+    VM& vm = global->vm();
+    RjsLock lock(vm);
+    auto* host = realmHostOf(vm);
+    if (!host)
+        return;
+    global->microtaskQueue().clear();
+    std::unique_ptr<RealmState> state = host->realms.take(global);
+    Vector<Deferred> dropped;
+    {
+        std::lock_guard guard(host->lock);
+        host->queued.removeAllMatching([&](Deferred& work) {
+            if ((work.realm ? work.realm : work.targetGlobal()) != global)
+                return false;
+            dropped.append(WTF::move(work));
+            return true;
+        });
+    }
+}
+
+// A wall-clock limit on what runs next in `g`'s VM: past it, termination is requested.
+extern "C" void* rjs_deadline_arm(void* g, double ms)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    return &vm.addTerminationDeadline(MonotonicTime::now() + Seconds::fromMilliseconds(ms)).leakRef();
+}
+
+extern "C" int32_t rjs_deadline_fired(void* deadline)
+{
+    return static_cast<TerminationDeadline*>(deadline)->didFire() ? 1 : 0;
+}
+
+// Ends the limit. 1 when it passed: the termination it requested is withdrawn and its exception
+// cleared, so call it with no script of the VM on the stack.
+extern "C" int32_t rjs_deadline_disarm(void* g, void* deadline)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    Ref<TerminationDeadline> held = adoptRef(*static_cast<TerminationDeadline*>(deadline));
+    held->cancel(vm);
+    if (!held->didFire())
+        return 0;
+    vm.cancelTermination();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    scope.clearException();
+    return 1;
 }

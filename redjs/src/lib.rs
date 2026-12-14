@@ -38,6 +38,7 @@ pub mod glue;
 pub mod icu;
 pub mod module_loader;
 pub mod profiling;
+pub mod realm;
 pub mod trampoline;
 pub mod web;
 pub mod webapi;

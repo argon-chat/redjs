@@ -102,6 +102,7 @@ fn dec_number(v: u64) -> Option<f64> {
 
 /// Mints a fresh id for `g` and marks its global with it.
 unsafe fn adopt(g: *mut c_void) -> ContextId {
+    crate::realm::address_reused(g);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = "redjs#contextId";
     let mark = glue::rjs_atom_private(g, name.as_ptr(), name.len());
@@ -211,12 +212,71 @@ fn purge(gone: Gone) {
     crate::errors::forget(gone);
     crate::web::forget(gone);
     crate::webapi::forget(gone);
+    if ANY_FORGET_HOOK.load(Ordering::Acquire) {
+        let hooks: Vec<ForgetHook> = forget_hooks().read().unwrap().clone();
+        for hook in hooks {
+            run_cleanup(|| hook(gone.key as *mut c_void, gone.id));
+        }
+    }
+}
+
+/// An embedder panic must not interrupt the remaining context cleanup.
+pub(crate) fn run_cleanup(f: impl FnOnce()) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        // The panic hook already reported it. A custom payload may panic on drop too.
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(secondary);
+        }
+    }
+}
+
+/// Told, on the context's thread and with no script to run, that a context is gone: an embedder
+/// registry keyed by its address lets go of it before another context can arrive there.
+pub type ForgetHook = fn(*mut c_void, ContextId);
+
+static ANY_FORGET_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn forget_hooks() -> &'static std::sync::RwLock<Vec<ForgetHook>> {
+    static H: std::sync::OnceLock<std::sync::RwLock<Vec<ForgetHook>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Registers a [`ForgetHook`], process-wide and for good; the same hook twice is a no-op.
+pub fn on_forget(hook: ForgetHook) {
+    let mut hooks = forget_hooks().write().unwrap();
+    if !hooks.iter().any(|h| *h as usize == hook as usize) {
+        hooks.push(hook);
+    }
+    ANY_FORGET_HOOK.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::Context;
+
+    #[test]
+    fn a_panicking_forget_hook_does_not_skip_the_next_hook() {
+        static TARGET: AtomicU64 = AtomicU64::new(0);
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let c = Context::new();
+        let id = c.id();
+        TARGET.store(id.0, Ordering::Release);
+        on_forget(|_, id| {
+            if TARGET.load(Ordering::Acquire) == id.0 {
+                panic!("forget hook");
+            }
+        });
+        on_forget(|_, id| {
+            if TARGET.load(Ordering::Acquire) == id.0 {
+                SEEN.store(id.0, Ordering::Release);
+            }
+        });
+        forget(c.raw());
+        assert_eq!(SEEN.load(Ordering::Acquire), id.0);
+        assert!(!is_live(id));
+    }
 
     #[test]
     fn ids_are_monotonic_and_never_reused() {

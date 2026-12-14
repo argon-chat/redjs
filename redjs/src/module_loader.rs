@@ -26,7 +26,8 @@ thread_local! {
 }
 
 pub(crate) fn forget(gone: Gone) {
-    LOADERS.with(|loaders| loaders.borrow_mut().remove(&gone.key));
+    let loader = LOADERS.with(|loaders| loaders.borrow_mut().remove(&gone.key));
+    crate::context::run_cleanup(move || drop(loader));
 }
 
 /// A fresh loader thread selects no AOT image and can run source on builds with an interpreter.
@@ -61,6 +62,33 @@ pub fn context(loader: Rc<dyn ModuleLoader>) -> Result<Context, &'static str> {
         LOADERS.with(|loaders| loaders.borrow_mut().insert(g as usize, loader));
         Ok(Context::from_raw(g))
     }
+}
+
+pub(crate) struct Hooks {
+    pub resolve: unsafe extern "C" fn(*mut c_void, u64, u64, bool) -> u64,
+    pub fetch: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
+    pub meta: unsafe extern "C" fn(*mut c_void, u64, u64),
+    pub report: unsafe extern "C" fn(*mut c_void, u64),
+}
+
+/// Creates a realm in `host`'s VM with private resolve and fetch hooks: see [`crate::realm`].
+pub fn realm(
+    host: &Context,
+    loader: Rc<dyn ModuleLoader>,
+    options: crate::realm::Options,
+) -> Result<crate::realm::RealmContext, &'static str> {
+    if !source_available() {
+        return Err("This host has no interpreter for module source");
+    }
+    let hooks = Hooks {
+        resolve: redjs_loader_resolve,
+        fetch: redjs_loader_fetch,
+        meta: loader_meta,
+        report: loader_report,
+    };
+    let c = unsafe { crate::realm::create(host, hooks, options)? };
+    LOADERS.with(|loaders| loaders.borrow_mut().insert(c.raw() as usize, loader));
+    Ok(c)
 }
 
 /// One pending fetch. Settle it on the owning VM's thread.

@@ -330,6 +330,24 @@ extern "C" {
         meta: unsafe extern "C" fn(*mut c_void, u64, u64),
         report: unsafe extern "C" fn(*mut c_void, u64),
     ) -> *mut c_void;
+    /// See `crate::realm`.
+    pub fn rjs_realm_create(
+        host: *mut c_void,
+        resolve: unsafe extern "C" fn(*mut c_void, u64, u64, bool) -> u64,
+        fetch: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
+        meta: unsafe extern "C" fn(*mut c_void, u64, u64),
+        report: unsafe extern "C" fn(*mut c_void, u64),
+        wake: unsafe extern "C" fn(),
+    ) -> *mut c_void;
+    pub fn rjs_is_realm(g: *mut c_void) -> i32;
+    pub fn rjs_realm_drain(g: *mut c_void) -> i32;
+    pub(crate) fn rjs_realm_run_deferred(g: *mut c_void) -> i32;
+    pub fn rjs_realm_pending(g: *mut c_void) -> i32;
+    pub fn rjs_realm_take_rejections(g: *mut c_void) -> u64;
+    pub fn rjs_realm_close(g: *mut c_void);
+    pub fn rjs_deadline_arm(g: *mut c_void, ms: f64) -> *mut c_void;
+    pub fn rjs_deadline_fired(deadline: *mut c_void) -> i32;
+    pub fn rjs_deadline_disarm(g: *mut c_void, deadline: *mut c_void) -> i32;
     pub fn rjs_resolve_module_source(
         g: *mut c_void,
         promise: u64,

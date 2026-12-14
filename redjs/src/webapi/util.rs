@@ -431,7 +431,9 @@ struct Local {
 }
 
 thread_local! {
-    static LOCAL: RefCell<Local> = RefCell::new(Local::default());
+    // On Linux JSC's conservative stack scan can include thread-local storage. Keep cached JS
+    // handles off that stack, even the stale bytes left when `state` becomes None.
+    static LOCAL: RefCell<Box<Local>> = RefCell::new(Box::default());
 }
 
 fn local<R>(f: impl FnOnce(&mut Local) -> R) -> R {

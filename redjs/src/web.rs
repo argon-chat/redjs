@@ -207,7 +207,27 @@ pub fn next_work_ms(g: *mut c_void) -> Option<f64> {
         .into_iter()
         .chain(gc)
         .chain(polled)
+        .chain(crate::realm::next_work_ms(g))
         .reduce(f64::min)
+}
+
+/// When realm `g` next has work: its own timers and tasks, or now for a delivery that is ready.
+pub(crate) unsafe fn realm_next_ms(g: *mut c_void) -> Option<f64> {
+    let ready = sources_ready(g).then(now_ms);
+    next_scheduled_ms(g)
+        .into_iter()
+        .chain(ready)
+        .reduce(f64::min)
+}
+
+/// Realm `g` has a task due at `now` or a delivery ready.
+pub(crate) unsafe fn has_work(g: *mut c_void, now: f64) -> bool {
+    next_scheduled_ms(g).is_some_and(|at| at <= now) || sources_ready(g)
+}
+
+unsafe fn sources_ready(g: *mut c_void) -> bool {
+    (ANY_SOURCE.load(Ordering::Acquire) && sources().read().unwrap().iter().any(|s| (s.ready)(g)))
+        || crate::webapi::websocket::has_events(g)
 }
 
 fn next_scheduled_ms(g: *mut c_void) -> Option<f64> {
@@ -233,6 +253,10 @@ pub(crate) fn forget(gone: crate::context::Gone) {
                    // Wakers are keyed by id, so a late `wake` for this id finds nothing.
     let w = wakers().lock().unwrap().remove(&gone.id.0);
     drop(w);
+    // A generation change invalidates lookups, but a stale address in TLS can still root a realm.
+    if ORIGIN_CACHE.get().0 == gone.key {
+        ORIGIN_CACHE.set((0, 0, 0.0));
+    }
     if origins().lock().unwrap().remove(&gone.key).is_some() {
         ORIGIN_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
@@ -636,8 +660,35 @@ pub const PUMP_MICROTASKS: u32 = 4;
 /// flush timing runtime-wide, which is its own decision (m25 indexeddb-design
 /// §4.1 IDB-D1, workers-design §3.2). A worker agent's loop always sets it.
 pub const PUMP_CHECKPOINT_PER_TASK: u32 = 8;
+/// A realm's turn, inside its host's pump: the host does the VM-wide upkeep.
+const PUMP_REALM: u32 = 1 << 31;
 
 pub use crate::ffi::RjsPumpStats;
+
+/// One turn's worth of realm `g`'s tasks, each followed by a checkpoint. Deliveries take what is
+/// ready and never wait: the host's frame is paying.
+pub(crate) unsafe fn pump_realm(g: *mut c_void) {
+    struct RestoreBudget(Option<u32>);
+    impl Drop for RestoreBudget {
+        fn drop(&mut self) {
+            THREAD_BUDGET_US.set(self.0);
+        }
+    }
+    let _budget = RestoreBudget(THREAD_BUDGET_US.replace(Some(0)));
+    pump(
+        g,
+        PUMP_TIMERS | PUMP_RAF | PUMP_MICROTASKS | PUMP_CHECKPOINT_PER_TASK | PUMP_REALM,
+        core::ptr::null_mut(),
+    );
+}
+
+unsafe fn dispatch_stopped(g: *mut c_void, flags: u32) -> bool {
+    closed(g) || (flags & PUMP_REALM != 0 && !crate::realm::can_dispatch(g))
+}
+
+unsafe fn realm_stopped(g: *mut c_void, flags: u32) -> bool {
+    flags & PUMP_REALM != 0 && dispatch_stopped(g, flags)
+}
 
 unsafe fn fire(g: *mut c_void, cb: u64, args: &[u64], flags: u32, label: &'static str) {
     let mut out = 0u64;
@@ -839,7 +890,7 @@ const SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// Every source, within one budget. Cheap when nothing is in flight: one
 /// relaxed load per source.
-unsafe fn drain_sources(g: *mut c_void) {
+unsafe fn drain_sources(g: *mut c_void, flags: u32) {
     if !ANY_SOURCE.load(Ordering::Acquire) {
         return;
     }
@@ -854,6 +905,9 @@ unsafe fn drain_sources(g: *mut c_void) {
     loop {
         let mut ran = 0usize;
         for s in &srcs {
+            if realm_stopped(g, flags) {
+                return;
+            }
             ran += (s.drain)(g);
         }
         let now = Instant::now();
@@ -1074,6 +1128,28 @@ thread_local! {
     static CHECKPOINTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
+struct CheckpointGuard(usize);
+
+impl CheckpointGuard {
+    fn enter(key: usize) -> Option<Self> {
+        CHECKPOINTING.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            if keys.contains(&key) {
+                return None;
+            }
+            keys.push(key);
+            Some(Self(key))
+        })
+    }
+}
+
+impl Drop for CheckpointGuard {
+    fn drop(&mut self) {
+        let key = CHECKPOINTING.with(|keys| keys.borrow_mut().pop());
+        debug_assert_eq!(key, Some(self.0));
+    }
+}
+
 /// What one [`checkpoint`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checkpoint {
@@ -1108,36 +1184,56 @@ pub enum Checkpoint {
 /// # Safety
 /// `g` must be a live context, on its VM thread.
 pub unsafe fn checkpoint(g: *mut c_void) -> Checkpoint {
-    let key = g as usize;
-    let nested = CHECKPOINTING.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.contains(&key) {
-            true
-        } else {
-            c.push(key);
-            false
-        }
-    });
-    if nested {
+    if crate::realm::any() && crate::realm::is_realm(g) {
+        return crate::realm::turn(g, || run_checkpoint(g, true)).unwrap_or(Checkpoint::Nested);
+    }
+    run_checkpoint(g, false)
+}
+
+unsafe fn run_checkpoint(g: *mut c_void, realm: bool) -> Checkpoint {
+    let Some(_guard) = CheckpointGuard::enter(g as usize) else {
         return Checkpoint::Nested;
-    }
-    {
-        let _profile_context = crate::profiling::ContextScope::enter(g as usize);
-        let _profile = crate::profiling::span("microtask", "Promise / microtask checkpoint");
-        glue::rjs_drain_microtasks(g);
-    }
-    let full = glue::rjs_in_js(g) == 0;
-    if full && ANY_CHECKPOINT_HOOK.load(Ordering::Acquire) {
-        let hooks: Vec<CheckpointHook> = checkpoint_hooks().read().unwrap().clone();
-        for h in hooks {
-            h(g);
+    };
+    loop {
+        let drained = {
+            let _profile_context = crate::profiling::ContextScope::enter(g as usize);
+            let _profile = crate::profiling::span("microtask", "Promise / microtask checkpoint");
+            if realm {
+                glue::rjs_realm_drain(g) == 0
+            } else {
+                glue::rjs_drain_microtasks(g);
+                true
+            }
+        };
+        if glue::rjs_in_js(g) != 0 {
+            return Checkpoint::DrainedInJs;
         }
-    }
-    CHECKPOINTING.with(|c| c.borrow_mut().retain(|&k| k != key));
-    if full {
-        Checkpoint::Full
-    } else {
-        Checkpoint::DrainedInJs
+        if !drained {
+            crate::realm::renew(g);
+            return Checkpoint::Nested;
+        }
+        if ANY_CHECKPOINT_HOOK.load(Ordering::Acquire) {
+            let hooks: Vec<CheckpointHook> = checkpoint_hooks().read().unwrap().clone();
+            for h in hooks {
+                h(g);
+            }
+        }
+        if !realm {
+            return Checkpoint::Full;
+        }
+        crate::realm::report_rejections(g);
+        crate::realm::renew(g);
+        if dispatch_stopped(g, PUMP_REALM) {
+            return Checkpoint::Full;
+        }
+        match glue::rjs_realm_run_deferred(g) {
+            1 => continue,
+            0 => return Checkpoint::Full,
+            _ => {
+                crate::realm::renew(g);
+                return Checkpoint::Nested;
+            }
+        }
     }
 }
 
@@ -1233,7 +1329,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
             due
         };
         for task in due_native {
-            if closed(g) {
+            if dispatch_stopped(g, flags) {
                 break;
             }
             {
@@ -1271,6 +1367,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         };
 
         for (id, cb, args, interval, repeating, _deadline) in due {
+            if realm_stopped(g, flags) {
+                break;
+            }
             // Skip if a callback earlier in this drain cleared it.
             let still_there = registry()
                 .lock()
@@ -1323,6 +1422,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         };
         let ts = [enc_double(now)];
         for (_, cb) in &batch {
+            if realm_stopped(g, flags) {
+                break;
+            }
             fire(g, *cb, &ts, flags, "requestAnimationFrame callback");
             raf_fired += 1;
         }
@@ -1361,6 +1463,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
             glue::rjs_define(g, deadline, a, trf, 2);
             glue::rjs_atom_free(g, a);
             for (_, cb) in &idle_batch {
+                if realm_stopped(g, flags) {
+                    break;
+                }
                 fire(g, *cb, &[deadline], flags, "requestIdleCallback callback");
             }
             for (_, cb) in &idle_batch {
@@ -1369,7 +1474,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         }
     }
 
-    if flags & PUMP_TIMERS != 0 && !closed(g) {
+    if flags & PUMP_TIMERS != 0 && !dispatch_stopped(g, flags) {
         // Permission `change` delivery. One `drain_changes()` call, and nothing
         // at all unless a host is installed and reports a subscription.
         crate::webapi::permissions::pump(g);
@@ -1379,18 +1484,20 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         // WebSocket delivery: open/message/error/close events parsed off-thread
         // and dispatched here, on the thread that owns the VM. One relaxed
         // atomic read when no socket is connected.
-        crate::webapi::websocket::pump(g);
-        if per_task {
-            checkpoint(g);
+        if !realm_stopped(g, flags) {
+            crate::webapi::websocket::pump(g);
+            if per_task {
+                checkpoint(g);
+            }
         }
         // Results produced on other threads (IndexedDB), delivered — and
         // waited for — within one bounded budget. One relaxed load when no
         // source is registered or nothing is in flight.
-        drain_sources(g);
+        drain_sources(g, flags);
     }
 
     #[cfg(feature = "audio")]
-    if flags & PUMP_TIMERS != 0 && !closed(g) {
+    if flags & PUMP_TIMERS != 0 && !dispatch_stopped(g, flags) {
         // Web Audio upkeep: firewheel graph update, AudioParam timelines,
         // scheduled starts/stops, `onended` dispatch.
         crate::webapi::audio::pump(g);
@@ -1409,16 +1516,20 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         checkpoint(g);
     }
 
-    if flags & (PUMP_TIMERS | PUMP_RAF) != 0 {
+    if flags & (PUMP_TIMERS | PUMP_RAF) != 0 && flags & PUMP_REALM == 0 {
         if let Some(ext) = crate::webapi::gpu_ext::get() {
             ext.pump(g);
         }
     }
 
+    if flags & PUMP_REALM == 0 && crate::realm::any() {
+        crate::realm::pump_hosted(g);
+    }
+
     // Between waves, with no JS on the stack: JSC's own timers (the GC and the
     // sweeper that shrinks the heap — glue.cpp `rjs_run_loop_cycle`), then the
     // allocator's idle sweep of this thread's heaps.
-    if glue::rjs_in_js(g) == 0 {
+    if flags & PUMP_REALM == 0 && glue::rjs_in_js(g) == 0 {
         let started = Instant::now();
         glue::rjs_run_loop_cycle();
         let us = started.elapsed().as_micros() as u64;
