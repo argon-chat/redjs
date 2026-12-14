@@ -181,6 +181,10 @@ fn a_collected_lease_is_released_and_counts_toward_no_heap_limit() {
                 released.load(Ordering::SeqCst) >= LEASES - 2,
                 "collected leases are released"
             );
+            assert!(
+                !exceeded_heap_limit(g),
+                "a collection that frees leases counts neither them nor their release"
+            );
             let _ = c.eval("globalThis.own = new ArrayBuffer(32 << 20); 0");
             c.gc();
             assert!(exceeded_heap_limit(g), "the VM's own buffers still count");
