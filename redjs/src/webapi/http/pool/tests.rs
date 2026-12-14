@@ -855,3 +855,34 @@ fn happy_eyeballs_orders_families_alternately() {
     );
     assert_eq!(interleave(vec![v4(1), v6(1)]), vec![v4(1), v6(1)]);
 }
+
+#[test]
+#[cfg_attr(target_vendor = "apple", ignore = "the server has no ALPN")]
+fn certificate_pins_partition_both_pools_before_writing_requests() {
+    use crate::webapi::http::tls::{add_certificate_pin as add, remove_certificate_pin as remove};
+    for protocol in ["http/1.1", "h2"] {
+        let (port, stats) = h2_server(Some(&[protocol]), H2Mode::Normal);
+        let origin = format!("https://localhost:{port}");
+        let req = get(&format!("{origin}/n/1"));
+        let first = send(&req, &Cancel::default()).unwrap();
+        let wrong = "00".repeat(32);
+        add(&origin, &wrong).unwrap();
+        let refused = Cancel::default();
+        assert!(send(&req, &refused).is_err());
+        assert_eq!(stats.streams.load(Ordering::SeqCst), 1);
+        let (name, fp) = refused.state.certificate.get().unwrap();
+        assert_eq!(name, &origin);
+        add(&origin, fp).unwrap();
+        let pinned = send(&req, &Cancel::default()).unwrap();
+        assert_ne!(first.connection_id, pinned.connection_id);
+        assert!(send(&req, &Cancel::default()).unwrap().reused);
+        remove(&origin, fp).unwrap();
+        assert!(send(&req, &Cancel::default()).is_err());
+        remove(&origin, &wrong).unwrap();
+        assert_ne!(
+            send(&req, &Cancel::default()).unwrap().connection_id,
+            pinned.connection_id
+        );
+        assert_eq!(stats.streams.load(Ordering::SeqCst), 4);
+    }
+}

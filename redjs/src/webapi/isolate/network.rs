@@ -43,7 +43,11 @@ impl NetworkCookies for super::super::cookies::CookieJar {
     }
 }
 
+type CertificateLog = Box<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct NetworkPolicy {
+    pub(crate) certificate_log: std::sync::OnceLock<CertificateLog>,
+    pub(crate) pins: super::super::http::tls::Pins,
     pub(crate) cookies: Option<Arc<dyn NetworkCookies>>,
     cache: std::sync::OnceLock<Weak<super::super::http::cache::Cache>>,
     fetch: Option<Vec<UrlPattern>>,
@@ -81,6 +85,8 @@ impl NetworkPolicy {
                 .collect()
         }
         Ok(Arc::new(Self {
+            pins: Default::default(),
+            certificate_log: Default::default(),
             cookies,
             cache: Default::default(),
             fetch: fetch.map(compile).transpose()?,
@@ -99,6 +105,16 @@ impl NetworkPolicy {
     #[cfg_attr(not(feature = "workers"), allow(dead_code))]
     pub(super) fn has_websocket(&self) -> bool {
         self.websocket.is_some()
+    }
+
+    /// Reports refused leaf certificates to the host on a network thread.
+    pub fn on_certificate_refused(
+        &self,
+        log: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Result<(), &'static str> {
+        self.certificate_log
+            .set(Box::new(log))
+            .map_err(|_| "Certificate logger already installed")
     }
 
     /// Binds a private cache before this policy is installed.
@@ -182,6 +198,45 @@ impl NetworkPolicy {
                 jar.store(url.as_str(), &values, self);
             }
         }
+    }
+
+    /// Pins can only narrow a fresh grant. Each request still checks its full URL and dial address.
+    pub fn bind_pins(self: &mut Arc<Self>, grants: &[(String, Vec<String>)]) -> Result<(), String> {
+        use super::super::http::tls;
+        let policy = Arc::get_mut(self).ok_or("Bind pins before sharing the network policy")?;
+        if policy.installed.load(Ordering::Acquire) {
+            return Err("Bind pins before installing the network policy".into());
+        }
+        let mut pins = tls::Pins::new();
+        for (raw, values) in grants {
+            let origin = tls::origin(raw)?;
+            let url = url::Url::parse(&origin).map_err(|_| "Invalid pin origin")?;
+            let patterns = if url.scheme() == "wss" {
+                &policy.websocket
+            } else {
+                &policy.fetch
+            };
+            let covered = patterns.iter().flatten().any(|pattern| {
+                let init = urlpattern::UrlPatternInit {
+                    protocol: Some(pattern.protocol().into()),
+                    hostname: Some(pattern.hostname().into()),
+                    port: Some(pattern.port().into()),
+                    ..Default::default()
+                };
+                quirks::parse_pattern_as_lib(init, Default::default()).is_ok_and(|p: UrlPattern| {
+                    p.test(UrlPatternMatchInput::Url(url.clone()))
+                        .unwrap_or(false)
+                })
+            });
+            if !covered || values.is_empty() {
+                return Err("Each certificate pin needs a matching fetch or WebSocket origin and at least one fingerprint".into());
+            }
+            for fp in values {
+                tls::insert(&mut pins, origin.clone(), fp)?;
+            }
+        }
+        policy.pins = pins;
+        Ok(())
     }
 
     pub(crate) fn check(&self, raw: &str, websocket: bool) -> Result<AddressPolicy, String> {

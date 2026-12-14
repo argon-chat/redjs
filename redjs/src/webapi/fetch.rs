@@ -732,6 +732,7 @@ unsafe fn settle(g: *mut c_void, d: Delivery) {
                 http::ErrorKind::OverBudget => error_value(g, 2, super::isolate::OVER_BUDGET),
                 _ => make_error(g, TYPE_ERR, "", &format!("Failed to fetch {}", e.message)),
             };
+            d.cancel.attach_certificate(g, err);
             let _ = call(g, d.reject, UNDEF, &[err]);
         }
     }
