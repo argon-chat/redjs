@@ -265,6 +265,7 @@ fn certificate_error(error: &native_tls::Error) -> bool {
                     | -67843
                     | -67818
                     | -67819
+                    | -67901 // errSecCertificateValidityPeriodTooLong
                     | -67602
             )
         )
