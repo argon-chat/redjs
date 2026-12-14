@@ -43,6 +43,8 @@ impl NetworkCookies for super::super::cookies::CookieJar {
     }
 }
 
+type AddressLog = Box<dyn Fn(&str, std::net::SocketAddr) + Send + Sync>;
+
 pub struct NetworkPolicy {
     pub(crate) cookies: Option<Arc<dyn NetworkCookies>>,
     cache: std::sync::OnceLock<Weak<super::super::http::cache::Cache>>,
@@ -52,6 +54,7 @@ pub struct NetworkPolicy {
     partition: u64,
     installed: AtomicBool,
     closed: AtomicBool,
+    pub(crate) address_log: std::sync::OnceLock<AddressLog>,
 }
 
 impl NetworkPolicy {
@@ -89,6 +92,7 @@ impl NetworkPolicy {
             partition: NEXT.fetch_add(1, Ordering::Relaxed),
             installed: Default::default(),
             closed: AtomicBool::new(false),
+            address_log: Default::default(),
         }))
     }
 
@@ -119,6 +123,16 @@ impl NetworkPolicy {
             return None;
         }
         self.cache.get()?.upgrade()
+    }
+
+    /// Reports DNS answers outside the grant to the host on a network thread.
+    pub fn on_address_refused(
+        &self,
+        log: impl Fn(&str, std::net::SocketAddr) + Send + Sync + 'static,
+    ) -> Result<(), &'static str> {
+        self.address_log
+            .set(Box::new(log))
+            .map_err(|_| "Address logger already installed")
     }
 
     /// Stops cookie access as soon as the host terminates the isolate.
@@ -185,9 +199,15 @@ impl NetworkPolicy {
     }
 
     pub(crate) fn check(&self, raw: &str, websocket: bool) -> Result<AddressPolicy, String> {
-        if encoded_path(raw) {
-            return Err("The URL contains an encoded path separator or dot".into());
-        }
+        self.check_path(raw, websocket, encoded_path(raw))
+    }
+
+    pub(crate) fn check_path(
+        &self,
+        raw: &str,
+        websocket: bool,
+        encoded: bool,
+    ) -> Result<AddressPolicy, String> {
         let url = url::Url::parse(raw).map_err(|_| "The grant requires an absolute network URL")?;
         let (patterns, secure, plain) = if websocket {
             (&self.websocket, "wss", "ws")
@@ -197,15 +217,32 @@ impl NetworkPolicy {
         let host = url.host_str().ok_or("The URL must name a host")?;
         let mut allowed = false;
         let mut literal = false;
+        let mut private = Vec::new();
         for pattern in patterns.as_deref().unwrap_or_default() {
-            if (url.scheme() == secure || (url.scheme() == plain && pattern.protocol() == plain))
-                && pattern
-                    .test(UrlPatternMatchInput::Url(url.clone()))
-                    .unwrap_or(false)
+            if !(url.scheme() == secure || (url.scheme() == plain && pattern.protocol() == plain))
+                || (encoded && (websocket || !matches!(pattern.pathname(), "*" | "/*")))
+            {
+                continue;
+            }
+            if pattern
+                .test(UrlPatternMatchInput::Url(url.clone()))
+                .unwrap_or(false)
             {
                 allowed = true;
                 // URLPattern escapes colons in literal IPv6 hostnames.
                 literal |= pattern.hostname().replace("\\:", ":") == host;
+            } else if !websocket && url.domain().is_some() {
+                let name = pattern.hostname().replace("\\:", ":");
+                if let Ok(ip) = name.trim_matches(['[', ']']).parse::<IpAddr>() {
+                    let mut destination = url.clone();
+                    if destination.set_ip_host(ip).is_ok()
+                        && pattern
+                            .test(UrlPatternMatchInput::Url(destination))
+                            .unwrap_or(false)
+                    {
+                        private.push(ip);
+                    }
+                }
             }
         }
         if !allowed {
@@ -219,6 +256,7 @@ impl NetworkPolicy {
             partition: self.partition,
             localhost,
             ip,
+            private: private.into_boxed_slice(),
         };
         if let Ok(address) = host.trim_matches(['[', ']']).parse() {
             if !policy.allows(address) {
@@ -281,24 +319,36 @@ impl Drop for NetworkPolicy {
 
 pub(crate) fn encoded_path(input: &str) -> bool {
     let path = input.split(['?', '#']).next().unwrap_or_default();
-    path.as_bytes().windows(3).any(|s| {
-        s.eq_ignore_ascii_case(b"%2f")
-            || s.eq_ignore_ascii_case(b"%5c")
-            || s.eq_ignore_ascii_case(b"%2e")
-    })
+    fn dangerous(path: &[u8]) -> bool {
+        path.windows(3).any(|s| {
+            s.eq_ignore_ascii_case(b"%2f")
+                || s.eq_ignore_ascii_case(b"%5c")
+                || s.eq_ignore_ascii_case(b"%2e")
+        })
+    }
+    if dangerous(path.as_bytes()) {
+        return true;
+    }
+    if !path.contains("%25") {
+        return false;
+    }
+    let decoded = super::super::fsutil::percent_decode(path);
+    dangerous(&decoded) || decoded.windows(3).any(|s| s == b"%25")
 }
 
-#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct AddressPolicy {
     pub(crate) partition: u64,
     localhost: bool,
     ip: Option<IpAddr>,
+    private: Box<[IpAddr]>,
 }
 
 impl AddressPolicy {
-    pub(crate) fn allows(self, addr: IpAddr) -> bool {
+    pub(crate) fn allows(&self, addr: IpAddr) -> bool {
         self.partition == 0
             || self.ip == Some(addr)
+            || self.private.contains(&addr)
             || (self.localhost && addr.is_loopback())
             || public_address(addr)
     }
@@ -411,6 +461,41 @@ mod tests {
         assert!(!grant("https://example.com/public/a").allows(local));
         assert!(p.check("http://example.com/public/a", false).is_err());
         assert!(p.check("https://example.com/public/%2e/a", false).is_err());
+    }
+
+    #[test]
+    fn names_reach_only_explicitly_granted_private_destinations() {
+        let policy = NetworkPolicy::new(
+            Some(&[
+                "http://box.test:8096/*".into(),
+                "https://box.test:8096/*".into(),
+                "*://10.0.0.4:8096/*".into(),
+                "http://127.0.0.1:8096/*".into(),
+                "http://10.0.0.1:1234/*".into(),
+                "https://10.0.0.2:8096/*".into(),
+                "http://198.19.1.1:8096/*".into(),
+                "http://10.0.0.3:8096/media/*".into(),
+            ]),
+            None,
+        )
+        .unwrap();
+        let p = policy.check("http://box.test:8096/home", false).unwrap();
+        let tls = policy.check("https://box.test:8096/home", false).unwrap();
+        let wildcard = "10.0.0.4".parse().unwrap();
+        assert!(tls.allows(wildcard));
+        assert!(!p.allows(wildcard));
+        for ip in ["127.0.0.1", "198.19.1.1"] {
+            assert!(p.allows(ip.parse().unwrap()));
+        }
+        for ip in [
+            "127.0.0.2",
+            "10.0.0.1",
+            "10.0.0.2",
+            "10.0.0.3",
+            "198.19.1.2",
+        ] {
+            assert!(!p.allows(ip.parse().unwrap()));
+        }
     }
 
     #[test]

@@ -276,7 +276,9 @@ impl Cancel {
 
     pub(crate) fn for_context(g: *mut core::ffi::c_void) -> Result<Arc<Self>, &'static str> {
         let policy = super::isolate::network_policy(g);
-        let charge = policy.as_ref().and_then(|_| super::isolate::charge(g));
+        let charge = policy
+            .as_ref()
+            .and_then(|_| super::isolate::response_charge(g));
         let cancel = Arc::new(Self {
             state: Arc::default(),
             policy,
@@ -1191,12 +1193,16 @@ impl<'a> Hops<'a> {
                 "redirect to {loc:?} refused: the request set redirect: \"error\""
             )));
         }
-        if self.policy.is_some() && super::isolate::network::encoded_path(loc) {
-            return Err(HttpError::refused(
-                "The redirect contains an encoded path separator or dot",
-            ));
-        }
         let next = resolve_location(&self.current, loc)?;
+        // Resolving a relative Location can erase encoded dot segments.
+        if let Some(policy) = self
+            .policy
+            .filter(|_| super::isolate::network::encoded_path(loc))
+        {
+            policy
+                .check_path(&next, false, true)
+                .map_err(HttpError::refused)?;
+        }
         let (next_method, keep_body) = redirect_method(status, &self.method);
         if !same_origin(&self.current, &next) {
             strip_sensitive(&mut self.headers);
@@ -1361,6 +1367,36 @@ pub(crate) fn dial_host(u: &url::Url) -> Result<String, HttpError> {
     }
 }
 
+fn permitted_addresses(
+    host: &str,
+    policy: &AddressPolicy,
+    grant: Option<&NetworkPolicy>,
+    addresses: impl Iterator<Item = std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, HttpError> {
+    let mut denied = false;
+    let allowed: Vec<_> = addresses
+        .filter(|a| {
+            if policy.allows(a.ip()) {
+                return true;
+            }
+            denied = true;
+            if let Some(log) = grant.and_then(|p| p.address_log.get()) {
+                log(host, *a);
+            }
+            false
+        })
+        .collect();
+    if !allowed.is_empty() {
+        Ok(allowed)
+    } else if denied {
+        Err(HttpError::refused(format!(
+            "{host} resolved only to addresses outside the isolate's grant"
+        )))
+    } else {
+        Err(HttpError::network(format!("could not resolve {host}")))
+    }
+}
+
 /// Resolved addresses, ordered the way RFC 8305 (Happy Eyeballs v2) asks:
 /// families interleaved, starting with whichever the resolver put first. A
 /// family that fails (this machine's IPv6 does, fast) costs one attempt, not
@@ -1434,14 +1470,10 @@ pub(crate) fn connect(
     let secure = u.scheme() == "https" || u.scheme() == "wss";
 
     cancel.check()?;
-    let addrs: Vec<_> = (host.as_str(), port)
+    let resolved = (host.as_str(), port)
         .to_socket_addrs()
-        .map_err(|e| HttpError::network(format!("could not resolve {host}: {e}")))?
-        .filter(|a| address.allows(a.ip()))
-        .collect();
-    if addrs.is_empty() {
-        return Err(HttpError::network(format!("could not resolve {host}")));
-    }
+        .map_err(|e| HttpError::network(format!("could not resolve {host}: {e}")))?;
+    let addrs = permitted_addresses(&host, &address, cancel.policy.as_deref(), resolved)?;
 
     let mut last: Option<std::io::Error> = None;
     let mut tcp: Option<TcpStream> = None;
@@ -1848,7 +1880,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
         };
         let result = round_trip(
             &hop.url,
-            hop.address,
+            hop.address.clone(),
             &hops.method,
             &headers,
             hops.body.as_deref(),
@@ -2254,6 +2286,30 @@ mod tests {
         assert!(!text.contains("chunked"), "{text}");
         assert!(text.contains("Host: example.com\r\n"), "{text}");
         assert!(!text.contains("evil.example"), "{text}");
+    }
+
+    #[test]
+    fn isolate_dns_distinguishes_denied_and_missing_answers() {
+        let grants = NetworkPolicy::new(
+            Some(&["https://box.test/*".into(), "https://10.1.1.2/*".into()]),
+            None,
+        )
+        .unwrap();
+        let policy = grants.check("https://box.test/data", false).unwrap();
+        let denied = "10.1.1.1:443".parse().unwrap();
+        let allowed = "10.1.1.2:443".parse().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        grants
+            .on_address_refused(move |name, addr| tx.send((name.to_owned(), addr)).unwrap())
+            .unwrap();
+        let filter = |addrs: Vec<std::net::SocketAddr>| {
+            permitted_addresses("box.test", &policy, Some(&grants), addrs.into_iter())
+        };
+        assert_eq!(filter(vec![denied]).unwrap_err().kind, ErrorKind::Refused);
+        assert_eq!(filter(vec![]).unwrap_err().kind, ErrorKind::Network);
+        assert_eq!(filter(vec![denied, allowed]).unwrap(), vec![allowed]);
+        let reports: Vec<_> = rx.try_iter().collect();
+        assert_eq!(reports, vec![("box.test".to_owned(), denied); 2]);
     }
 
     #[test]

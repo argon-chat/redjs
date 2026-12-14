@@ -57,7 +57,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # rasterized with resvg at their intrinsic size. The version and features
 # are the ones gpui builds for its own SVG rendering, so an embedder that
 # has gpui (skathi) compiles nothing new.
-resvg = { version = "0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"], optional = true }
+resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"], optional = true }
 # Canvas 2D (`webapi/canvas2d`): the context records a backend-neutral command
 # stream in kurbo/peniko terms, and vello_cpu rasterizes it when the embedder
 # installs no `CanvasHost` of its own. Single-threaded on purpose (no rayon

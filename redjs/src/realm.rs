@@ -140,7 +140,11 @@ pub(crate) fn count_protect(ctx: *mut c_void, v: u64, protect: bool) -> bool {
     if !any() {
         return true;
     }
-    if let Some(r) = realm(ctx) {
+    // A host root may outlive the realm registry during thread teardown.
+    let Ok(live) = REALMS.try_with(|r| r.borrow().get(&(ctx as usize)).cloned()) else {
+        return false;
+    };
+    if let Some(r) = live {
         let mut pinned = r.pinned.borrow_mut();
         if protect {
             *pinned.entry(v).or_insert(0) += 1;
@@ -152,7 +156,9 @@ pub(crate) fn count_protect(ctx: *mut c_void, v: u64, protect: bool) -> bool {
         }
         return true;
     }
-    !CLOSED.with(|c| c.borrow().contains(&(ctx as usize)))
+    CLOSED
+        .try_with(|c| !c.borrow().contains(&(ctx as usize)))
+        .unwrap_or(false)
 }
 
 /// A context now lives at `g`: an old realm's address no longer stands for it.
