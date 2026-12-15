@@ -155,6 +155,12 @@ fn copies_before_normalization_and_preserves_getter_errors() {
       const a=bytes(1,2,3);
       const hash=await subtle.digest("SHA-256",a);
       eq(hex(await subtle.digest({get name(){a.fill(9);return "SHA-256"}},a)),hex(hash));
+      eq(hex(await subtle.digest({name:new String("SHA-256")},bytes(1,2,3))),hex(hash));
+      const alg={name:"HMAC",hash:{name:{toString(){return "SHA-256"}}}};
+      const key=await subtle.generateKey(alg,false,["verify"]);
+      eq(key.algorithm.hash.name,"SHA-256");
+      function* invalid(){yield "invalid";throw Error("advanced after failure")}
+      await rejects(subtle.generateKey(alg,false,invalid()),"TypeError");
       await rejects(subtle.digest(" SHA-256",a),"NotSupportedError");
       const error={};
       try {await subtle.digest({get name(){throw error}},a);throw Error("getter")}catch(e){eq(e===error,true)}
@@ -391,6 +397,7 @@ fn retiring_context_discards_a_late_derivation() {
     use std::sync::mpsc::channel;
     let c = ctx();
     let g = c.raw();
+    let (started, running) = channel();
     let (release, gate) = channel();
     let (dropped, observe) = channel();
     struct ResultGuard(std::sync::mpsc::Sender<()>);
@@ -403,6 +410,7 @@ fn retiring_context_discards_a_late_derivation() {
         g,
         true,
         move || {
+            started.send(()).unwrap();
             gate.recv_timeout(Duration::from_secs(10)).unwrap();
             let mut bits = Bytes::new(vec![0; 32]);
             pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"key", b"salt", 100, &mut bits);
@@ -410,6 +418,7 @@ fn retiring_context_discards_a_late_derivation() {
         },
         |_, _| panic!("delivered to a retired context"),
     );
+    running.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(jobs::has_inbox_work(g));
     // SAFETY: this test owns the context and no JS call is active.
     unsafe { crate::agent::destroy(g, None).unwrap() };
