@@ -1379,27 +1379,21 @@ fn permitted_addresses(
     grant: Option<&NetworkPolicy>,
     addresses: impl Iterator<Item = std::net::SocketAddr>,
 ) -> Result<Vec<std::net::SocketAddr>, HttpError> {
-    let mut denied = false;
-    let allowed: Vec<_> = addresses
-        .filter(|a| {
-            if policy.allows(a.ip()) {
-                return true;
+    let mut answers: Vec<_> = addresses.collect();
+    if answers.is_empty() {
+        Err(HttpError::network(format!("could not resolve {host}")))
+    } else if answers.iter().any(|a| policy.allows(a.ip())) {
+        answers.retain(|a| policy.allows(a.ip()));
+        Ok(answers)
+    } else {
+        if let Some(log) = grant.and_then(|p| p.address_log.get()) {
+            for address in answers {
+                log(host, address);
             }
-            denied = true;
-            if let Some(log) = grant.and_then(|p| p.address_log.get()) {
-                log(host, *a);
-            }
-            false
-        })
-        .collect();
-    if !allowed.is_empty() {
-        Ok(allowed)
-    } else if denied {
+        }
         Err(HttpError::refused(format!(
             "{host} resolved only to addresses outside the isolate's grant"
         )))
-    } else {
-        Err(HttpError::network(format!("could not resolve {host}")))
     }
 }
 
@@ -2293,11 +2287,13 @@ mod tests {
         let filter = |addrs: Vec<std::net::SocketAddr>| {
             permitted_addresses("box.test", &policy, Some(&grants), addrs.into_iter())
         };
+        let other = "10.1.1.3:443".parse().unwrap();
+        assert_eq!(filter(vec![denied, allowed, other]).unwrap(), vec![allowed]);
+        assert!(rx.try_recv().is_err());
         assert_eq!(filter(vec![denied]).unwrap_err().kind, ErrorKind::Refused);
         assert_eq!(filter(vec![]).unwrap_err().kind, ErrorKind::Network);
-        assert_eq!(filter(vec![denied, allowed]).unwrap(), vec![allowed]);
         let reports: Vec<_> = rx.try_iter().collect();
-        assert_eq!(reports, vec![("box.test".to_owned(), denied); 2]);
+        assert_eq!(reports, vec![("box.test".to_owned(), denied)]);
     }
 
     #[test]
