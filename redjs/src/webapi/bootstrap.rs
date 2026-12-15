@@ -88,6 +88,9 @@ unsafe fn json_replacer(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 unsafe fn show(g: *mut c_void, value: u64, replacer: u64) -> Result<Vec<u16>, u64> {
+    if let Some(key) = super::crypto::handle(g, value) {
+        return Ok(format!("{key:?}").encode_utf16().collect());
+    }
     if glue::rjs_kind(g, value) == 5 {
         return string_units(g, value);
     }

@@ -613,6 +613,7 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     messaging::bind(g, obj, &outside);
     messaging::enable(&outside);
     launch(thread::Start {
+        registry: super::crypto::registry(g),
         shared,
         url,
         module,

@@ -86,6 +86,7 @@ pub mod image;
 pub mod indexeddb;
 mod interface_tags;
 pub mod isolate;
+mod jobs;
 #[cfg(feature = "audio")]
 pub mod mediadevices;
 #[cfg(feature = "audio")]
@@ -253,6 +254,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     #[cfg(feature = "battery")]
     battery::forget(gone);
     blob::forget(gone);
+    jobs::forget(gone);
     #[cfg(feature = "canvas")]
     canvas2d::forget(gone);
     #[cfg(feature = "clipboard")]
@@ -312,15 +314,25 @@ pub(crate) fn is_worker_scope(g: *mut c_void) -> bool {
 
 /// The window's globals.
 pub unsafe fn install(g: *mut c_void, scripts_root: &str, assets_root: &str) -> i32 {
-    install_profile(g, scripts_root, assets_root, false)
+    install_with_crypto(g, scripts_root, assets_root, crypto::Registry::default())
+}
+
+/// Installs window globals with a snapshot of the embedder's algorithms.
+pub unsafe fn install_with_crypto(
+    g: *mut c_void,
+    scripts_root: &str,
+    assets_root: &str,
+    registry: crypto::Registry,
+) -> i32 {
+    install_profile(g, scripts_root, assets_root, false, registry)
 }
 
 /// A dedicated worker's globals: the window's without the document, UI, media and canvas.
 #[cfg(feature = "workers")]
-pub(crate) unsafe fn install_worker(g: *mut c_void) -> i32 {
+pub(crate) unsafe fn install_worker(g: *mut c_void, registry: crypto::Registry) -> i32 {
     crate::context::ensure(g);
     worker_scopes().lock().unwrap().insert(g as usize);
-    install_profile(g, "", "", true)
+    install_profile(g, "", "", true, registry)
 }
 
 /// Globals only a window has; a worker's install leaves them out.
@@ -349,11 +361,11 @@ const WINDOW_ONLY: &[&str] = &[
 ];
 
 unsafe fn initial_state(g: *mut c_void) {
+    jobs::install();
     // Private-name internal slots + hot atoms.
     let s_performance = context_private_key(g, "redjs#performance");
     let s_response_body = context_private_key(g, "redjs#responseBody");
     let s_crypto = context_private_key(g, "redjs#crypto");
-    let s_subtle_crypto = context_private_key(g, "redjs#subtleCrypto");
     let s_listeners = context_private_key(g, "redjs#listeners");
     let s_handler_entries = context_private_key(g, "redjs#handlerEntries");
     let s_event = context_private_key(g, "redjs#event");
@@ -392,7 +404,11 @@ unsafe fn initial_state(g: *mut c_void) {
             s_response_body,
             s_console: context_private_key(g, "redjs#console"),
             s_crypto,
-            s_subtle_crypto,
+            subtle: UNDEF,
+            key_proto: UNDEF,
+            key_algorithm: context_private_key(g, "redjs#keyAlgorithm"),
+            key_usages: context_private_key(g, "redjs#keyUsages"),
+            object_freeze: UNDEF,
             s_listeners,
             s_handler_entries,
             s_event,
@@ -460,6 +476,7 @@ unsafe fn install_profile(
     scripts_root: &str,
     assets_root: &str,
     worker: bool,
+    registry: crypto::Registry,
 ) -> i32 {
     // Before the idempotence check: a recycled address whose old registrations
     // were never released is detected here, purged, and installed afresh.
@@ -547,7 +564,7 @@ unsafe fn install_profile(
         });
     }
 
-    crypto::install(g);
+    crypto::install_registry(g, false, registry);
     formdata::install(g);
     geometry::install(g);
     if !worker {

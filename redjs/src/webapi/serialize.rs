@@ -183,6 +183,7 @@ pub mod tag {
     pub const BLOB_REF: u8 = 0x43;
     pub const SHARED_BUFFER: u8 = 0x44;
     pub const FILE_REF: u8 = 0x45;
+    pub const CRYPTO_KEY: u8 = 0x46;
 }
 
 /// HTML's Error names, in wire order.
@@ -230,6 +231,7 @@ pub struct Options<'a> {
 /// One entry of the attachment table — plain Rust data.
 #[derive(Debug)]
 pub enum Attachment {
+    CryptoKey(super::crypto::KeyHandle),
     /// A transferred ArrayBuffer's bytes, copied; `max_byte_length` for a resizable one.
     TransferredBuffer {
         bytes: Vec<u8>,
@@ -264,6 +266,7 @@ impl Attachment {
     /// A copy for one more receiver; `None` for what moves and so exists once.
     fn share(&self) -> Option<Attachment> {
         Some(match self {
+            Attachment::CryptoKey(key) => Attachment::CryptoKey(key.clone()),
             Attachment::TransferredBuffer {
                 bytes,
                 max_byte_length,
@@ -1780,6 +1783,13 @@ impl Enc<'_> {
     /// C-API host objects: the serializable platform classes, or refused.
     unsafe fn host_object(&mut self, v: u64, depth: u32) -> R {
         let g = self.g;
+        if let Some(key) = super::crypto::handle(g, v) {
+            if self.for_storage {
+                return Err(dce(g, "A CryptoKey cannot be serialized for storage."));
+            }
+            self.extra(v, tag::CRYPTO_KEY, Attachment::CryptoKey(key));
+            return Ok(());
+        }
         if let Some(b) = super::blob::data_of(g, v) {
             let (range, mime, file) = (b.range(), b.mime.clone(), b.file.clone());
             if self.for_storage {
@@ -2145,9 +2155,11 @@ impl<'a> Dec<'a> {
                     _ => self.bad(),
                 }
             }
-            tag::TRANSFERRED_BUFFER | tag::IMAGE_BITMAP | tag::BLOB_REF | tag::FILE_REF => {
-                self.attachment(t)
-            }
+            tag::TRANSFERRED_BUFFER
+            | tag::IMAGE_BITMAP
+            | tag::BLOB_REF
+            | tag::FILE_REF
+            | tag::CRYPTO_KEY => self.attachment(t),
             #[cfg(feature = "workers")]
             tag::MESSAGE_PORT => self.attachment(t),
             _ => {
@@ -2535,6 +2547,8 @@ impl<'a> Dec<'a> {
             Source::Borrowed(list) => list.get(ix).and_then(Attachment::share),
         };
         let v = match (t, a) {
+            (tag::CRYPTO_KEY, Some(Attachment::CryptoKey(key))) => super::crypto::wrap(g, key)
+                .ok_or_else(|| dce(g, "This context does not support the key algorithm."))?,
             (
                 tag::TRANSFERRED_BUFFER,
                 Some(Attachment::TransferredBuffer {
