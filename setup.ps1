@@ -119,7 +119,7 @@ function Get-WebKitVersion([string] $dir) {
 function Get-WebKitAot([string] $dir) {
     $cfg = Join-Path $dir 'include/cmakeconfig.h'
     if (-not (Test-Path -LiteralPath $cfg)) { return $null }
-    $m = Select-String -LiteralPath $cfg -Pattern '^#define BUN_WEBKIT_ENABLE_AOT ([01])$' | Select-Object -First 1
+    $m = Select-String -LiteralPath $cfg -Pattern '^#define ENABLE_AOT ([01])$' | Select-Object -First 1
     if ($m) { return $m.Matches[0].Groups[1].Value }
     return $null
 }

@@ -9,40 +9,41 @@
 # Bumping is: edit this file, run ./setup.ps1, run ./build.ps1 -Test.
 # Format: `key = value`, `#` starts a comment.
 
-# oven-sh/WebKit release used by Bun main 87cb532dc (2026-12-05).
+# oven-sh/WebKit release used by Bun main 23fff1154 (2026-12-14).
 # Stable Bun 1.4.4 predates AOT; this pin deliberately adopts its tested successor.
-webkit.tag     = autobuild-21a350edab3cbc4a789d6515e14213a408af6868
+webkit.tag     = autobuild-d5aeaf8c9da331994dff962d76f65a3e219e725b
 # What the prebuilt says about itself: `BUN_WEBKIT_VERSION` in
 # include/cmakeconfig.h. build.rs compares this, so a hand-extracted tarball is
 # held to the same pin as a fetched one.
-webkit.version = 21a350edab3cbc4a789d6515e14213a408af6868
-# The non-LTO AOT variant contains the compiler/image runtime AND normal JIT.
-# The plain twin has ENABLE_AOT=0 even at the same commit; verify both fields.
+webkit.version = d5aeaf8c9da331994dff962d76f65a3e219e725b
+# `ENABLE_AOT` in include/cmakeconfig.h: the compiler/image runtime, beside the
+# normal JIT. Every prebuilt of this release has it.
 # Never -lto: link.exe cannot consume the ThinLTO archive.
 webkit.aot     = 1
-webkit.asset   = bun-webkit-windows-amd64-aot.tar.gz
-webkit.sha256  = 7a9c37929a71558d76844e9f617287766a2192c38fa422c6c64b640ed64b0410
+webkit.asset   = bun-webkit-windows-amd64.tar.gz
+webkit.sha256  = 4cb6c270acc25f3f3f3e0a4c9d4e9c26945c45ecdc9d36d7ac9b2a4f6ddaf120
 
-# Unix builds of the SAME engine and AOT variant. Keep Windows keys above
+# Unix builds of the SAME engine. Keep Windows keys above
 # stable: existing embedders read them directly.
-webkit.linux-amd64.asset = bun-webkit-linux-amd64-aot.tar.gz
-webkit.linux-amd64.sha256 = 67ad33b7736e4423d47431fa3bdf7c436b85912dd8a556cb786c55b01f498a4c
-webkit.linux-arm64.asset = bun-webkit-linux-arm64-aot.tar.gz
-webkit.linux-arm64.sha256 = b4c86236550e3d9d9a150e7d8570f7f481b8908d9b05a65a6556bf7a283c2bcb
-webkit.macos-amd64.asset = bun-webkit-macos-amd64-aot.tar.gz
-webkit.macos-amd64.sha256 = 670be698a2b4371bf9d0be40229ca58fbdb8be70ab8e1e0ef39504acd368c62a
-webkit.macos-arm64.asset = bun-webkit-macos-arm64-aot.tar.gz
-webkit.macos-arm64.sha256 = cc6969b6373db9e82eb1c4577efc4aff6410410be0fe89fce2c597c7706e22f8
+webkit.linux-amd64.asset = bun-webkit-linux-amd64.tar.gz
+webkit.linux-amd64.sha256 = 4c37a3e69f47982f57bc5d9bfbc312f4eee2de48d867cd3355a8e593d0e2d908
+webkit.linux-arm64.asset = bun-webkit-linux-arm64.tar.gz
+webkit.linux-arm64.sha256 = aff4fdcd77848eda47fc97fa6feae8b6bd999c621400785c34c074ec777a9070
+webkit.macos-amd64.asset = bun-webkit-macos-amd64.tar.gz
+webkit.macos-amd64.sha256 = 4889ebb00b91ebca0d36c9b7e484dfba353aa8a8f13ed6a36ae58a2b0cb24387
+webkit.macos-arm64.asset = bun-webkit-macos-arm64.tar.gz
+webkit.macos-arm64.sha256 = f3676d1133b01fcde083b2c5b21bda92e02438ce40ca4c65d27001397e210ef9
 
 # sha256 of the root-only ICU data package the `icu-root` feature links: the
 # items icu-root.txt names, cut from each platform's prebuilt (build_icu.rs).
-icu.root.windows-amd64.sha256 = a904bd6af1b4539e746b3195e577d22d384d2dbf777ce6da2610218c6ee3efe1
-icu.root.linux-amd64.sha256   = a904bd6af1b4539e746b3195e577d22d384d2dbf777ce6da2610218c6ee3efe1
-icu.root.linux-arm64.sha256   = a904bd6af1b4539e746b3195e577d22d384d2dbf777ce6da2610218c6ee3efe1
+icu.root.windows-amd64.sha256 = 6ef1efa31c0d6c61047096a905a812a7d6739a3df30c858319238e0959fd1e6c
+icu.root.linux-amd64.sha256   = 6ef1efa31c0d6c61047096a905a812a7d6739a3df30c858319238e0959fd1e6c
+icu.root.linux-arm64.sha256   = 6ef1efa31c0d6c61047096a905a812a7d6739a3df30c858319238e0959fd1e6c
 
 # oven-sh/mimalloc, the allocator this JSC build calls
 # directly (USE_MIMALLOC=1, USE_EXTERNAL_MIMALLOC=1): the embedder links it.
-# Same commit as Bun 87cb532dc's scripts/build/deps/mimalloc.ts. MIT.
+# The commit Bun's scripts/build/deps/mimalloc.ts pinned until Bun replaced
+# C mimalloc with its own allocator (still the commit at 87cb532dc). MIT.
 mimalloc.commit = 5945551d9ea1e3c83dbf5b198b00a3ec51aee395
 # sha256 over the EXTRACTED tree (src/, include/, LICENSE) rather than over the
 # GitHub archive, whose gzip bytes GitHub does not promise to keep stable. It is

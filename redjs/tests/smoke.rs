@@ -1599,6 +1599,20 @@ fn engine_surface(ctx: &Context) {
         "2020-02-04"
     );
 
+    // --- Promise.allKeyed / allSettledKeyed (on by default) -----------------
+    s(r#"globalThis.keyed = 'pending'; Promise.all([
+        Promise.allKeyed({ a: 1, b: Promise.resolve(2) }),
+        Promise.allSettledKeyed({ ok: Promise.resolve('x'), no: Promise.reject(new Error('e')) }),
+        Promise.allKeyed({ c: Promise.reject(new Error('r')) }).then(() => 'fulfilled', (e) => e.message),
+    ]).then(([all, settled, rejected]) => {
+        keyed = JSON.stringify([all, settled.ok, settled.no.status, settled.no.reason.message, rejected]);
+    }); ''"#);
+    ctx.drain_microtasks();
+    assert_eq!(
+        s("keyed"),
+        r#"[{"a":1,"b":2},{"status":"fulfilled","value":"x"},"rejected","e","r"]"#
+    );
+
     // --- constructor identity (the ICF canary) -----------------------------
     // Expected = the spec (and every browser). `isCtor` is IsConstructor():
     // Reflect.construct throws iff `newTarget` has no [[Construct]], without

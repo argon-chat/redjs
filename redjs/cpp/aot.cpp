@@ -280,6 +280,7 @@ AOT::Wire::ImageVerdict initializeForImage(uint32_t rawProfile)
         Options::alwaysUseSharedArrayBuffer() = true;
         Options::useTemporal() = true;
         Options::useExplicitResourceManagement() = true;
+        Options::useAwaitDictionary() = true;
 #if REDJS_NO_WASM
         Options::useWasm() = false;
 #endif

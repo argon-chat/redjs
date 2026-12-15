@@ -17,7 +17,7 @@ if ($NativeAot) {
     $Frontend = (Resolve-Path -LiteralPath $Frontend).Path
     $BuiltinTable = (Resolve-Path -LiteralPath $BuiltinTable).Path
     $revision = (& $Frontend --revision) -join ''
-    if ($LASTEXITCODE -ne 0 -or -not $revision.EndsWith('87cb532dc')) { throw 'AOT frontend must be Bun 87cb532dc' }
+    if ($LASTEXITCODE -ne 0 -or -not $revision.EndsWith('23fff1154')) { throw 'AOT frontend must be Bun 23fff1154' }
 }
 
 if (-not $SkipNativeBuild) {

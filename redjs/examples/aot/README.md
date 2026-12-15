@@ -1,7 +1,7 @@
 # Native image probes (Windows x64)
 
-These use Bun frontend `87cb532dc8681437cdbbf19d612f9cccabdd0037` and
-WebKit `21a350edab3cbc4a789d6515e14213a408af6868`. `native-aot` (the loader)
+These use Bun frontend `23fff1154513d16141b0cba519e23f7a94f49dae` and
+WebKit `d5aeaf8c9da331994dff962d76f65a3e219e725b`. `native-aot` (the loader)
 is opt-in; `aot-compiler` adds the image compiler, which `compile` needs.
 Generate the full matching builtin table with the embedder's pinned generator
 (skathi: `scripts/aot/generate-table.ts`), then point

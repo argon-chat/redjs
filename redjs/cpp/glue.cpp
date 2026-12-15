@@ -291,6 +291,7 @@ extern "C" int32_t rjs_init(const char* options)
     bool valid = true;
     JSC::initialize([&] {
         configured = true;
+        Options::useAwaitDictionary() = true;
         if (options && *options)
             valid = Options::setOptions(options);
 #if REDJS_NO_WASM

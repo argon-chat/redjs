@@ -148,7 +148,7 @@ fn webkit_ready(dir: &Path, pins: &Pins, windows: bool) -> bool {
         pin(pins, "webkit.version")
     )) && config
         .lines()
-        .any(|l| l.trim() == format!("#define BUN_WEBKIT_ENABLE_AOT {}", pin(pins, "webkit.aot")))
+        .any(|l| l.trim() == format!("#define ENABLE_AOT {}", pin(pins, "webkit.aot")))
         && dir.join("lib").join(library).is_file()
         && (windows
             || TABLE_FILES
