@@ -133,6 +133,9 @@ native-tls = { version = "0.2", features = ["alpn-accept"] }
 native-aot = []
 # The image compiler too (`aot::compile_ir`), for the tool that makes images.
 aot-compiler = ["native-aot"]
+# Does not compile mimalloc: the embedder links another implementation of its `mi_*` interface
+# for JSC (Bun's allocator, in Bun's frontend). Never together with REDJS_ENGINE_DLL.
+external-mimalloc = []
 # Windows x64: no JIT in the engine. Links the JavaScriptCore archive `REDJS_NO_JIT_DIR` names (made
 # by Skathi's scripts/aot/no-jit.ts), whose JIT entry points abort; JavaScript runs in the interpreter
 # or from a native image.

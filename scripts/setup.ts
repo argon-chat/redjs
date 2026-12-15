@@ -176,7 +176,7 @@ export async function setup(options: { platform?: string; webkitTarball?: string
     const webkit = join(prebuilt, `bun-webkit-${platform}`);
     const configuration = join(webkit, "include/cmakeconfig.h");
     const version = `#define BUN_WEBKIT_VERSION "${pin["webkit.version"]}"`;
-    const aot = `#define BUN_WEBKIT_ENABLE_AOT ${pin["webkit.aot"]}`;
+    const aot = `#define ENABLE_AOT ${pin["webkit.aot"]}`;
     const ready = existsSync(configuration) && text(configuration).includes(version) && text(configuration).includes(aot);
     if (!ready || !existsSync(join(webkit, "lib/libJavaScriptCore.a"))) {
       const archive = options.webkitTarball ?? join(scratch, "webkit.tar.gz");

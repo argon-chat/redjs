@@ -293,6 +293,21 @@ fn the_worker_global_is_a_worker_scope() {
 }
 
 #[test]
+fn a_worker_has_the_keyed_promise_combinators() {
+    let c = ctx();
+    worker_from(
+        &c,
+        "Promise.all([Promise.allKeyed({ a: 1, b: Promise.resolve(2) }), \
+          Promise.allSettledKeyed({ no: Promise.reject(new Error('e')) })]) \
+          .then(([all, settled]) => postMessage(JSON.stringify([all, settled.no.status, settled.no.reason.message])));",
+        "keyed",
+    );
+    assert!(pump_until(&c, "got.length === 1", 5000));
+    assert_eq!(s(&c, "got[0]"), r#"[{"a":1,"b":2},"rejected","e"]"#);
+    s(&c, "w.terminate(); 0");
+}
+
+#[test]
 fn broadcast_channels_reach_workers_of_the_same_origin() {
     let dir = std::env::temp_dir().join(format!("redjs-bc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
