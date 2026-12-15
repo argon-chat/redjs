@@ -41,6 +41,10 @@ fn published_mac_and_derivation_vectors() {
         };
         let k = a.import.unwrap()(&p, Format::Raw, KeyData::Raw(hex(v[5])), opts).unwrap();
         if name == "HMAC" {
+            if v[2] == "prefix" {
+                let mac = a.sign.unwrap()(&p, &k, &hex(v[6])).unwrap();
+                assert!(mac.starts_with(&hex(v[7])));
+            }
             let actual = a.verify.unwrap()(&p, &k, &hex(v[7]), &hex(v[6])).unwrap();
             assert_eq!(actual, expected, "{} {}", v[0], v[1]);
         } else {
@@ -112,7 +116,8 @@ fn key_brand_clone_usages_and_jwk() {
       eq(k.usages,["sign","verify"]);eq(k.algorithm===k.algorithm && k.usages===k.usages,true);
       for(const o of [k.algorithm,k.algorithm.hash,k.usages]) eq(Object.isFrozen(o),true);
       const jwk=await subtle.exportKey("jwk",k);
-      eq(jwk,{kty:"oct",k:"AQID",alg:"HS256",key_ops:["sign","verify"],ext:true});
+      eq(jwk,{alg:"HS256",ext:true,k:"AQID",key_ops:["sign","verify"],kty:"oct"});
+      await rejects(subtle.importKey("jwk",undefined,alg,true,["sign"]),"DataError");
       const imported=await subtle.importKey("jwk",{...jwk,use:"sig"},alg,false,["verify"]);
       await rejects(subtle.exportKey("raw",imported),"InvalidAccessError");
       await rejects(subtle.sign("HMAC",imported,bytes()),"InvalidAccessError");
@@ -141,13 +146,14 @@ fn key_brand_clone_usages_and_jwk() {
 }
 
 #[test]
-fn copies_before_normalization_and_preserves_getter_errors() {
+fn normalizes_before_copying_and_preserves_getter_errors() {
     run(
         &ctx(),
         r#"
       const a=bytes(1,2,3);
       const hash=await subtle.digest("SHA-256",a);
-      eq(hex(await subtle.digest({get name(){a.fill(9);return "SHA-256"}},a)),hex(hash));
+      eq(hex(await subtle.digest({get name(){a.fill(9);return "SHA-256"}},a)),hex(await subtle.digest("SHA-256",bytes(9,9,9))));
+      for(const id of [null,42]) await rejects(subtle.digest(id,a),"NotSupportedError");
       eq(hex(await subtle.digest({name:new String("SHA-256")},bytes(1,2,3))),hex(hash));
       const alg={name:"HMAC",hash:{name:{toString(){return "SHA-256"}}}};
       const key=await subtle.generateKey(alg,false,["verify"]);
@@ -158,7 +164,13 @@ fn copies_before_normalization_and_preserves_getter_errors() {
       const error={};
       try {await subtle.digest({get name(){throw error}},a);throw Error("getter")}catch(e){eq(e===error,true)}
       const noRead={get name(){throw Error("read early")}};
-      await rejects(subtle.importKey("raw",{},noRead,true,["sign"]),"TypeError");
+      await rejects(subtle.importKey("raw",{},"NOPE",true,["sign"]),"NotSupportedError");
+      const data=bytes(1);
+      const h=await subtle.importKey("raw",data,{get name(){data[0]=2;return "HMAC"},hash:"SHA-256"},true,["sign","verify"]);
+      eq(hex(await subtle.exportKey("raw",h)),"02");
+      const sig=await subtle.sign({get name(){data[0]=3;return "HMAC"}},h,data);
+      data[0]=4;
+      eq(await subtle.verify({get name(){data[0]=3;return "HMAC"}},h,sig,data),true);
       if(typeof SharedArrayBuffer!=="undefined"){
         const shared=new SharedArrayBuffer(4);
         for(const v of [shared,new DataView(shared),new Uint8Array(shared)]){
@@ -187,7 +199,7 @@ fn retiring_context_discards_a_late_derivation() {
     }
     jobs::run(
         g,
-        true,
+        jobs::Kind::Pbkdf2,
         move || {
             started.send(()).unwrap();
             gate.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -221,6 +233,9 @@ fn derives_into_hmac_and_checks_errors_in_order() {
         await rejects(subtle.exportKey("raw",base),"NotSupportedError");
         await rejects(subtle.deriveBits(p,base,null),"OperationError");
         await rejects(subtle.deriveBits(p,base,5),"OperationError");
+        eq((await subtle.deriveBits(p,base,NaN)).byteLength,0);
+        eq((await subtle.deriveBits(p,base,2**32+8)).byteLength,1);
+        if(name==="HKDF") await rejects(subtle.deriveBits(p,base,-8),"OperationError");
         await rejects(subtle.deriveKey(p,base,{...alg,length:0},true,["sign"]),"TypeError");
         const k=await subtle.deriveKey(p,base,alg,true,["sign"]);
         eq(hex(await subtle.exportKey("raw",k)),hex(await subtle.deriveBits(p,base,1024)));
@@ -238,7 +253,32 @@ fn registry_is_a_snapshot() {
         digest: Some(|_, b| Ok(Bytes::new(b.to_vec()))),
         ..Algorithm::new("ECHO")
     };
+    static WRONG: Algorithm = Algorithm {
+        generate: Some(|p, _| {
+            KeyHandle::new(
+                p.algorithm,
+                KeyParams::default(),
+                KeyKind::Secret,
+                Options {
+                    extractable: true,
+                    usages: Usages::from_names(["sign"])?,
+                },
+                Box::new(Bytes::default()),
+            )
+        }),
+        import: Some(|_, _, _, opts| {
+            KeyHandle::new(
+                &EXTRA,
+                KeyParams::default(),
+                KeyKind::Secret,
+                opts,
+                Box::new(Bytes::default()),
+            )
+        }),
+        ..Algorithm::new("WRONG")
+    };
     let mut registry = Registry::default();
+    registry.register(&WRONG);
     let c = Context::new();
     registry.register(&EXTRA);
     // SAFETY: the context is fresh and owned by this thread.
@@ -251,7 +291,10 @@ fn registry_is_a_snapshot() {
     }
     run(
         &c,
-        r#"eq(hex(await subtle.digest("echo",bytes(1,2))),"0102")"#,
+        r#"eq(hex(await subtle.digest("echo",bytes(1,2))),"0102");
+        await rejects(subtle.generateKey("wrong",false,["sign"]),"OperationError");
+        await rejects(subtle.generateKey("wrong",true,["verify"]),"OperationError");
+        await rejects(subtle.importKey("raw",bytes(1),"wrong",true,["sign"]),"OperationError");"#,
     );
     run(
         &ctx(),

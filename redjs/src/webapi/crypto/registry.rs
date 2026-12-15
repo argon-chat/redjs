@@ -152,7 +152,7 @@ impl Usages {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub usages: Usages,
     pub extractable: bool,

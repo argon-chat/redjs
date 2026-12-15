@@ -344,7 +344,7 @@ pub type ReadDone = Box<dyn FnOnce(*mut c_void, Result<Vec<u8>, ReadError>) + Se
 pub(crate) fn read_async(g: *mut c_void, range: Range, done: ReadDone) {
     super::jobs::run(
         g,
-        false,
+        super::jobs::Kind::Read,
         move || std::panic::catch_unwind(|| range.read()).unwrap_or(Err(ReadError::NotReadable)),
         done,
     );
