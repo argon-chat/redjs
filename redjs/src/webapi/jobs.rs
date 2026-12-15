@@ -31,10 +31,7 @@ fn run_job(job: Job) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
 }
 
-fn worker(lane: &'static Mutex<Lane>, first: Arc<Mutex<Option<Job>>>) {
-    if let Some(job) = first.lock().unwrap().take() {
-        run_job(job);
-    }
+fn worker(lane: &'static Mutex<Lane>) {
     loop {
         let job = {
             let mut queue = lane.lock().unwrap();
@@ -57,24 +54,24 @@ fn submit_to(derivation: bool, job: Job) {
             POOL.threads.div_ceil(2).min(MAX_READS_IN_FLIGHT),
         )
     };
-    {
-        let mut queue = lane.lock().unwrap();
-        if queue.running >= limit {
-            queue.jobs.push_back(job);
-            return;
-        }
-        queue.running += 1;
-        queue.peak = queue.peak.max(queue.running);
+    let mut queue = lane.lock().unwrap();
+    queue.jobs.push_back(job);
+    if queue.running >= limit {
+        return;
     }
-    let first = Arc::new(Mutex::new(Some(job)));
-    let theirs = Arc::clone(&first);
+    // Publish a worker slot only after spawn succeeds. No other submitter can
+    // queue behind a failed spawn, so its caller only runs its own job.
     if std::thread::Builder::new()
         .name(if derivation { "redjs-kdf" } else { "redjs-job" }.into())
-        .spawn(move || worker(lane, theirs))
-        .is_err()
+        .spawn(move || worker(lane))
+        .is_ok()
     {
-        // Drain queued work too: the last outstanding spawn can fail.
-        worker(lane, first);
+        queue.running += 1;
+        queue.peak = queue.peak.max(queue.running);
+    } else {
+        let own = queue.jobs.pop_back().unwrap();
+        drop(queue);
+        run_job(own);
     }
 }
 
@@ -96,12 +93,18 @@ pub(super) fn run<T: Send + 'static>(
 ) {
     let address = g as usize;
     let inbox = inbox(g);
-    if let Some(i) = &inbox {
-        i.expect();
+    if inbox.as_ref().is_some_and(|i| !i.expect()) {
+        return;
     }
     submit_to(
         derivation,
         Box::new(move || {
+            if inbox
+                .as_ref()
+                .is_some_and(|i| i.gone.load(Ordering::Acquire))
+            {
+                return;
+            }
             let result = work();
             let task: Task = Box::new(move |g| done(g, result));
             match inbox {
@@ -123,8 +126,9 @@ pub(super) fn run<T: Send + 'static>(
 pub(crate) fn queue_task(g: *mut c_void, task: Task) {
     match inbox(g) {
         Some(i) => {
-            i.expect();
-            i.push(task);
+            if i.expect() {
+                i.push(task);
+            }
         }
         None => crate::web::schedule_native(g, 0.0, task),
     }
@@ -154,9 +158,14 @@ static PENDING: AtomicUsize = AtomicUsize::new(0);
 
 impl Inbox {
     /// One more task will come.
-    fn expect(&self) {
+    fn expect(&self) -> bool {
+        let _guard = self.q.lock().unwrap();
+        if self.gone.load(Ordering::Acquire) {
+            return false;
+        }
         self.pending.fetch_add(1, Ordering::AcqRel);
         PENDING.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     /// Hands a promised task over, from any thread. Dropped unrun when the

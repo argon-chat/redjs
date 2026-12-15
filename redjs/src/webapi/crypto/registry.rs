@@ -123,14 +123,18 @@ impl Usages {
         "unwrapKey",
     ];
     pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self> {
-        let mut bits = 0;
+        let mut set = Self::default();
         for name in names {
-            let Some(i) = Self::NAMES.iter().position(|v| *v == name) else {
-                return Err(Error::ty("Unknown key usage"));
-            };
-            bits |= 1 << i;
+            set.insert(name)?;
         }
-        Ok(Self(bits))
+        Ok(set)
+    }
+    pub(super) fn insert(&mut self, name: &str) -> Result<()> {
+        let Some(i) = Self::NAMES.iter().position(|v| *v == name) else {
+            return Err(Error::ty("Unknown key usage"));
+        };
+        self.0 |= 1 << i;
+        Ok(())
     }
     pub fn names(self) -> impl Iterator<Item = &'static str> {
         Self::NAMES

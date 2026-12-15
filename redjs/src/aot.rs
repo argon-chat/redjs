@@ -31,8 +31,17 @@ pub const COMPILE_OPTIONS: &str = concat!(
     ";image=pic;threads=1;default-options@",
     env!("REDJS_AOT_ENGINE_VERSION")
 );
+fn hex(digest: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(out, "{byte:02x}").unwrap();
+    }
+    out
+}
+
 pub fn digest_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
 }
 
 /// Hash a trusted image without retaining a second image-sized allocation.
@@ -42,7 +51,7 @@ pub fn digest_reader(mut reader: impl std::io::Read) -> std::io::Result<String> 
     let mut buffer = [0u8; 16 * 1024];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(format!("{:x}", hash.finalize())),
+            Ok(0) => return Ok(hex(&hash.finalize())),
             Ok(length) => hash.update(&buffer[..length]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),

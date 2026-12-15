@@ -32,7 +32,7 @@ unsafe fn string(g: *mut c_void, v: u64) -> Js<String> {
     read_string(g, s).ok_or_else(|| error_value(g, 1, "Expected a string"))
 }
 
-unsafe fn sequence(g: *mut c_void, v: u64) -> Js<Vec<String>> {
+unsafe fn sequence(g: *mut c_void, v: u64, mut accept: impl FnMut(String) -> Js<()>) -> Js<()> {
     if glue::rjs_kind(g, v) < 8 {
         return Err(error_value(g, 1, "Expected a sequence of strings"));
     }
@@ -51,24 +51,24 @@ unsafe fn sequence(g: *mut c_void, v: u64) -> Js<Vec<String>> {
         return Err(error_value(g, 1, "Expected an iterator"));
     }
     let next = prop(g, iter, "next")?;
-    let mut names = Vec::new();
     loop {
         let r = call(g, next, iter, &[])?;
         if glue::rjs_kind(g, r) < 8 {
             return Err(error_value(g, 1, "Expected an iterator result"));
         }
         if to_bool(g, prop(g, r, "done")?) {
-            return Ok(names);
+            return Ok(());
         }
-        names.push(string(g, prop(g, r, "value")?)?);
+        accept(string(g, prop(g, r, "value")?)?)?;
     }
 }
 
 unsafe fn options(g: *mut c_void, cf: *mut c_void, i: u32) -> Js<Options> {
     let extractable = to_bool(g, cf_arg(cf, i));
-    let names = sequence(g, cf_arg(cf, i + 1))?;
-    let usages =
-        Usages::from_names(names.iter().map(String::as_str)).map_err(|e| exception(g, e))?;
+    let mut usages = Usages::default();
+    sequence(g, cf_arg(cf, i + 1), |name| {
+        usages.insert(&name).map_err(|e| exception(g, e))
+    })?;
     Ok(Options {
         extractable,
         usages,
@@ -129,7 +129,16 @@ unsafe fn key_data(g: *mut c_void, v: u64, f: Format) -> Js<KeyData> {
     let ext = prop(g, v, "ext")?;
     let k = field("k")?.map(zeroize::Zeroizing::new);
     let ops = prop(g, v, "key_ops")?;
-    let key_ops = (ops != UNDEF).then(|| sequence(g, ops)).transpose()?;
+    let key_ops = if ops == UNDEF {
+        None
+    } else {
+        let mut names = Vec::new();
+        sequence(g, ops, |name| {
+            names.push(name);
+            Ok(())
+        })?;
+        Some(names)
+    };
     Ok(KeyData::Jwk(Jwk {
         alg,
         ext: (ext != UNDEF).then(|| to_bool(g, ext)),
@@ -152,7 +161,7 @@ unsafe fn normalize(g: *mut c_void, v: u64, op: Op) -> Js<Params> {
     let object = glue::rjs_kind(g, v) >= 8;
     let read_name = || {
         let name = if object { prop(g, v, "name")? } else { v };
-        if glue::rjs_kind(g, name) != 5 {
+        if name == UNDEF || (!object && glue::rjs_kind(g, name) != 5) {
             return Err(error_value(g, 1, "Algorithm name must be a string"));
         }
         string(g, name)
