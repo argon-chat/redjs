@@ -42,6 +42,8 @@ pub enum Op {
     Decrypt,
     Wrap,
     Unwrap,
+    Encapsulate,
+    Decapsulate,
 }
 
 #[derive(Clone, Copy)]
@@ -175,7 +177,7 @@ pub enum KeyData {
 pub struct Usages(u16);
 
 impl Usages {
-    pub const NAMES: [&'static str; 8] = [
+    pub const NAMES: [&'static str; 12] = [
         "encrypt",
         "decrypt",
         "sign",
@@ -184,6 +186,10 @@ impl Usages {
         "deriveBits",
         "wrapKey",
         "unwrapKey",
+        "encapsulateKey",
+        "encapsulateBits",
+        "decapsulateKey",
+        "decapsulateBits",
     ];
     pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self> {
         let mut set = Self::default();
@@ -343,12 +349,18 @@ pub struct KeyPair {
     pub private: KeyHandle,
 }
 
+pub struct Encapsulated {
+    pub shared_key: Bytes,
+    pub ciphertext: Bytes,
+}
+
 pub type GenerateFn = fn(&Params, Options) -> Result<KeyHandle>;
 pub type GeneratePairFn = fn(&Params, Options) -> Result<KeyPair>;
 pub type ImportFn = fn(&Params, Format, KeyData, Options) -> Result<KeyHandle>;
 pub type ExportFn = fn(&KeyHandle, Format) -> Result<KeyData>;
 pub type CipherFn = fn(&Params, &KeyHandle, &[u8]) -> Result<Bytes>;
 pub type VerifyFn = fn(&Params, &KeyHandle, &[u8], &[u8]) -> Result<bool>;
+pub type EncapsulateFn = fn(&Params, &KeyHandle) -> Result<Encapsulated>;
 pub type DeriveFn = fn(&Params, &KeyHandle, Option<u32>) -> Result<Bytes>;
 pub type KeyLengthFn = fn(&Params) -> Result<Option<u32>>;
 pub type DigestFn = fn(&Params, &[u8]) -> Result<Bytes>;
@@ -369,6 +381,8 @@ pub struct Algorithm {
     pub decrypt: Option<CipherFn>,
     pub wrap: Option<CipherFn>,
     pub unwrap: Option<CipherFn>,
+    pub encapsulate: Option<EncapsulateFn>,
+    pub decapsulate: Option<CipherFn>,
 }
 
 impl Algorithm {
@@ -389,6 +403,8 @@ impl Algorithm {
             decrypt: None,
             wrap: None,
             unwrap: None,
+            encapsulate: None,
+            decapsulate: None,
         }
     }
     pub fn supports(&self, op: Op) -> bool {
@@ -405,6 +421,8 @@ impl Algorithm {
             Op::Decrypt => self.decrypt.is_some(),
             Op::Wrap => self.wrap.is_some(),
             Op::Unwrap => self.unwrap.is_some(),
+            Op::Encapsulate => self.encapsulate.is_some(),
+            Op::Decapsulate => self.decapsulate.is_some(),
         }
     }
 }

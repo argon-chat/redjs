@@ -286,6 +286,7 @@ enum Output {
     Buffer(Bytes),
     Key(KeyHandle),
     Pair(KeyPair),
+    Encapsulation(Box<Output>, Bytes),
     Bool(bool),
     Jwk(Jwk),
 }
@@ -303,6 +304,14 @@ unsafe fn convert(g: *mut c_void, result: Result<Output>) -> Js<u64> {
             let v = new_object(g, UNDEF);
             define(g, v, "privateKey", private, 0);
             define(g, v, "publicKey", public, 0);
+            Ok(v)
+        }
+        Output::Encapsulation(shared, ciphertext) => {
+            let ciphertext = array_buffer(g, ciphertext)?;
+            let shared = convert(g, Ok(*shared))?;
+            let v = new_object(g, UNDEF);
+            define(g, v, "ciphertext", ciphertext, 0);
+            define(g, v, "sharedKey", shared, 0);
             Ok(v)
         }
         Output::Jwk(j) => {
@@ -381,7 +390,8 @@ fn produced_pair(p: &Params, opts: Options, pair: KeyPair) -> Result<Output> {
 
 fn usable(k: &KeyHandle, method: &str) -> Result<()> {
     let wrong = match method {
-        "sign" | "decrypt" | "unwrapKey" | "deriveBits" | "deriveKey" => KeyKind::Public,
+        "sign" | "decrypt" | "unwrapKey" | "deriveBits" | "deriveKey" | "decapsulateKey"
+        | "decapsulateBits" => KeyKind::Public,
         _ => KeyKind::Private,
     };
     if k.kind == wrong {
@@ -404,6 +414,20 @@ fn cost(k: &KeyHandle, len: usize) -> Lane {
     } else {
         Lane::Regular
     }
+}
+
+fn import_lane(p: &Params, lane: Lane) -> Lane {
+    if p.algorithm.generate_pair.is_some() {
+        Lane::Regular
+    } else {
+        lane
+    }
+}
+
+fn secret_key(import: &Params, opts: Options, bits: Bytes) -> Result<Output> {
+    let key =
+        import.algorithm.import.unwrap()(import, Format::RawSecret, KeyData::Raw(bits), opts)?;
+    produced(import, opts, key)
 }
 
 type Work = Box<dyn FnOnce() -> Result<Output> + Send>;
@@ -454,7 +478,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let p = normalize(g, arg(2), Op::Import)?;
             let data = key_data(g, arg(1), f)?;
             Ok((
-                Lane::Inline,
+                import_lane(&p, Lane::Inline),
                 Box::new(move || {
                     produced(&p, opts, p.algorithm.import.unwrap()(&p, f, data, opts)?)
                 }),
@@ -547,7 +571,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                 lane(data.len())
             };
             Ok((
-                queue,
+                import_lane(&target, queue),
                 Box::new(move || {
                     let decoded = super::jwk::decode(f, op(&p, &k, &data)?)?;
                     produced(
@@ -616,19 +640,61 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                     let derive = p.algorithm.derive_bits.unwrap();
                     if let Some((import, length, opts)) = target {
                         let bits = length.algorithm.key_length.unwrap()(&length)?;
-                        let data = KeyData::Raw(derive(&p, &k, bits)?);
-                        produced(
-                            &import,
-                            opts,
-                            import.algorithm.import.unwrap()(
-                                &import,
-                                Format::RawSecret,
-                                data,
-                                opts,
-                            )?,
-                        )
+                        secret_key(&import, opts, derive(&p, &k, bits)?)
                     } else {
                         derive(&p, &k, length).map(Output::Buffer)
+                    }
+                }),
+            ))
+        }
+        #[cfg(feature = "webcrypto")]
+        "encapsulateKey" | "encapsulateBits" => {
+            let k = get_key(1)?;
+            let opts = (method == "encapsulateKey")
+                .then(|| options(g, cf, 3))
+                .transpose()?;
+            let p = normalize(g, arg(0), Op::Encapsulate)?;
+            let target = opts
+                .map(|opts| normalize(g, arg(2), Op::Import).map(|t| (t, opts)))
+                .transpose()?;
+            check(&k, &p, method).map_err(err)?;
+            let encapsulate = p.algorithm.encapsulate.unwrap();
+            Ok((
+                Lane::Regular,
+                Box::new(move || {
+                    let Encapsulated {
+                        shared_key,
+                        ciphertext,
+                    } = encapsulate(&p, &k)?;
+                    let shared = match target {
+                        Some((import, opts)) => secret_key(&import, opts, shared_key)?,
+                        None => Output::Buffer(shared_key),
+                    };
+                    Ok(Output::Encapsulation(Box::new(shared), ciphertext))
+                }),
+            ))
+        }
+        #[cfg(feature = "webcrypto")]
+        "decapsulateKey" | "decapsulateBits" => {
+            let k = get_key(1)?;
+            let input = source(2, "ciphertext")?;
+            let opts = (method == "decapsulateKey")
+                .then(|| options(g, cf, 4))
+                .transpose()?;
+            let p = normalize(g, arg(0), Op::Decapsulate)?;
+            let target = opts
+                .map(|opts| normalize(g, arg(3), Op::Import).map(|t| (t, opts)))
+                .transpose()?;
+            let ciphertext = copy(g, input, "ciphertext")?;
+            check(&k, &p, method).map_err(err)?;
+            let decapsulate = p.algorithm.decapsulate.unwrap();
+            Ok((
+                Lane::Regular,
+                Box::new(move || {
+                    let shared_key = decapsulate(&p, &k, &ciphertext)?;
+                    match target {
+                        Some((import, opts)) => secret_key(&import, opts, shared_key),
+                        None => Ok(Output::Buffer(shared_key)),
                     }
                 }),
             ))
@@ -720,4 +786,8 @@ methods! {
     verify,"verify",4;
     derive_bits,"deriveBits",2;
     derive_key,"deriveKey",5;
+    encapsulate_key,"encapsulateKey",5;
+    encapsulate_bits,"encapsulateBits",2;
+    decapsulate_key,"decapsulateKey",6;
+    decapsulate_bits,"decapsulateBits",3;
 }
