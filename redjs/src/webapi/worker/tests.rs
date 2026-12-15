@@ -802,6 +802,28 @@ fn import_scripts_runs_in_order_and_fails_as_a_network_error() {
 }
 
 #[test]
+fn deferred_compilation_wakes_a_sleeping_worker() {
+    let c = ctx();
+    if c.global_get("WebAssembly").unwrap().is_undefined() {
+        return;
+    }
+    worker_from(
+        &c,
+        "onmessage = async () => {
+            const bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+            const start = performance.now();
+            for (let k=0; k<3; k++) await WebAssembly.compile(bytes);
+            postMessage(performance.now() - start);
+        };",
+        "",
+    );
+    s(&c, "w.postMessage(0); 0");
+    assert!(pump_until(&c, "got.length === 1", 10000));
+    s(&c, "w.terminate(); 0");
+    ok(&c, "got[0] < 750");
+}
+
+#[test]
 fn a_native_completion_wakes_a_sleeping_worker() {
     let c = ctx();
     let _unhook = Unhook(context_id(&c));

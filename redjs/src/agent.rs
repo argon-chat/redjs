@@ -105,6 +105,23 @@ fn handles() -> MutexGuard<'static, HashMap<usize, TerminationHandle>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub(crate) unsafe fn wake_on_deferred<F: Fn() + Send + Sync + 'static>(g: *mut c_void, wake: F) {
+    unsafe extern "C" fn call<F: Fn()>(data: *mut c_void) {
+        // SAFETY: the timer holds the closure through the call, including during teardown.
+        unsafe { (*data.cast::<F>())() };
+    }
+    unsafe extern "C" fn release<F>(data: *mut c_void) {
+        // SAFETY: the last owner releases the box exactly once.
+        unsafe { drop(Box::from_raw(data.cast::<F>())) };
+    }
+    glue::rjs_agent_waker(
+        g,
+        Box::into_raw(Box::new(wake)).cast(),
+        call::<F>,
+        release::<F>,
+    );
+}
+
 /// Makes `g` an agent: a termination ends its script for good. Call before it runs any. Called
 /// again, it returns the same handle.
 ///
@@ -112,6 +129,10 @@ fn handles() -> MutexGuard<'static, HashMap<usize, TerminationHandle>> {
 /// `g` is a live context created on this thread, which is the only one that enters it.
 pub unsafe fn prepare(g: *mut c_void) -> TerminationHandle {
     let vm = glue::rjs_agent_prepare(g) as usize;
+    if let Some(id) = crate::context::id_of(g) {
+        let waker = crate::web::waker(id);
+        wake_on_deferred(g, move || waker.wake());
+    }
     let mut handles = handles();
     if let Some(known) = handles.get(&(g as usize)) {
         let mut slot = known.vm();

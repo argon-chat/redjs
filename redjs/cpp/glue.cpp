@@ -2241,8 +2241,7 @@ enum : uint32_t {
 
 namespace {
 
-// ArrayBuffer keeps its contents, and their deallocator, private. An explicit instantiation may name
-// private members; these hand out pointers to the two that tell the engine's own allocations apart.
+// An explicit instantiation may name a private member.
 template<typename Tag, typename Tag::type Member>
 struct MemberOf {
     friend typename Tag::type memberPointer(Tag) { return Member; }
@@ -2760,6 +2759,38 @@ extern "C" void rjs_release_memory(void* g)
 
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/TopExceptionScope.h>
+
+namespace {
+struct DeferredLock {
+    using type = WTF::Lock DeferredWorkTimer::*;
+    friend type memberPointer(DeferredLock);
+};
+struct DeferredTasks {
+    using type = Deque<std::tuple<Ref<DeferredWorkTimer::Ticket>, DeferredWorkTimer::Task>> DeferredWorkTimer::*;
+    friend type memberPointer(DeferredTasks);
+};
+template struct MemberOf<DeferredLock, &DeferredWorkTimer::m_taskLock>;
+template struct MemberOf<DeferredTasks, &DeferredWorkTimer::m_tasks>;
+}
+
+extern "C" void rjs_agent_waker(void* g, void* data, void (*wake)(void*), void (*release)(void*))
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    auto* timer = vm.deferredWorkTimer.ptr();
+    std::unique_ptr<void, decltype(release)> state(data, release);
+    if (timer->onScheduleWorkSoon)
+        return;
+    // The hook replaces JSC's enqueue. Keep its queue so doWork owns cancellation,
+    // ticket removal and microtask checkpoints. The agent waits outside JSC's run loop.
+    timer->onScheduleWorkSoon = [timer, state = WTF::move(state), wake](Ref<DeferredWorkTimer::Ticket>&& ticket, DeferredWorkTimer::Task&& task) {
+        {
+            std::lock_guard guard(timer->*memberPointer(DeferredLock {}));
+            (timer->*memberPointer(DeferredTasks {})).append(std::make_tuple(WTF::move(ticket), WTF::move(task)));
+        }
+        wake(state.get());
+    };
+}
 
 // On the agent's thread, before it runs script. Returns its VM for
 // rjs_agent_request_termination. A trap raised from another thread can only
