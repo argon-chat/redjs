@@ -416,6 +416,14 @@ fn cost(k: &KeyHandle, len: usize) -> Lane {
     }
 }
 
+fn wrap_lane(k: &KeyHandle, dedicated: bool, len: usize) -> Lane {
+    if dedicated && k.kind == KeyKind::Secret {
+        Lane::Inline
+    } else {
+        cost(k, len)
+    }
+}
+
 fn import_lane(p: &Params, lane: Lane) -> Lane {
     if p.algorithm.generate_pair.is_some() {
         Lane::Regular
@@ -543,11 +551,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let export = exporter(&key).map_err(err)?;
             let op = p.algorithm.wrap.or(p.algorithm.encrypt).unwrap();
             let bytes = super::jwk::encode(export(&key, f).map_err(err)?).map_err(err)?;
-            let queue = if p.algorithm.wrap.is_some() {
-                Lane::Inline
-            } else {
-                lane(bytes.len())
-            };
+            let queue = wrap_lane(&k, p.algorithm.wrap.is_some(), bytes.len());
             Ok((
                 queue,
                 Box::new(move || op(&p, &k, &bytes).map(Output::Buffer)),
@@ -565,11 +569,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let data = copy(g, input, "wrappedKey")?;
             check(&k, &p, method).map_err(err)?;
             let op = p.algorithm.unwrap.or(p.algorithm.decrypt).unwrap();
-            let queue = if p.algorithm.unwrap.is_some() {
-                Lane::Inline
-            } else {
-                lane(data.len())
-            };
+            let queue = wrap_lane(&k, p.algorithm.unwrap.is_some(), data.len());
             Ok((
                 import_lane(&target, queue),
                 Box::new(move || {
