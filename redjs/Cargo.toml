@@ -51,6 +51,13 @@ encoding_rs = "0.8"
 sha1 = { version = "0.11", features = ["zeroize"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
 zeroize = "1.9"
+aes = { version = "0.9", features = ["zeroize"], optional = true }
+cbc = { version = "0.2", features = ["zeroize"], optional = true }
+ctr = { version = "0.10", features = ["zeroize"], optional = true }
+ghash = { version = "0.6", features = ["zeroize"], optional = true }
+aes-kw = { version = "0.3", features = ["zeroize"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 base64ct = { version = "1.8", features = ["alloc"], optional = true }
 subtle = { version = "2.6", optional = true }
 hmac = { version = "0.13", features = ["zeroize"], optional = true }
@@ -128,6 +135,7 @@ async-channel = { version = "2.5", optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+aes-gcm = { version = "0.11", features = ["hazmat", "zeroize"] }
 # Loopback TLS test servers that answer ALPN (webapi/http/pool/tests.rs). The
 # Security-framework backend (Apple) ignores it on the server side.
 native-tls = { version = "0.2", features = ["alpn-accept"] }
@@ -159,7 +167,8 @@ icu-root = []
 # D-Bus dependencies compile only on Linux.
 battery = ["dep:zbus", "dep:futures-lite", "dep:async-channel"]
 default = ["audio", "indexeddb", "svg-images", "canvas", "workers", "webcrypto"]
-webcrypto = ["dep:base64ct", "dep:subtle", "dep:hmac", "dep:pbkdf2", "dep:hkdf"]
+webcrypto = ["dep:base64ct", "dep:subtle", "dep:hmac", "dep:pbkdf2", "dep:hkdf",
+    "dep:aes", "dep:cbc", "dep:ctr", "dep:ghash", "dep:aes-kw", "dep:serde", "dep:serde_json", "zeroize/serde"]
 # Dedicated workers (`Worker`, one OS thread and VM each), MessageChannel / MessagePort and
 # zero-copy ArrayBuffer transfer.
 workers = []

@@ -66,7 +66,16 @@ fn published_mac_and_derivation_vectors() {
     }
 }
 
-pub(super) fn run(c: &Context, body: &str) -> usize {
+fn pump(c: &Context) {
+    // SAFETY: match the worker loop's VM lock around the pump.
+    unsafe {
+        crate::ffi::redjs_lock(c.raw());
+        crate::ffi::redjs_pump(c.raw(), 7, &mut Default::default());
+        crate::ffi::redjs_unlock(c.raw());
+    }
+}
+
+fn run(c: &Context, body: &str) {
     let src = format!(
         r#"globalThis.testResult = null;
     (async () => {{
@@ -79,13 +88,12 @@ pub(super) fn run(c: &Context, body: &str) -> usize {
     );
     s(c, &src);
     let start = Instant::now();
-    for i in 1.. {
-        // SAFETY: this test owns the context on its JS thread.
-        unsafe { crate::ffi::redjs_pump(c.raw(), 7, &mut Default::default()) };
+    loop {
+        pump(c);
         let result = s(c, "testResult");
         if result != "null" {
             assert_eq!(result, "pass");
-            return i;
+            return;
         }
         assert!(
             start.elapsed() < Duration::from_secs(30),
@@ -93,7 +101,6 @@ pub(super) fn run(c: &Context, body: &str) -> usize {
         );
         std::thread::yield_now();
     }
-    unreachable!()
 }
 
 #[test]
@@ -165,6 +172,220 @@ fn copies_before_normalization_and_preserves_getter_errors() {
 }
 
 #[test]
+fn aes_keys_and_wrapping() {
+    run(
+        &ctx(),
+        r#"
+      const base=await subtle.importKey("raw",bytes(8),"HKDF",false,["deriveKey"]);
+      const source={name:"HKDF",hash:"SHA-256",info:bytes(2),salt:bytes(3)};
+      for(const name of ["AES-GCM","AES-CTR","AES-CBC","AES-KW"]){
+        for(const length of [128,192,256]) {
+          const key=await subtle.deriveKey(source,base,{name,length},true,["wrapKey"]);
+          const j=await subtle.exportKey("jwk",key);
+          eq(j.alg,"A"+length+name.slice(4));
+          const copy=await subtle.importKey("jwk",{...j,use:"enc"},name,true,["wrapKey"]);
+          eq(hex(await subtle.exportKey("raw",copy)),hex(await subtle.exportKey("raw",key)));
+          for(const bad of [{alg:"HS256"},{use:"sig"},{ext:false},{k:"AAAA"},{key_ops:[]}]){
+            await rejects(subtle.importKey("jwk",{...j,...bad},name,true,["wrapKey"]),"DataError");
+          }
+        }
+        await rejects(subtle.generateKey({name,length:129},true,["wrapKey"]),"OperationError");
+      }
+      const secret=await subtle.generateKey({name:"AES-CBC",length:128},true,["decrypt"]);
+      const hidden=await subtle.generateKey({name:"AES-CBC",length:128},false,["decrypt"]);
+      const short=await subtle.importKey("raw",new Uint8Array(8),{name:"HMAC",hash:"SHA-256"},true,["sign"]);
+      for(const name of ["AES-KW","AES-GCM"]){
+        const p={name,iv:new Uint8Array(12)};
+        const key=await subtle.generateKey({name,length:256},false,["wrapKey","unwrapKey"]);
+        await rejects(subtle.wrapKey("raw",hidden,key,p),"InvalidAccessError");
+        await rejects(subtle.wrapKey("raw",base,key,p),"NotSupportedError");
+        const other=await subtle.generateKey({name,length:128},true,["unwrapKey"]);
+        await rejects(subtle.wrapKey("raw",base,other,p),"InvalidAccessError");
+        for(const f of ["raw","jwk"]){
+          if(name==="AES-KW" && f==="jwk"){
+            await rejects(subtle.wrapKey(f,short,key,p),"OperationError");
+            continue;
+          }
+          const ct=await subtle.wrapKey(f,secret,key,p);
+          const unwrap=(data,usages)=>subtle.unwrapKey(f,data,key,p,"AES-CBC",true,usages);
+          const got=await unwrap(ct,["decrypt"]);
+          eq(hex(await subtle.exportKey("raw",got)),hex(await subtle.exportKey("raw",secret)));
+          await rejects(unwrap(ct,[]),"SyntaxError");
+          new Uint8Array(ct)[0]^=1;
+          await rejects(unwrap(ct,[]),"OperationError");
+        }
+        if(name==="AES-KW"){
+          await rejects(subtle.wrapKey("raw",short,key,p),"OperationError");
+          await rejects(subtle.unwrapKey("raw",new Uint8Array(16),key,p,"AES-GCM",true,["encrypt"]),"OperationError");
+        }
+      }
+    "#,
+    );
+}
+
+#[test]
+fn cipher_failures_and_counter_wrap() {
+    run(
+        &ctx(),
+        r#"
+      for(const name of ["AES-GCM","AES-CBC","AES-CTR"]){
+        const key=await subtle.generateKey({name,length:128},false,["encrypt","decrypt"]);
+        const iv=new Uint8Array(16), data=new Uint8Array(16);
+        const p={name,iv,counter:iv,length:8};
+        const ct=await subtle.encrypt(p,key,data);
+        eq(hex(await subtle.encrypt({...p,get name(){data.fill(1);return name}},key,data)),hex(ct));
+        eq(hex(await subtle.decrypt(p,key,ct)),"00".repeat(16));
+        if(typeof SharedArrayBuffer!=="undefined"){
+          const shared=new Uint8Array(new SharedArrayBuffer(16));
+          await rejects(subtle.encrypt({...p,iv:shared,counter:shared},key,data),"TypeError");
+          await rejects(subtle.decrypt(p,key,shared),"TypeError");
+        }
+        if(name==="AES-GCM"){
+          await rejects(subtle.decrypt(p,key,bytes(1)),"OperationError");
+          await rejects(subtle.encrypt({...p,tagLength:72},key,data),"OperationError");
+          await rejects(subtle.encrypt({...p,iv:bytes()},key,data),"OperationError");
+          new Uint8Array(ct)[31]^=1;
+          await rejects(subtle.decrypt(p,key,ct),"OperationError");
+        }else if(name==="AES-CBC"){
+          new Uint8Array(ct)[15]^=16;
+          await rejects(subtle.decrypt(p,key,ct),"OperationError");
+        }else{
+          for(const length of [1,33,64,127,128]){
+            const counter=new Uint8Array(16).fill(255);
+            const first=await subtle.encrypt({...p,counter},key,data);
+            const wrapped=await subtle.encrypt({name,length,counter},key,new Uint8Array(32).fill(1));
+            for(let i=0;i<length;i++)counter[15-(i>>3)]&=~(1<<(i%8));
+            const second=await subtle.encrypt({...p,counter},key,data);
+            eq(hex(wrapped),hex(first)+hex(second));
+          }
+          await rejects(subtle.encrypt({...p,length:1},key,new Uint8Array(33)),"OperationError");
+        }
+      }
+    "#,
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn large_encrypts_share_a_pump() {
+    let c = ctx();
+    run(
+        &c,
+        r#"globalThis.testKey=await subtle.generateKey({name:"AES-GCM",length:128},false,["encrypt"])"#,
+    );
+    s(
+        &c,
+        r#"globalThis.completed=0;
+        for(let i=0;i<40;i++)crypto.subtle.encrypt({name:"AES-GCM",iv:new Uint8Array([i])},testKey,new Uint8Array(65537)).then(()=>completed++);0"#,
+    );
+    let start = Instant::now();
+    while crate::webapi::jobs::queued(c.raw()) < 40 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::yield_now();
+    }
+    crate::web::set_thread_pump_budget_us(Some(0));
+    pump(&c);
+    crate::web::set_thread_pump_budget_us(None);
+    assert_eq!(s(&c, "completed"), "40");
+}
+
+#[test]
+fn published_aes_vectors() {
+    let registry = Registry::default();
+    for line in include_str!("../../../testdata/crypto/aes.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
+        let v: Vec<_> = line.split('|').collect();
+        let a = registry
+            .lookup(&format!("AES-{}", v[2]), Op::Import)
+            .unwrap();
+        let mut p = Params {
+            algorithm: a,
+            fields: vec![
+                ("iv", Value::Buffer(hex(v[5]))),
+                ("additionalData", Value::Buffer(hex(v[6]))),
+            ],
+        };
+        if v[2] == "GCM" {
+            p.fields
+                .push(("tagLength", Value::Number(v[9].len() as u32 * 4)));
+        }
+        if v[2] == "CTR" {
+            p.fields.push(("counter", Value::Buffer(hex(v[5]))));
+            p.fields.push(("length", Value::Number(128)));
+        }
+        let opts = Options {
+            extractable: false,
+            usages: Usages::from_names(["wrapKey", "unwrapKey"]).unwrap(),
+        };
+        let k = a.import.unwrap()(&p, Format::Raw, KeyData::Raw(hex(v[4])), opts).unwrap();
+        let msg = hex(v[7]);
+        let ct = hex(&format!("{}{}", v[8], v[9]));
+        let enc = a.encrypt.or(a.wrap).unwrap();
+        let dec = a.decrypt.or(a.unwrap).unwrap();
+        if v[3] == "valid" {
+            let got = enc(&p, &k, &msg).unwrap_or_else(|e| panic!("{} {} {e:?}", v[0], v[1]));
+            if v[0] == "SP800-38A" && v[2] == "CBC" {
+                assert_eq!(&got[..ct.len()], ct.as_slice());
+                continue;
+            }
+            assert_eq!(got, ct, "{} {}", v[0], v[1]);
+            assert_eq!(dec(&p, &k, &ct).unwrap(), msg, "{} {}", v[0], v[1]);
+        } else {
+            assert!(dec(&p, &k, &ct).is_err(), "{} {}", v[0], v[1]);
+        }
+    }
+}
+
+#[test]
+fn gcm_matches_rustcrypto_for_every_tag_size() {
+    use aes::cipher::{consts::*, KeyInit};
+    use aes_gcm::{aead::AeadInOut, AesGcm};
+    let a = &super::cipher::GCM;
+    let mut p = Params {
+        algorithm: a,
+        fields: vec![
+            ("iv", Value::Buffer(Bytes::new(vec![8; 12]))),
+            ("additionalData", Value::Buffer(hex("010203"))),
+        ],
+    };
+    let opts = Options {
+        extractable: false,
+        usages: Usages::from_names(["encrypt"]).unwrap(),
+    };
+    let raw = [7; 24];
+    let key = a.import.unwrap()(
+        &p,
+        Format::Raw,
+        KeyData::Raw(Bytes::new(raw.to_vec())),
+        opts,
+    )
+    .unwrap();
+    macro_rules! compare {
+        ($size:ty) => {{
+            let cipher = AesGcm::<aes::Aes192, U12, $size>::new(&raw.into());
+            let mut msg = [42; 37];
+            let tag = cipher
+                .encrypt_inout_detached(&[8; 12].into(), &[1, 2, 3], msg.as_mut_slice().into())
+                .unwrap();
+            p.fields
+                .push(("tagLength", Value::Number(tag.len() as u32 * 8)));
+            let got = a.encrypt.unwrap()(&p, &key, &[42; 37]).unwrap();
+            assert_eq!(got.as_slice(), [msg.as_slice(), tag.as_slice()].concat());
+            p.fields.pop();
+        }};
+    }
+    compare!(U4);
+    compare!(U8);
+    compare!(U12);
+    compare!(U13);
+    compare!(U14);
+    compare!(U15);
+    compare!(U16);
+}
+
+#[test]
 fn retiring_context_discards_a_late_derivation() {
     use crate::webapi::jobs;
     use std::sync::mpsc::channel;
@@ -190,10 +411,10 @@ fn retiring_context_discards_a_late_derivation() {
         |_, _| panic!("delivered to a retired context"),
     );
     assert!(jobs::has_inbox_work(g));
-    crate::context::forget(g);
+    // SAFETY: this test owns the context and no JS call is active.
+    unsafe { crate::agent::destroy(g, None).unwrap() };
     release.send(()).unwrap();
     observe.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(!jobs::has_inbox_work(g));
 }
 
 #[test]
@@ -291,11 +512,18 @@ fn worker_signs_with_a_cloned_nonextractable_key() {
 
 #[test]
 fn pbkdf2_leaves_timers_and_large_digests_runnable() {
+    let c = ctx();
+    let iterations = if cfg!(debug_assertions) {
+        30000
+    } else {
+        1_000_000
+    };
+    s(&c, &format!("globalThis.iterations={iterations}"));
     run(
-        &ctx(),
+        &c,
         r#"
       const k=await subtle.importKey("raw",bytes(1),"PBKDF2",false,["deriveBits"]);
-      const pending=subtle.deriveBits({name:"PBKDF2",iterations:30000,hash:"SHA-256",salt:bytes(1)},k,256);
+      const pending=subtle.deriveBits({name:"PBKDF2",iterations,hash:"SHA-256",salt:bytes(1)},k,256);
       const other=Promise.all([new Promise(r=>setTimeout(r,0)),subtle.digest("SHA-256",new Uint8Array(131072))]);
       eq(await Promise.race([pending.then(()=>false),other.then(()=>true)]),true);
       await pending;
