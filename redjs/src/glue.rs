@@ -282,6 +282,12 @@ extern "C" {
 
     /// See `crate::agent`.
     pub fn rjs_agent_prepare(g: *mut c_void) -> *mut c_void;
+    pub(crate) fn rjs_agent_waker(
+        g: *mut c_void,
+        data: *mut c_void,
+        wake: unsafe extern "C" fn(*mut c_void),
+        release: unsafe extern "C" fn(*mut c_void),
+    );
     pub fn rjs_agent_request_termination(vm: *mut c_void);
     pub fn rjs_check_termination(g: *mut c_void);
     pub fn rjs_agent_terminating(g: *mut c_void) -> i32;

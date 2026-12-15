@@ -56,6 +56,7 @@ fn worker_cycle() {
     let c = testing::ctx();
     let g = c.raw();
     let handle = unsafe { prepare(g) };
+    let waker = Arc::downgrade(&crate::web::waker(crate::context::id_of(g).unwrap()));
     let finalized = probe(&c);
     testing::s(&c, WORKLOAD);
     let until = Instant::now() + Duration::from_millis(25);
@@ -68,6 +69,7 @@ fn worker_cycle() {
     assert!(!finalized.load(Ordering::SeqCst));
     unsafe { destroy(g, Some(&handle)).unwrap() };
     assert!(finalized.load(Ordering::SeqCst), "the heap was torn down");
+    assert!(waker.upgrade().is_none(), "the timer released the waker");
     assert!(!handle.terminate(), "a destroyed agent is out of reach");
     assert!(crate::context::id_of(g).is_none());
     assert!(!crate::webapi::util::has_state(g));
@@ -715,6 +717,30 @@ fn a_termination_requested_before_the_script_stops_it_on_entry() {
             other => panic!("expected a termination, got {other:?}"),
         }
         assert!(c.global_get("ran").unwrap().is_undefined());
+        unsafe { destroy(g, Some(&handle)).unwrap() };
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+#[cfg(feature = "workers")]
+fn finalization_wakes_the_owning_agent() {
+    on_thread(|| {
+        let c = testing::ctx();
+        let g = c.raw();
+        let handle = unsafe { prepare(g) };
+        let waker = crate::web::set_own_loop(crate::context::id_of(g).unwrap());
+        testing::s(
+            &c,
+            "globalThis.done = false;
+             globalThis.registry = new FinalizationRegistry(() => done = true);
+             for (let i=0; i<64; i++) registry.register({}, i); 0",
+        );
+        c.gc();
+        assert!(waker.wait(Duration::from_secs(2)));
+        c.drain_microtasks();
+        testing::ok(&c, "done");
         unsafe { destroy(g, Some(&handle)).unwrap() };
     })
     .join()

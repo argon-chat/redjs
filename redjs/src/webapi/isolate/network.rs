@@ -167,7 +167,7 @@ impl NetworkPolicy {
         self.cache.get()?.upgrade()
     }
 
-    /// Reports DNS answers outside the grant to the host on a network thread.
+    /// Reports addresses to the host only when the grant excludes every DNS answer.
     pub fn on_address_refused(
         &self,
         log: impl Fn(&str, std::net::SocketAddr) + Send + Sync + 'static,

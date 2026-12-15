@@ -357,6 +357,7 @@ fn clear_store(s: &Store) -> Result<u64, String> {
     {
         let jobs = s.jobs.lock().unwrap();
         s.generation.fetch_add(1, Ordering::AcqRel);
+        s.index.lock().unwrap().pending.clear();
         jobs.as_ref()
             .ok_or("Cache writer stopped")?
             .send(Job::Clear(tx))
@@ -696,7 +697,7 @@ pub(crate) fn settle(
                 ..entry
             };
             if !store.put(&ctx, &entry, body) {
-                store.submit(ctx.generation, Job::Remove(ctx.hash));
+                store.submit(ctx.generation, ctx.hash, Update::Remove);
                 return Settled::Network(Outcome::Miss);
             }
             store.c.stored.fetch_add(1, Ordering::Relaxed);
@@ -705,7 +706,7 @@ pub(crate) fn settle(
         None => {
             // An answer that replaces the entry but cannot be stored makes
             // the old one wrong (Chromium dooms it too).
-            store.submit(ctx.generation, Job::Remove(ctx.hash));
+            store.submit(ctx.generation, ctx.hash, Update::Remove);
             store.c.misses.fetch_add(1, Ordering::Relaxed);
             Settled::Network(Outcome::Miss)
         }
@@ -1365,21 +1366,25 @@ fn decode_payload(p: &[u8]) -> Result<Entry, String> {
     })
 }
 
-fn encode_file(payload: Vec<u8>, sealer: Option<&dyn Sealer>) -> Result<Vec<u8>, String> {
-    let (flags, payload) = match sealer {
-        Some(s) => {
-            let sealed = s.seal(&payload)?;
-            drop(payload);
-            (FLAG_SEALED, sealed)
-        }
-        None => (0, payload),
-    };
+fn encode_file(payload: &[u8], sealer: Option<&dyn Sealer>) -> Result<Vec<u8>, String> {
+    if let Some(s) = sealer {
+        let mut sealed = s.seal(payload)?;
+        sealed.reserve_exact(HEAD_LEN);
+        sealed.splice(
+            ..0,
+            ENTRY_MAGIC
+                .iter()
+                .copied()
+                .chain([VERSION, FLAG_SEALED, 0, 0]),
+        );
+        return Ok(sealed);
+    }
     let mut out = Vec::with_capacity(HEAD_LEN + payload.len());
     out.extend_from_slice(ENTRY_MAGIC);
     out.push(VERSION);
-    out.push(flags);
+    out.push(0);
     out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(payload);
     Ok(out)
 }
 
@@ -1461,6 +1466,7 @@ struct Meta {
 #[derive(Default)]
 struct Index {
     map: HashMap<Hash, Meta>,
+    pending: HashMap<Hash, Arc<Update>>,
     bytes: u64,
     dirty: bool,
 }
@@ -1493,9 +1499,13 @@ struct Counters {
     errors: AtomicU64,
 }
 
+enum Update {
+    Put(Vec<u8>, Option<Arc<crate::webapi::isolate::Charge>>),
+    Remove,
+}
+
 enum Job {
-    Put(Hash, Vec<u8>, Option<Arc<crate::webapi::isolate::Charge>>),
-    Remove(Hash),
+    Update(Hash, Arc<Update>),
     Clear(mpsc::Sender<u64>),
     Flush(mpsc::Sender<()>),
     Stop,
@@ -1668,13 +1678,25 @@ impl Store {
     /// its rename, a removal before its delete). A read-only instance cannot
     /// know what the owner wrote since, so it always looks.
     fn may_have(&self, h: Hash) -> bool {
-        !self.writable || self.index.lock().unwrap().map.contains_key(&h)
+        if !self.writable {
+            return true;
+        }
+        let ix = self.index.lock().unwrap();
+        ix.map.contains_key(&h) || ix.pending.contains_key(&h)
     }
 
     /// One entry, if it is there, readable and for this key.
     fn read(&self, h: Hash, key: &str) -> Option<Entry> {
-        if !self.may_have(h) {
-            return None;
+        if self.writable {
+            let ix = self.index.lock().unwrap();
+            if let Some(update) = ix.pending.get(&h).cloned() {
+                drop(ix);
+                let Update::Put(payload, _held) = &*update else {
+                    return None;
+                };
+                return decode_payload(payload).ok().filter(|e| e.key == key);
+            }
+            ix.map.get(&h)?;
         }
         let bytes = match fs::read(self.path(h)) {
             Ok(b) => b,
@@ -1723,10 +1745,25 @@ impl Store {
         }
     }
 
-    fn submit(&self, generation: u64, job: Job) -> bool {
+    fn submit(&self, generation: u64, h: Hash, update: Update) -> bool {
         let jobs = self.jobs.lock().unwrap();
-        self.generation.load(Ordering::Acquire) == generation
-            && jobs.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let Some(tx) = jobs.as_ref() else {
+            return false;
+        };
+        let update = Arc::new(update);
+        if !self.private {
+            return tx.send(Job::Update(h, update)).is_ok();
+        }
+        // Publish the writer's charged payload before returning the response.
+        let mut ix = self.index.lock().unwrap();
+        if tx.send(Job::Update(h, update.clone())).is_err() {
+            return false;
+        }
+        ix.pending.insert(h, update);
+        true
     }
 
     fn put(&self, ctx: &Ctx, e: &Entry, body: &[u8]) -> bool {
@@ -1743,12 +1780,15 @@ impl Store {
             return false;
         }
         let payload = encode_body(e, body, size);
-        self.submit(ctx.generation, Job::Put(ctx.hash, payload, held))
+        if self.private && (HEAD_LEN + payload.len()) as u64 > self.max_bytes / 8 {
+            return false;
+        }
+        self.submit(ctx.generation, ctx.hash, Update::Put(payload, held))
     }
 
     fn remove(&self, h: Hash) {
         if self.writable {
-            self.send(Job::Remove(h));
+            self.submit(self.generation.load(Ordering::Acquire), h, Update::Remove);
         }
     }
 
@@ -1777,13 +1817,24 @@ impl Store {
         let mut last = Instant::now();
         loop {
             match rx.recv_timeout(INDEX_EVERY) {
-                Ok(Job::Put(h, payload, _held)) => self.write_entry(h, payload),
-                Ok(Job::Remove(h)) => self.remove_entry(h),
+                Ok(Job::Update(h, update)) => {
+                    match &*update {
+                        Update::Put(payload, _held) => self.write_entry(h, payload),
+                        Update::Remove => self.remove_entry(h),
+                    }
+                    if self.private {
+                        let mut ix = self.index.lock().unwrap();
+                        if ix.pending.get(&h).is_some_and(|p| Arc::ptr_eq(p, &update)) {
+                            ix.pending.remove(&h);
+                        }
+                    }
+                }
                 Ok(Job::Clear(ack)) => {
                     let freed = {
                         let mut ix = self.index.lock().unwrap();
                         let b = ix.bytes;
                         *ix = Index {
+                            pending: std::mem::take(&mut ix.pending),
                             dirty: true,
                             ..Index::default()
                         };
@@ -1817,7 +1868,7 @@ impl Store {
         let _ = fs::remove_file(self.path(h));
     }
 
-    fn write_entry(&self, h: Hash, payload: Vec<u8>) {
+    fn write_entry(&self, h: Hash, payload: &[u8]) {
         let bytes = match encode_file(payload, self.sealer.as_deref()) {
             Ok(b) => b,
             Err(e) => {
@@ -2234,6 +2285,38 @@ mod tests {
     }
 
     #[test]
+    fn partition_reads_the_latest_update_before_the_writer_runs() {
+        let dir = std::env::temp_dir().join(format!("redjs-cache-pending-{}", std::process::id()));
+        let cache = Cache::open(Config {
+            dir: dir.clone(),
+            max_bytes: 1024 * 1024,
+            sealer: Some(Arc::new(Xor(42))),
+        })
+        .unwrap();
+        let store = &cache.0;
+        let (tx, rx) = mpsc::channel();
+        let writer = store.jobs.lock().unwrap().replace(tx).unwrap();
+        let mut e = entry(200, &[], T0);
+        let h = hash_of(&e.key);
+        for body in ["first", "second"] {
+            e.body = body.as_bytes().to_vec();
+            assert!(store.submit(0, h, Update::Put(encode_payload(&e), None)));
+            assert!(store.may_have(h));
+            assert_eq!(store.read(h, &e.key), Some(e.clone()));
+        }
+        writer.send(rx.recv().unwrap()).unwrap();
+        *store.jobs.lock().unwrap() = Some(writer);
+        store.flush();
+        assert_eq!(store.read(h, &e.key), Some(e.clone()));
+        store.send(rx.recv().unwrap());
+        store.flush();
+        assert!(store.index.lock().unwrap().pending.is_empty());
+        assert_eq!(store.read(h, &e.key), Some(e));
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tiny_partition_entries_evict_the_oldest_even_with_bytes_to_spare() {
         let dir = std::env::temp_dir().join(format!("redjs-cache-eviction-{}", std::process::id()));
         let cache = Cache::open(Config {
@@ -2285,9 +2368,9 @@ mod tests {
     fn entries_round_trip_plain_and_sealed_and_damage_is_caught() {
         let mut e = entry(200, &[("content-type", "image/png"), ("etag", "\"v\"")], T0);
         e.vary = vec![("accept".into(), Some([7; 32])), ("x".into(), None)];
-        let plain = encode_file(encode_payload(&e), None).unwrap();
+        let plain = encode_file(&encode_payload(&e), None).unwrap();
         assert_eq!(decode_file(&plain, None).unwrap(), e);
-        let sealed = encode_file(encode_payload(&e), Some(&Xor(0x5a))).unwrap();
+        let sealed = encode_file(&encode_payload(&e), Some(&Xor(0x5a))).unwrap();
         assert_eq!(decode_file(&sealed, Some(&Xor(0x5a))).unwrap(), e);
         assert!(decode_file(&sealed, None).is_err());
         assert!(decode_file(&plain, Some(&Xor(0x5a))).is_err());
