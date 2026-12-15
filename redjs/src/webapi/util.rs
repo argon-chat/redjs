@@ -1229,7 +1229,11 @@ pub struct WebState {
     pub s_response_body: *mut c_void,
     pub s_console: *mut c_void,
     pub s_crypto: *mut c_void,
-    pub s_subtle_crypto: *mut c_void,
+    pub(super) subtle: u64,
+    pub(super) key_proto: u64,
+    pub(super) key_algorithm: *mut c_void,
+    pub(super) key_usages: *mut c_void,
+    pub(super) object_freeze: u64,
     pub s_listeners: *mut c_void, // EventTarget [[listeners]] → JS Array
     pub s_handler_entries: *mut c_void,
     pub s_event: *mut c_void,         // Event [[state]] → plain JS object

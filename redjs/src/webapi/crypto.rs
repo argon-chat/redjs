@@ -1,13 +1,15 @@
-//! Native `crypto`: getRandomValues over the OS CSPRNG (`getrandom` →
-//! BCryptGenRandom on Windows — actually secure, unlike the old Math.random
-//! JS stub), spec-shaped randomUUID (v4), and `crypto.subtle.digest`
-//! (SHA-1/256/384/512 via RustCrypto) for asset hashing / cache keys.
-
-use core::ffi::c_void;
-
-use sha1::Digest;
-
+//! Native Web Crypto.
 use super::util::*;
+use core::ffi::c_void;
+use std::sync::OnceLock;
+mod algorithms;
+#[cfg(all(test, feature = "webcrypto"))]
+mod behavior;
+mod binding;
+mod registry;
+use binding::*;
+pub use registry::*;
+
 use crate::glue;
 
 // Private slot bags carry their receiver, so Object.create(crypto) cannot
@@ -19,8 +21,91 @@ unsafe fn crypto_bag(g: *mut c_void, receiver: u64) -> Option<u64> {
     let bag = get_a(g, receiver, with_state(g, |s| s.s_crypto));
     (is_cell(bag) && get(g, bag, "receiver") == receiver).then_some(bag)
 }
-unsafe fn is_subtle(g: *mut c_void, receiver: u64) -> bool {
-    is_cell(receiver) && get_a(g, receiver, with_state(g, |s| s.s_subtle_crypto)) == receiver
+unsafe fn registry_class() -> crate::capi::JSClassRef {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    *CLASS.get_or_init(|| make_host_class::<Registry>("SubtleCrypto") as usize) as _
+}
+unsafe fn key_class() -> crate::capi::JSClassRef {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    *CLASS.get_or_init(|| make_host_class::<KeyHandle>("CryptoKey") as usize) as _
+}
+pub(super) unsafe fn registry(g: *mut c_void) -> Registry {
+    let subtle = with_state(g, |s| s.subtle);
+    host_data::<Registry>(g, registry_class(), subtle)
+        .expect("installed SubtleCrypto")
+        .clone()
+}
+pub(super) unsafe fn handle(g: *mut c_void, value: u64) -> Option<KeyHandle> {
+    host_data::<KeyHandle>(g, key_class(), value).map(|k| k.clone())
+}
+unsafe fn freeze_value(g: *mut c_void, obj: u64) {
+    let _ = call(g, with_state(g, |s| s.object_freeze), UNDEF, &[obj]);
+}
+unsafe fn strings<'a>(g: *mut c_void, values: impl Iterator<Item = &'a str>) -> u64 {
+    let a = new_array(g);
+    for (i, s) in values.enumerate() {
+        set_i(g, a, i as u32, js_string(g, s));
+    }
+    a
+}
+pub(super) unsafe fn wrap(g: *mut c_void, key: KeyHandle) -> Option<u64> {
+    if !registry(g)
+        .algorithms()
+        .iter()
+        .any(|a| std::ptr::eq(*a, key.algorithm))
+    {
+        return None;
+    }
+    let st = with_state(g, |s| *s);
+    if st.key_proto == UNDEF {
+        return None;
+    }
+    let algorithm = new_object(g, UNDEF);
+    define(g, algorithm, "name", js_string(g, key.algorithm.name), 0);
+    if let Some(hash) = key.params.hash {
+        let h = new_object(g, UNDEF);
+        define(g, h, "name", js_string(g, hash), 0);
+        freeze_value(g, h);
+        define(g, algorithm, "hash", h, 0);
+    }
+    if let Some(length) = key.params.length {
+        define(g, algorithm, "length", enc_f64(length as f64), 0);
+    }
+    freeze_value(g, algorithm);
+    let usages = strings(g, key.options.usages.names());
+    freeze_value(g, usages);
+    let obj = host_create(g, key_class(), st.key_proto, key);
+    glue::rjs_define(g, obj, st.key_algorithm, algorithm, 0);
+    glue::rjs_define(g, obj, st.key_usages, usages, 0);
+    Some(obj)
+}
+#[crate::host_fn]
+unsafe fn key_type(g: *mut c_void, cf: *mut c_void) -> u64 {
+    let Some(k) = handle(g, cf_this(cf)) else {
+        return throw_type_error(g, "Illegal invocation");
+    };
+    js_string(g, k.kind.name())
+}
+#[crate::host_fn]
+unsafe fn extractable(g: *mut c_void, cf: *mut c_void) -> u64 {
+    let Some(k) = handle(g, cf_this(cf)) else {
+        return throw_type_error(g, "Illegal invocation");
+    };
+    enc_bool(k.options.extractable)
+}
+#[crate::host_fn]
+unsafe fn key_algorithm(g: *mut c_void, cf: *mut c_void) -> u64 {
+    if handle(g, cf_this(cf)).is_none() {
+        return throw_type_error(g, "Illegal invocation");
+    }
+    get_a(g, cf_this(cf), with_state(g, |s| s.key_algorithm))
+}
+#[crate::host_fn]
+unsafe fn key_usages(g: *mut c_void, cf: *mut c_void) -> u64 {
+    if handle(g, cf_this(cf)).is_none() {
+        return throw_type_error(g, "Illegal invocation");
+    }
+    get_a(g, cf_this(cf), with_state(g, |s| s.key_usages))
 }
 #[crate::host_fn]
 unsafe fn get_subtle(g: *mut c_void, frame: *mut c_void) -> u64 {
@@ -97,53 +182,44 @@ pub(super) unsafe fn new_uuid(g: *mut c_void) -> u64 {
     js_string(g, &s)
 }
 
-/// crypto.subtle.digest(algorithm, data) → Promise<ArrayBuffer>.
-/// `algorithm` is a name string or `{ name }` per spec.
-#[crate::host_fn]
-unsafe fn subtle_digest(g: *mut c_void, cf: *mut c_void) -> u64 {
-    if !is_subtle(g, cf_this(cf)) {
-        return throw_type_error(g, "Illegal invocation");
-    }
-    let alg_v = cf_arg(cf, 0);
-    // Spec: AlgorithmIdentifier = name string | { name } dictionary.
-    // (read_string ToString-coerces objects, so check the kind explicitly.)
-    let alg_v = if glue::rjs_kind(g, alg_v) == 8 {
-        get(g, alg_v, "name")
-    } else {
-        alg_v
-    };
-    let alg = read_string(g, alg_v).unwrap_or_default();
-    let Some(bytes) = bufferish(g, cf_arg(cf, 1)) else {
-        return rejected_promise(g, 1, "crypto.subtle.digest: data must be a BufferSource");
-    };
-    let hash: Vec<u8> = match alg.trim().to_ascii_uppercase().as_str() {
-        "SHA-1" => sha1::Sha1::digest(bytes).to_vec(),
-        "SHA-256" => sha2::Sha256::digest(bytes).to_vec(),
-        "SHA-384" => sha2::Sha384::digest(bytes).to_vec(),
-        "SHA-512" => sha2::Sha512::digest(bytes).to_vec(),
-        other => {
-            return super::domexception::rejected(
-                g,
-                "NotSupportedError",
-                &format!("crypto.subtle.digest: unsupported algorithm \"{other}\""),
-            )
-        }
-    };
-    // Spec returns an ArrayBuffer; build it as a fresh Uint8Array's buffer.
-    let u8v = make_u8(g, &hash);
-    resolved_promise(g, get(g, u8v, "buffer"))
-}
-
 pub unsafe fn install(g: *mut c_void) {
     install_profile(g, false)
 }
 
 pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
+    install_registry(g, isolate, Registry::default())
+}
+pub(super) unsafe fn install_registry(g: *mut c_void, isolate: bool, registry: Registry) {
     let define_class = if isolate {
         define_class_unpublished
     } else {
         define_class
     };
+    if cfg!(feature = "webcrypto") {
+        let key = define_class(
+            g,
+            &ClassSpec {
+                name: "CryptoKey",
+                arity: 0,
+                construct: None,
+                parent_proto: 0,
+                methods: &[],
+                getters: &[
+                    ("type", key_type),
+                    ("extractable", extractable),
+                    ("algorithm", key_algorithm),
+                    ("usages", key_usages),
+                ],
+                accessors: &[],
+            },
+        );
+        let freeze = get(g, get(g, glue::rjs_global(g), "Object"), "freeze");
+        crate::ffi::redjs_protect(g, freeze);
+        update_state(g, |s| {
+            s.key_proto = key.proto;
+            s.object_freeze = freeze;
+        });
+    }
     let subtle_class = define_class(
         g,
         &ClassSpec {
@@ -151,7 +227,7 @@ pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
             arity: 0,
             construct: None,
             parent_proto: 0,
-            methods: &[("digest", 2, subtle_digest)],
+            methods: METHODS,
             getters: &[],
             accessors: &[],
         },
@@ -171,8 +247,9 @@ pub(super) unsafe fn install_profile(g: *mut c_void, isolate: bool) {
             accessors: &[],
         },
     );
-    let subtle = new_object(g, subtle_class.proto);
-    glue::rjs_define(g, subtle, with_state(g, |s| s.s_subtle_crypto), subtle, 0);
+    let subtle = host_create(g, registry_class(), subtle_class.proto, registry);
+    crate::ffi::redjs_protect(g, subtle);
+    update_state(g, |s| s.subtle = subtle);
     let crypto = new_object(g, crypto_class.proto);
     let bag = new_object(g, UNDEF);
     define(g, bag, "receiver", crypto, 0);
@@ -207,6 +284,9 @@ mod tests {
     #[test]
     fn crypto_constructors_and_forged_receivers_are_rejected() {
         let context = ctx();
-        ok(&context, "(() => { const attempts = [() => Crypto(), () => new Crypto(), () => SubtleCrypto(), () => new SubtleCrypto(), () => Crypto.prototype.randomUUID.call({}), () => Crypto.prototype.randomUUID.call(Object.create(crypto)), () => Crypto.prototype.getRandomValues.call(Object.create(Crypto.prototype), new Uint8Array(1)), () => Object.getOwnPropertyDescriptor(Crypto.prototype, 'subtle').get.call({}), () => SubtleCrypto.prototype.digest.call(Object.create(crypto.subtle), 'SHA-256', new Uint8Array(1))]; return attempts.every(f => { try { f(); return false; } catch (e) { return e instanceof TypeError; } }); })()");
+        ok(&context, "(() => { const attempts = [() => Crypto(), () => new Crypto(), () => SubtleCrypto(), () => new SubtleCrypto(), () => Crypto.prototype.randomUUID.call({}), () => Crypto.prototype.randomUUID.call(Object.create(crypto)), () => Crypto.prototype.getRandomValues.call(Object.create(Crypto.prototype), new Uint8Array(1)), () => Object.getOwnPropertyDescriptor(Crypto.prototype, 'subtle').get.call({})]; return attempts.every(f => { try { f(); return false; } catch (e) { return e instanceof TypeError; } }); })()");
+        context.eval("SubtleCrypto.prototype.digest.call(Object.create(crypto.subtle), 'SHA-256', new Uint8Array(1)).catch(e=>globalThis.badReceiver=e instanceof TypeError)").unwrap();
+        context.drain_microtasks();
+        ok(&context, "badReceiver");
     }
 }

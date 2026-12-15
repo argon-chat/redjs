@@ -17,6 +17,7 @@ use crate::glue;
 const MAX_WAIT_MS: f64 = 1000.0;
 
 pub(super) struct Start {
+    pub registry: super::super::crypto::Registry,
     pub shared: Arc<Shared>,
     pub url: ::url::Url,
     pub module: bool,
@@ -100,6 +101,7 @@ impl Drop for Teardown<'_> {
 
 unsafe fn run_worker(start: Start) {
     let Start {
+        registry,
         shared,
         url,
         module,
@@ -157,7 +159,7 @@ unsafe fn run_worker(start: Start) {
     crate::web::start_time_origin(g);
     let installed = !shared.stopped()
         && crate::ffi::redjs_web_install(g) == 0
-        && super::super::install_worker(g) == 0;
+        && super::super::install_worker(g, registry) == 0;
     if installed {
         fsutil::set_source(g, &source);
         fsutil::set_base(g, scope::origin_url(&url));
