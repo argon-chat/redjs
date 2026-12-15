@@ -6,6 +6,10 @@ mod algorithms;
 #[cfg(all(test, feature = "webcrypto"))]
 mod behavior;
 mod binding;
+#[cfg(feature = "webcrypto")]
+mod cipher;
+#[cfg(feature = "webcrypto")]
+mod jwk;
 mod registry;
 use binding::*;
 pub use registry::{Bytes, *};

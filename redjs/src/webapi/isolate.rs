@@ -528,6 +528,18 @@ mod tests {
                 ),
                 expected.join(" ")
             );
+            #[cfg(feature = "webcrypto")]
+            {
+                s(
+                    &context,
+                    r#"crypto.subtle.generateKey({name:"AES-GCM",length:128},false,["encrypt"]).then(key=>globalThis.localKey=key);0"#,
+                );
+                context.drain_microtasks();
+                ok(
+                    &context,
+                    "localKey.algorithm.name === 'AES-GCM' && !localKey.extractable",
+                );
+            }
             ok(&context, "self === globalThis && name === 'test' && !('SharedArrayBuffer' in self) && typeof fetch === 'undefined' && Number.isInteger(performance.now())");
             ok(&context, "structuredClone({v: new Uint8Array([5])}).v[0] === 5 && new URL('https://example.org').hostname === 'example.org' && typeof URL.revokeObjectURL === 'undefined'");
             unsafe { crate::agent::destroy(context.raw(), None).unwrap() };

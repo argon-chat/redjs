@@ -345,3 +345,8 @@ pub(crate) fn has_inbox_work(g: *mut c_void) -> bool {
         i.pending.load(Ordering::Acquire) != 0 || i.queued.load(Ordering::Acquire) != 0
     })
 }
+
+#[cfg(all(test, feature = "webcrypto", feature = "workers"))]
+pub(super) fn queued(g: *mut c_void) -> usize {
+    lookup(g).map_or(0, |i| i.queued.load(Ordering::Acquire))
+}

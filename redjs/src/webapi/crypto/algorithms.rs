@@ -13,6 +13,14 @@ pub(super) fn builtins() -> Vec<&'static Algorithm> {
         &symmetric::PBKDF2,
         #[cfg(feature = "webcrypto")]
         &symmetric::HKDF,
+        #[cfg(feature = "webcrypto")]
+        &super::cipher::GCM,
+        #[cfg(feature = "webcrypto")]
+        &super::cipher::CTR,
+        #[cfg(feature = "webcrypto")]
+        &super::cipher::CBC,
+        #[cfg(feature = "webcrypto")]
+        &super::cipher::KW,
     ]
 }
 

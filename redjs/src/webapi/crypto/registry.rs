@@ -94,13 +94,30 @@ pub enum Format {
 }
 
 #[derive(Default)]
+#[cfg_attr(feature = "webcrypto", derive(serde::Serialize, serde::Deserialize))]
 pub struct Jwk {
-    pub kty: Option<String>,
-    pub k: Option<Zeroizing<String>>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
     pub alg: Option<String>,
-    pub usage: Option<String>,
-    pub key_ops: Option<Vec<String>>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
     pub ext: Option<bool>,
+    #[cfg_attr(
+        feature = "webcrypto",
+        serde(
+            default,
+            deserialize_with = "super::jwk::secret",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub k: Option<Zeroizing<String>>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
+    pub key_ops: Option<Vec<String>>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
+    pub kty: Option<String>,
+    #[cfg_attr(
+        feature = "webcrypto",
+        serde(skip_serializing_if = "Option::is_none", rename = "use")
+    )]
+    pub usage: Option<String>,
 }
 
 pub enum KeyData {

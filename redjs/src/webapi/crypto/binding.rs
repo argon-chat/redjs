@@ -385,6 +385,75 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                 }),
             ))
         }
+        #[cfg(feature = "webcrypto")]
+        "encrypt" | "decrypt" => {
+            let k = get_key(1)?;
+            let input = source(2, "data")?;
+            let encrypt = method == "encrypt";
+            let p = normalize(g, arg(0), if encrypt { Op::Encrypt } else { Op::Decrypt })?;
+            let data = copy(g, input, "data")?;
+            k.check(&p, method).map_err(err)?;
+            let op = if encrypt {
+                p.algorithm.encrypt
+            } else {
+                p.algorithm.decrypt
+            }
+            .unwrap();
+            Ok((
+                lane(data.len()),
+                Box::new(move || op(&p, &k, &data).map(Output::Buffer)),
+            ))
+        }
+        #[cfg(feature = "webcrypto")]
+        "wrapKey" => {
+            let f = format(g, arg(0))?;
+            let key = get_key(1)?;
+            let k = get_key(2)?;
+            let p =
+                normalize(g, arg(3), Op::Wrap).or_else(|_| normalize(g, arg(3), Op::Encrypt))?;
+            k.check(&p, method).map_err(err)?;
+            let export = exporter(&key).map_err(err)?;
+            let op = p.algorithm.wrap.or(p.algorithm.encrypt).unwrap();
+            let bytes = super::jwk::encode(export(&key, f).map_err(err)?).map_err(err)?;
+            let queue = if p.algorithm.wrap.is_some() {
+                Lane::Inline
+            } else {
+                lane(bytes.len())
+            };
+            Ok((
+                queue,
+                Box::new(move || op(&p, &k, &bytes).map(Output::Buffer)),
+            ))
+        }
+        #[cfg(feature = "webcrypto")]
+        "unwrapKey" => {
+            let f = format(g, arg(0))?;
+            let input = source(1, "wrappedKey")?;
+            let k = get_key(2)?;
+            let opts = options(g, cf, 5)?;
+            let p =
+                normalize(g, arg(3), Op::Unwrap).or_else(|_| normalize(g, arg(3), Op::Decrypt))?;
+            let target = normalize(g, arg(4), Op::Import)?;
+            let data = copy(g, input, "wrappedKey")?;
+            k.check(&p, method).map_err(err)?;
+            let op = p.algorithm.unwrap.or(p.algorithm.decrypt).unwrap();
+            let queue = if p.algorithm.unwrap.is_some() {
+                Lane::Inline
+            } else {
+                lane(data.len())
+            };
+            Ok((
+                queue,
+                Box::new(move || {
+                    let decoded = super::jwk::decode(f, op(&p, &k, &data)?)?;
+                    produced(
+                        &target,
+                        opts,
+                        target.algorithm.import.unwrap()(&target, f, decoded, opts)?,
+                    )
+                }),
+            ))
+        }
         "sign" | "verify" => {
             let k = get_key(1)?;
             let verify = method == "verify";
@@ -525,6 +594,10 @@ methods! {
     generate_key,"generateKey",3;
     import_key,"importKey",5;
     export_key,"exportKey",2;
+    encrypt,"encrypt",3;
+    decrypt,"decrypt",3;
+    wrap_key,"wrapKey",4;
+    unwrap_key,"unwrapKey",7;
     sign,"sign",3;
     verify,"verify",4;
     derive_bits,"deriveBits",2;
