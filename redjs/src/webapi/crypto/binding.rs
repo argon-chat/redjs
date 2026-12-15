@@ -85,12 +85,16 @@ unsafe fn format(g: *mut c_void, v: u64) -> Js<Format> {
     }
 }
 
-unsafe fn number(g: *mut c_void, v: u64, max: u32, name: &str) -> Js<u32> {
+unsafe fn numeric(g: *mut c_void, v: u64) -> Js<f64> {
     let (mut value, mut exc) = (0.0, UNDEF);
     if glue::rjs_to_number_x(g, v, &mut value, &mut exc) != 0 {
         return Err(exc);
     }
-    let n = value.trunc();
+    Ok(value.trunc())
+}
+
+unsafe fn number(g: *mut c_void, v: u64, max: u32, name: &str) -> Js<u32> {
+    let n = numeric(g, v)?;
     if !(0.0..=max as f64).contains(&n) {
         return Err(error_value(g, 1, &format!("{name} is outside its range")));
     }
@@ -108,6 +112,9 @@ unsafe fn copy(g: *mut c_void, v: u64, name: &str) -> Js<Bytes> {
     if b.byte_length == 0 {
         return Ok(Bytes::default());
     }
+    if b.data.is_null() {
+        return Err(error_value(g, 1, &format!("{name} has no backing data")));
+    }
     // SAFETY: the hold pins this non-shared range until the copy completes.
     Ok(Bytes::new(
         core::slice::from_raw_parts(b.data, b.byte_length).to_vec(),
@@ -117,6 +124,9 @@ unsafe fn copy(g: *mut c_void, v: u64, name: &str) -> Js<Bytes> {
 unsafe fn key_data(g: *mut c_void, v: u64, f: Format) -> Js<KeyData> {
     if f != Format::Jwk {
         return Ok(KeyData::Raw(copy(g, v, "keyData")?));
+    }
+    if matches!(v, NULL | UNDEF) {
+        return Ok(KeyData::Jwk(Jwk::default()));
     }
     if glue::rjs_kind(g, v) < 8 || hold_bytes(g, v).is_some() {
         return Err(error_value(g, 1, "keyData must be a JsonWebKey"));
@@ -161,7 +171,7 @@ unsafe fn normalize(g: *mut c_void, v: u64, op: Op) -> Js<Params> {
     let object = glue::rjs_kind(g, v) >= 8;
     let read_name = || {
         let name = if object { prop(g, v, "name")? } else { v };
-        if name == UNDEF || (!object && glue::rjs_kind(g, name) != 5) {
+        if object && name == UNDEF {
             return Err(error_value(g, 1, "Algorithm name must be a string"));
         }
         string(g, name)
@@ -261,15 +271,14 @@ unsafe fn convert(g: *mut c_void, result: Result<Output>) -> Js<u64> {
         }
         Output::Jwk(j) => {
             let v = new_object(g, UNDEF);
-            for (name, s) in [
-                ("kty", j.kty.as_deref()),
-                ("k", j.k.as_ref().map(|k| k.as_str())),
-                ("alg", j.alg.as_deref()),
-                ("use", j.usage.as_deref()),
-            ] {
-                if let Some(s) = s {
-                    define(g, v, name, js_string(g, s), 0);
-                }
+            if let Some(alg) = j.alg {
+                define(g, v, "alg", js_string(g, &alg), 0);
+            }
+            if let Some(ext) = j.ext {
+                define(g, v, "ext", enc_bool(ext), 0);
+            }
+            if let Some(k) = j.k {
+                define(g, v, "k", js_string(g, &k), 0);
             }
             if let Some(ops) = j.key_ops {
                 define(
@@ -280,12 +289,24 @@ unsafe fn convert(g: *mut c_void, result: Result<Output>) -> Js<u64> {
                     0,
                 );
             }
-            if let Some(ext) = j.ext {
-                define(g, v, "ext", enc_bool(ext), 0);
+            if let Some(kty) = j.kty {
+                define(g, v, "kty", js_string(g, &kty), 0);
+            }
+            if let Some(usage) = j.usage {
+                define(g, v, "use", js_string(g, &usage), 0);
             }
             Ok(v)
         }
     }
+}
+
+fn produced(p: &Params, opts: Options, key: KeyHandle) -> Result<Output> {
+    if !std::ptr::eq(p.algorithm, key.algorithm) || key.options != opts {
+        return Err(Error::operation(
+            "The algorithm returned a key with unexpected properties",
+        ));
+    }
+    Ok(Output::Key(key))
 }
 
 type Work = Box<dyn FnOnce() -> Result<Output> + Send>;
@@ -306,10 +327,22 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
     let arg = |i| cf_arg(cf, i);
     let get_key = |i| handle(g, arg(i)).ok_or_else(|| error_value(g, 1, "Expected a CryptoKey"));
     let err = |e| exception(g, e);
+    let source = |i, name: &str| {
+        if hold_bytes(g, arg(i)).is_some_and(|b| !b.shared) {
+            Ok(arg(i))
+        } else {
+            Err(error_value(
+                g,
+                1,
+                &format!("{name} must be a non-shared BufferSource"),
+            ))
+        }
+    };
     match method {
         "digest" => {
-            let bytes = copy(g, arg(1), "data")?;
+            let data = source(1, "data")?;
             let p = normalize(g, arg(0), Op::Digest)?;
+            let bytes = copy(g, data, "data")?;
             Ok((
                 lane(bytes.len()),
                 Box::new(move || p.algorithm.digest.unwrap()(&p, &bytes).map(Output::Buffer)),
@@ -317,12 +350,17 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
         }
         "importKey" => {
             let f = format(g, arg(0))?;
-            let data = key_data(g, arg(1), f)?;
+            if hold_bytes(g, arg(1)).is_some_and(|b| b.shared) {
+                return Err(error_value(g, 1, "keyData must not be shared"));
+            }
             let opts = options(g, cf, 3)?;
             let p = normalize(g, arg(2), Op::Import)?;
+            let data = key_data(g, arg(1), f)?;
             Ok((
                 Lane::Inline,
-                Box::new(move || p.algorithm.import.unwrap()(&p, f, data, opts).map(Output::Key)),
+                Box::new(move || {
+                    produced(&p, opts, p.algorithm.import.unwrap()(&p, f, data, opts)?)
+                }),
             ))
         }
         "generateKey" => {
@@ -330,7 +368,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let p = normalize(g, arg(0), Op::Generate)?;
             Ok((
                 Lane::Inline,
-                Box::new(move || p.algorithm.generate.unwrap()(&p, opts).map(Output::Key)),
+                Box::new(move || produced(&p, opts, p.algorithm.generate.unwrap()(&p, opts)?)),
             ))
         }
         "exportKey" => {
@@ -350,9 +388,10 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
         #[cfg(feature = "webcrypto")]
         "encrypt" | "decrypt" => {
             let k = get_key(1)?;
-            let data = copy(g, arg(2), "data")?;
+            let input = source(2, "data")?;
             let encrypt = method == "encrypt";
             let p = normalize(g, arg(0), if encrypt { Op::Encrypt } else { Op::Decrypt })?;
+            let data = copy(g, input, "data")?;
             k.check(&p, method).map_err(err)?;
             let op = if encrypt {
                 p.algorithm.encrypt
@@ -389,12 +428,13 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
         #[cfg(feature = "webcrypto")]
         "unwrapKey" => {
             let f = format(g, arg(0))?;
+            let input = source(1, "wrappedKey")?;
             let k = get_key(2)?;
             let opts = options(g, cf, 5)?;
-            let data = copy(g, arg(1), "wrappedKey")?;
             let p =
                 normalize(g, arg(3), Op::Unwrap).or_else(|_| normalize(g, arg(3), Op::Decrypt))?;
             let target = normalize(g, arg(4), Op::Import)?;
+            let data = copy(g, input, "wrappedKey")?;
             k.check(&p, method).map_err(err)?;
             let op = p.algorithm.unwrap.or(p.algorithm.decrypt).unwrap();
             let queue = if p.algorithm.unwrap.is_some() {
@@ -406,16 +446,22 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                 queue,
                 Box::new(move || {
                     let decoded = super::jwk::decode(f, op(&p, &k, &data)?)?;
-                    target.algorithm.import.unwrap()(&target, f, decoded, opts).map(Output::Key)
+                    produced(
+                        &target,
+                        opts,
+                        target.algorithm.import.unwrap()(&target, f, decoded, opts)?,
+                    )
                 }),
             ))
         }
         "sign" | "verify" => {
             let k = get_key(1)?;
             let verify = method == "verify";
-            let sig = verify.then(|| copy(g, arg(2), "signature")).transpose()?;
-            let data = copy(g, arg(if verify { 3 } else { 2 }), "data")?;
+            let sig = verify.then(|| source(2, "signature")).transpose()?;
+            let input = source(if verify { 3 } else { 2 }, "data")?;
             let p = normalize(g, arg(0), if verify { Op::Verify } else { Op::Sign })?;
+            let sig = sig.map(|v| copy(g, v, "signature")).transpose()?;
+            let data = copy(g, input, "data")?;
             k.check(&p, method).map_err(err)?;
             Ok((
                 lane(data.len() + sig.as_ref().map_or(0, |s| s.len())),
@@ -431,7 +477,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                 .then(|| options(g, cf, 3))
                 .transpose()?;
             let length = if opts.is_none() && !matches!(arg(2), NULL | UNDEF) {
-                Some(number(g, arg(2), u32::MAX, "length")?)
+                Some(numeric(g, arg(2))?.rem_euclid(4294967296.0) as u32)
             } else {
                 None
             };
@@ -458,8 +504,11 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                     if let Some((import, length, opts)) = target {
                         let bits = length.algorithm.key_length.unwrap()(&length)?;
                         let data = KeyData::Raw(derive(&p, &k, bits)?);
-                        import.algorithm.import.unwrap()(&import, Format::Raw, data, opts)
-                            .map(Output::Key)
+                        produced(
+                            &import,
+                            opts,
+                            import.algorithm.import.unwrap()(&import, Format::Raw, data, opts)?,
+                        )
                     } else {
                         derive(&p, &k, length).map(Output::Buffer)
                     }
@@ -508,7 +557,12 @@ unsafe fn invoke(g: *mut c_void, cf: *mut c_void, method: &str, arity: u32) -> u
     }
     ffi::redjs_protect(g, resolve);
     ffi::redjs_protect(g, reject);
-    jobs::run(g, matches!(lane, Lane::Pbkdf2), run, move |g, result| {
+    let kind = if matches!(lane, Lane::Pbkdf2) {
+        jobs::Kind::Pbkdf2
+    } else {
+        jobs::Kind::Crypto
+    };
+    jobs::run(g, kind, run, move |g, result| {
         // SAFETY: the inbox only runs this callback in the original live context.
         unsafe {
             let (f, v) = match convert(g, result) {

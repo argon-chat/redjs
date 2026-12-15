@@ -297,7 +297,7 @@ const SUPPRESSED: &[&str] = &["SharedArrayBuffer", "ShadowRealm", "$vm"];
 /// # Safety
 /// The caller owns the VM and has evaluated no source or installed any other scope in it.
 pub unsafe fn install_isolate(g: *mut c_void, spec: &ScopeSpec<'_>) -> Result<(), &'static str> {
-    install(g, spec, None)
+    install(g, spec, None, super::crypto::Registry::default())
 }
 
 #[cfg(feature = "workers")]
@@ -310,7 +310,21 @@ pub unsafe fn install_with_grants(
     spec: &ScopeSpec<'_>,
     io: &Io<'_>,
 ) -> Result<(), &'static str> {
-    install(g, spec, Some(io))
+    install(g, spec, Some(io), super::crypto::Registry::default())
+}
+
+#[cfg(feature = "workers")]
+/// Installs the granted isolate scope with the host's Web Crypto algorithms.
+///
+/// # Safety
+/// The caller owns a fresh VM, as for [`install_with_grants`].
+pub unsafe fn install_with_crypto(
+    g: *mut c_void,
+    spec: &ScopeSpec<'_>,
+    io: &Io<'_>,
+    registry: super::crypto::Registry,
+) -> Result<(), &'static str> {
+    install(g, spec, Some(io), registry)
 }
 
 #[cfg(feature = "workers")]
@@ -318,6 +332,7 @@ unsafe fn install(
     g: *mut c_void,
     spec: &ScopeSpec<'_>,
     io: Option<&Io<'_>>,
+    registry: super::crypto::Registry,
 ) -> Result<(), &'static str> {
     let network = io.and_then(|io| io.network);
     let streams = io.is_some_and(|io| io.streams);
@@ -372,7 +387,7 @@ unsafe fn install(
         st.usp_iter_class = iter_class;
         st.usp_iter_proto = iterator;
     });
-    super::crypto::install_profile(g, true);
+    super::crypto::install_registry(g, true, registry);
     super::abort::install(g, target_proto);
     super::platform::install_base64(g);
     if streams || network.is_some_and(|p| p.has_fetch() || p.has_websocket()) {

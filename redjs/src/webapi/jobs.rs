@@ -13,19 +13,33 @@ struct Lane {
     peak: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Read,
+    Crypto,
+    Pbkdf2,
+}
+
 struct Pool {
-    regular: Mutex<Lane>,
+    reads: Mutex<Lane>,
+    crypto: Mutex<Lane>,
     derivations: Mutex<Lane>,
     threads: usize,
 }
 
-static POOL: LazyLock<Pool> = LazyLock::new(|| Pool {
-    regular: Mutex::default(),
-    derivations: Mutex::default(),
-    threads: std::thread::available_parallelism()
-        .map_or(2, usize::from)
-        .max(2),
-});
+impl Pool {
+    fn new(threads: usize) -> Self {
+        Self {
+            reads: Mutex::default(),
+            crypto: Mutex::default(),
+            derivations: Mutex::default(),
+            threads,
+        }
+    }
+}
+
+static POOL: LazyLock<Pool> =
+    LazyLock::new(|| Pool::new(std::thread::available_parallelism().map_or(2, usize::from)));
 
 fn run_job(job: Job) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -45,14 +59,11 @@ fn worker(lane: &'static Mutex<Lane>) {
     }
 }
 
-fn submit_to(derivation: bool, job: Job) {
-    let (lane, limit) = if derivation {
-        (&POOL.derivations, POOL.threads / 2)
-    } else {
-        (
-            &POOL.regular,
-            POOL.threads.div_ceil(2).min(MAX_READS_IN_FLIGHT),
-        )
+fn submit_to(pool: &'static Pool, kind: Kind, job: Job) {
+    let (lane, limit, name) = match kind {
+        Kind::Read => (&pool.reads, MAX_READS_IN_FLIGHT, "redjs-read"),
+        Kind::Crypto => (&pool.crypto, pool.threads, "redjs-crypto"),
+        Kind::Pbkdf2 => (&pool.derivations, (pool.threads / 2).max(1), "redjs-kdf"),
     };
     let mut queue = lane.lock().unwrap();
     queue.jobs.push_back(job);
@@ -62,7 +73,7 @@ fn submit_to(derivation: bool, job: Job) {
     // Publish a worker slot only after spawn succeeds. No other submitter can
     // queue behind a failed spawn, so its caller only runs its own job.
     if std::thread::Builder::new()
-        .name(if derivation { "redjs-kdf" } else { "redjs-job" }.into())
+        .name(name.into())
         .spawn(move || worker(lane))
         .is_ok()
     {
@@ -75,19 +86,51 @@ fn submit_to(derivation: bool, job: Job) {
     }
 }
 
+#[test]
+fn reads_and_crypto_progress_independently() {
+    use std::{sync::mpsc::channel, time::Duration};
+    static TEST: LazyLock<Pool> = LazyLock::new(|| Pool::new(1));
+    for (busy, count, other) in [
+        (Kind::Read, MAX_READS_IN_FLIGHT, Kind::Crypto),
+        (Kind::Crypto, 1, Kind::Read),
+    ] {
+        let (ready, started) = channel();
+        let mut gates = Vec::new();
+        for _ in 0..count {
+            let (release, wait) = channel::<()>();
+            gates.push(release);
+            let ready = ready.clone();
+            submit_to(
+                &TEST,
+                busy,
+                Box::new(move || {
+                    ready.send(()).unwrap();
+                    let _ = wait.recv();
+                }),
+            );
+        }
+        for _ in 0..count {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        submit_to(&TEST, other, Box::new(move || ready.send(()).unwrap()));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(gates);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn submit(job: Job) {
-    submit_to(false, job)
+    submit_to(&POOL, Kind::Read, job)
 }
 
 #[cfg(test)]
 pub(crate) fn peak_reads_in_flight() -> usize {
-    POOL.regular.lock().unwrap().peak
+    POOL.reads.lock().unwrap().peak
 }
 
 pub(super) fn run<T: Send + 'static>(
     g: *mut c_void,
-    derivation: bool,
+    kind: Kind,
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(*mut c_void, T) + Send + 'static,
 ) {
@@ -97,7 +140,8 @@ pub(super) fn run<T: Send + 'static>(
         return;
     }
     submit_to(
-        derivation,
+        &POOL,
+        kind,
         Box::new(move || {
             if inbox
                 .as_ref()
@@ -137,13 +181,11 @@ pub(crate) fn queue_task(g: *mut c_void, task: Task) {
 /// One task for the JS thread.
 pub type Task = Box<dyn FnOnce(*mut c_void) + Send>;
 
-/// A context's deliveries. Keyed by address in [`inboxes`], made with the
-/// context's id, and retired at its teardown; a read thread holds its own
-/// `Arc`, so a late result lands in a retired inbox and is dropped, never in
-/// a newer context that took the address.
+/// A job keeps its context's inbox alive. Retirement discards late results
+/// even when a new context has reused the address.
 struct Inbox {
     id: crate::context::ContextId,
-    /// Tasks promised and not yet run: reads in flight plus queued results.
+    /// Tasks promised and not yet run: jobs in flight plus queued results.
     pending: AtomicUsize,
     /// Of those, the ones in `q`.
     queued: AtomicUsize,

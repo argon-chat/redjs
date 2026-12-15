@@ -12,7 +12,7 @@ mod cipher;
 mod jwk;
 mod registry;
 use binding::*;
-pub use registry::*;
+pub use registry::{Bytes, *};
 
 use crate::glue;
 

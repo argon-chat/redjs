@@ -1,4 +1,20 @@
 use super::registry::*;
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+// Borrow the token so escaped key material never enters serde_json's scratch space.
+pub(super) fn secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Zeroizing<String>>, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?;
+    let value = raw
+        .get()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .filter(|s| !s.contains('\\'))
+        .ok_or_else(|| serde::de::Error::custom("Expected an unescaped key"))?;
+    Ok(Some(Zeroizing::new(value.to_owned())))
+}
 
 pub(super) fn encode(data: KeyData) -> Result<Bytes> {
     match data {

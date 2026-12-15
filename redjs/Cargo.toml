@@ -57,7 +57,7 @@ ctr = { version = "0.10", features = ["zeroize"], optional = true }
 ghash = { version = "0.6", features = ["zeroize"], optional = true }
 aes-kw = { version = "0.3", features = ["zeroize"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1", features = ["raw_value"], optional = true }
 base64ct = { version = "1.8", features = ["alloc"], optional = true }
 subtle = { version = "2.6", optional = true }
 hmac = { version = "0.13", features = ["zeroize"], optional = true }
