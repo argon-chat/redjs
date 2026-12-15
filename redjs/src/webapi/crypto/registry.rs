@@ -51,6 +51,8 @@ pub enum Idl {
     U8,
     U16,
     U32,
+    String,
+    Key,
 }
 
 pub struct Member(pub &'static str, pub Idl, pub bool);
@@ -60,6 +62,8 @@ pub enum Value {
     Hash(&'static str),
     Buffer(Bytes),
     Number(u32),
+    String(String),
+    Key(KeyHandle),
 }
 
 pub struct Params {
@@ -83,6 +87,18 @@ impl Params {
             _ => &[],
         }
     }
+    pub fn string(&self, name: &str) -> Option<&str> {
+        match self.get(name) {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn key(&self, name: &str) -> Option<&KeyHandle> {
+        match self.get(name) {
+            Some(Value::Key(k)) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +107,10 @@ pub enum Format {
     Jwk,
     Spki,
     Pkcs8,
+    RawPublic,
+    RawPrivate,
+    RawSeed,
+    RawSecret,
 }
 
 #[derive(Default)]
@@ -98,6 +118,17 @@ pub enum Format {
 pub struct Jwk {
     #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
     pub alg: Option<String>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
+    pub crv: Option<String>,
+    #[cfg_attr(
+        feature = "webcrypto",
+        serde(
+            default,
+            deserialize_with = "super::jwk::secret",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub d: Option<Zeroizing<String>>,
     #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
     pub ext: Option<bool>,
     #[cfg_attr(
@@ -115,9 +146,24 @@ pub struct Jwk {
     pub kty: Option<String>,
     #[cfg_attr(
         feature = "webcrypto",
+        serde(
+            default,
+            deserialize_with = "super::jwk::secret",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub r#priv: Option<Zeroizing<String>>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
+    pub r#pub: Option<String>,
+    #[cfg_attr(
+        feature = "webcrypto",
         serde(skip_serializing_if = "Option::is_none", rename = "use")
     )]
     pub usage: Option<String>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
+    pub x: Option<String>,
+    #[cfg_attr(feature = "webcrypto", serde(skip_serializing_if = "Option::is_none"))]
+    pub y: Option<String>,
 }
 
 pub enum KeyData {
@@ -126,7 +172,7 @@ pub enum KeyData {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct Usages(u8);
+pub struct Usages(u16);
 
 impl Usages {
     pub const NAMES: [&'static str; 8] = [
@@ -167,6 +213,22 @@ impl Usages {
         }
         Ok(())
     }
+    pub fn intersection(self, names: &[&str]) -> Self {
+        Self(
+            self.0
+                & Self::NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| names.contains(n))
+                    .fold(0, |m, (i, _)| m | 1 << i),
+        )
+    }
+    pub fn contains(self, name: &str) -> bool {
+        self.names().any(|n| n == name)
+    }
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,10 +237,11 @@ pub struct Options {
     pub extractable: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyParams {
     pub hash: Option<&'static str>,
     pub length: Option<u32>,
+    pub named_curve: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +289,9 @@ impl std::fmt::Debug for KeyHandle {
         if let Some(length) = self.params.length {
             alg.push_str(&format!(", length: {length}"));
         }
+        if let Some(curve) = self.params.named_curve {
+            alg.push_str(&format!(", namedCurve: {curve}"));
+        }
         write!(
             f,
             "CryptoKey {{ type: {}, algorithm: {{ name: {} }}, extractable: {}, usages: {:?} }}",
@@ -272,7 +338,13 @@ impl KeyHandle {
     }
 }
 
+pub struct KeyPair {
+    pub public: KeyHandle,
+    pub private: KeyHandle,
+}
+
 pub type GenerateFn = fn(&Params, Options) -> Result<KeyHandle>;
+pub type GeneratePairFn = fn(&Params, Options) -> Result<KeyPair>;
 pub type ImportFn = fn(&Params, Format, KeyData, Options) -> Result<KeyHandle>;
 pub type ExportFn = fn(&KeyHandle, Format) -> Result<KeyData>;
 pub type CipherFn = fn(&Params, &KeyHandle, &[u8]) -> Result<Bytes>;
@@ -285,6 +357,7 @@ pub struct Algorithm {
     pub name: &'static str,
     pub params: &'static [ParamSet],
     pub generate: Option<GenerateFn>,
+    pub generate_pair: Option<GeneratePairFn>,
     pub import: Option<ImportFn>,
     pub export: Option<ExportFn>,
     pub sign: Option<CipherFn>,
@@ -304,6 +377,7 @@ impl Algorithm {
             name,
             params: &[],
             generate: None,
+            generate_pair: None,
             import: None,
             export: None,
             sign: None,
@@ -320,7 +394,7 @@ impl Algorithm {
     pub fn supports(&self, op: Op) -> bool {
         match op {
             Op::Digest => self.digest.is_some(),
-            Op::Generate => self.generate.is_some(),
+            Op::Generate => self.generate.is_some() || self.generate_pair.is_some(),
             Op::Import => self.import.is_some(),
             Op::Export => self.export.is_some(),
             Op::Sign => self.sign.is_some(),

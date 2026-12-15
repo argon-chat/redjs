@@ -527,6 +527,255 @@ fn derives_into_hmac_and_checks_errors_in_order() {
     );
 }
 
+mod pairs {
+    use super::*;
+
+    struct Toy(Jwk, Format);
+    impl KeyMaterial for Toy {}
+
+    fn key(p: &Params, kind: KeyKind, options: Options, jwk: Jwk, f: Format) -> Result<KeyHandle> {
+        let params = KeyParams {
+            named_curve: Some("X"),
+            ..KeyParams::default()
+        };
+        KeyHandle::new(p.algorithm, params, kind, options, Box::new(Toy(jwk, f)))
+    }
+
+    fn pair(p: &Params, public: Options, private: Options) -> Result<KeyPair> {
+        Ok(KeyPair {
+            public: key(p, KeyKind::Public, public, Jwk::default(), Format::Raw)?,
+            private: key(p, KeyKind::Private, private, Jwk::default(), Format::Raw)?,
+        })
+    }
+
+    fn halves(p: &Params, opts: Options, public: &[&str], private: &[&str]) -> Result<KeyPair> {
+        let all: Vec<_> = public.iter().chain(private).copied().collect();
+        opts.usages.only(&all)?;
+        let public_opts = Options {
+            extractable: true,
+            usages: opts.usages.intersection(public),
+        };
+        let private_opts = Options {
+            extractable: opts.extractable,
+            usages: opts.usages.intersection(private),
+        };
+        pair(p, public_opts, private_opts)
+    }
+
+    fn copy(j: &Jwk) -> Jwk {
+        Jwk {
+            alg: j.alg.clone(),
+            crv: j.crv.clone(),
+            d: j.d.clone(),
+            ext: j.ext,
+            k: j.k.clone(),
+            key_ops: j.key_ops.clone(),
+            kty: j.kty.clone(),
+            r#priv: j.r#priv.clone(),
+            r#pub: j.r#pub.clone(),
+            usage: j.usage.clone(),
+            x: j.x.clone(),
+            y: j.y.clone(),
+        }
+    }
+
+    const CURVE: &[Member] = &[Member("namedCurve", Idl::String, true)];
+
+    pub static PAIR: Algorithm = Algorithm {
+        params: &[ParamSet(Op::Generate, CURVE)],
+        generate_pair: Some(|p, opts| {
+            if p.string("namedCurve") != Some("X") {
+                return Err(Error::unsupported("curve"));
+            }
+            halves(p, opts, &["verify"], &["sign"])
+        }),
+        import: Some(|p, f, data, opts| {
+            let (kind, jwk) = match data {
+                KeyData::Jwk(j) if j.d.is_some() || j.r#priv.is_some() => (KeyKind::Private, j),
+                KeyData::Jwk(j) => (KeyKind::Public, j),
+                KeyData::Raw(_)
+                    if matches!(f, Format::Pkcs8 | Format::RawPrivate | Format::RawSeed) =>
+                {
+                    (KeyKind::Private, Jwk::default())
+                }
+                KeyData::Raw(_) => (KeyKind::Public, Jwk::default()),
+            };
+            key(p, kind, opts, jwk, f)
+        }),
+        export: Some(|k, f| {
+            let toy = k.material::<Toy>()?;
+            Ok(match f {
+                Format::Jwk => KeyData::Jwk(copy(&toy.0)),
+                _ => KeyData::Raw(Bytes::new(format!("{:?}", toy.1).into_bytes())),
+            })
+        }),
+        sign: Some(|_, _, data| Ok(Bytes::new(data.to_vec()))),
+        verify: Some(|_, _, sig, data| Ok(sig == data)),
+        ..Algorithm::new("PAIR")
+    };
+
+    pub static AGREE: Algorithm = Algorithm {
+        params: &[
+            ParamSet(Op::Generate, CURVE),
+            ParamSet(Op::Derive, &[Member("public", Idl::Key, true)]),
+        ],
+        generate_pair: Some(|p, opts| halves(p, opts, &[], &["deriveBits", "deriveKey"])),
+        derive_bits: Some(|p, _, bits| {
+            let peer = p.key("public").unwrap();
+            let fill = if peer.kind == KeyKind::Public { 7 } else { 0 };
+            Ok(Bytes::new(vec![fill; bits.unwrap_or(256) as usize / 8]))
+        }),
+        ..Algorithm::new("AGREE")
+    };
+
+    pub static BROKEN: Algorithm = Algorithm {
+        params: &[ParamSet(Op::Generate, CURVE)],
+        generate_pair: Some(|p, opts| {
+            let usages = |names: &[&str]| Usages::from_names(names.iter().copied()).unwrap();
+            let (public, private) = match p.string("namedCurve").unwrap() {
+                "hidden" => (
+                    Options {
+                        extractable: false,
+                        usages: usages(&["verify"]),
+                    },
+                    opts,
+                ),
+                "extra" => (
+                    Options {
+                        extractable: true,
+                        usages: usages(&["verify", "deriveBits"]),
+                    },
+                    opts,
+                ),
+                "dropped" => (
+                    Options {
+                        extractable: true,
+                        usages: Usages::default(),
+                    },
+                    Options {
+                        extractable: opts.extractable,
+                        usages: usages(&["sign"]),
+                    },
+                ),
+                _ => {
+                    let pair = pair(p, opts, opts)?;
+                    return Ok(KeyPair {
+                        public: pair.private,
+                        private: pair.public,
+                    });
+                }
+            };
+            pair(p, public, private)
+        }),
+        ..Algorithm::new("BROKEN")
+    };
+}
+
+fn with_rows(rows: &[&'static Algorithm]) -> Context {
+    let mut registry = Registry::default();
+    for row in rows {
+        registry.register(row);
+    }
+    let c = Context::new();
+    // SAFETY: the context is fresh and owned by this thread.
+    unsafe {
+        assert_eq!(crate::ffi::redjs_web_install(c.raw()), 0);
+        assert_eq!(
+            crate::webapi::install_with_crypto(c.raw(), "", "", registry),
+            0
+        );
+    }
+    c
+}
+
+#[test]
+fn key_pairs_follow_the_method_rules() {
+    run(
+        &with_rows(&[&pairs::PAIR, &pairs::AGREE, &pairs::BROKEN]),
+        r#"
+      const reads=[];
+      const pair=await subtle.generateKey({name:"pair",namedCurve:{toString(){reads.push("curve");return "X"}}},false,["verify","sign"]);
+      eq(reads,["curve"]);
+      eq(Object.keys(pair),["privateKey","publicKey"]);
+      const {publicKey,privateKey}=pair;
+      eq([publicKey.type,publicKey.extractable,publicKey.usages],["public",true,["verify"]]);
+      eq([privateKey.type,privateKey.extractable,privateKey.usages],["private",false,["sign"]]);
+      eq(publicKey.algorithm,{name:"PAIR",namedCurve:"X"});
+      eq(Object.isFrozen(publicKey.algorithm),true);
+      await rejects(subtle.generateKey({name:"PAIR",namedCurve:"Y"},true,["sign"]),"NotSupportedError");
+      await rejects(subtle.generateKey({name:"PAIR"},true,["sign"]),"TypeError");
+      await rejects(subtle.generateKey({name:"PAIR",namedCurve:"X"},true,["verify"]),"SyntaxError");
+      await rejects(subtle.generateKey({name:"PAIR",namedCurve:"X"},true,["deriveBits"]),"SyntaxError");
+      for(const namedCurve of ["hidden","extra","dropped","swapped"])
+        await rejects(subtle.generateKey({name:"BROKEN",namedCurve},true,["sign","verify"]),"OperationError");
+      await rejects(subtle.exportKey("jwk",privateKey),"InvalidAccessError");
+      eq(hex(await subtle.sign("PAIR",privateKey,bytes(5))),"05");
+      await rejects(subtle.sign("PAIR",publicKey,bytes(5)),"InvalidAccessError");
+      eq(await subtle.verify("PAIR",publicKey,bytes(5),bytes(5)),true);
+      await rejects(subtle.verify("PAIR",privateKey,bytes(5),bytes(5)),"InvalidAccessError");
+      const forged=await subtle.importKey("raw-public",bytes(1),"PAIR",true,["sign","verify"]);
+      await rejects(subtle.sign("PAIR",forged,bytes(5)),"InvalidAccessError");
+      const hidden=await subtle.importKey("pkcs8",bytes(1),"PAIR",false,["sign","verify"]);
+      await rejects(subtle.verify("PAIR",hidden,bytes(5),bytes(5)),"InvalidAccessError");
+      const clone=structuredClone(pair);
+      eq(clone.privateKey!==privateKey && clone.privateKey.type==="private",true);
+      eq(hex(await subtle.sign("PAIR",clone.privateKey,bytes(6))),"06");
+      for(const f of ["raw","spki","pkcs8","raw-public","raw-private","raw-seed","raw-secret"]){
+        const k=await subtle.importKey(f,bytes(1),"PAIR",true,["sign"]);
+        eq(new TextDecoder().decode(await subtle.exportKey(f,k)).toLowerCase(),f.replace("-",""));
+      }
+      await rejects(subtle.importKey("raw-bogus",bytes(1),"PAIR",true,["sign"]),"TypeError");
+    "#,
+    );
+}
+
+#[test]
+fn jwk_members_pass_through_in_dictionary_order() {
+    run(
+        &with_rows(&[&pairs::PAIR]),
+        r#"
+      const jwk={alg:"A",crv:"C",d:"D",ext:true,k:"K",key_ops:["sign"],kty:"T",priv:"P",pub:"Q",use:"sig",x:"X",y:"Y"};
+      const reads=[];
+      const proxy=new Proxy(jwk,{get(t,name){if(typeof name==="string")reads.push(name);return t[name]}});
+      const k=await subtle.importKey("jwk",proxy,"PAIR",true,["sign"]);
+      eq(reads,Object.keys(jwk));
+      eq(k.type,"private");
+      eq(await subtle.exportKey("jwk",k),jwk);
+      const pub=await subtle.importKey("jwk",{kty:"T",x:"X"},"PAIR",true,["verify"]);
+      eq([pub.type,await subtle.exportKey("jwk",pub)],["public",{kty:"T",x:"X"}]);
+      const wrapping=await subtle.generateKey({name:"AES-GCM",length:128},false,["wrapKey","unwrapKey"]);
+      const p={name:"AES-GCM",iv:bytes(1)};
+      const wrapped=await subtle.wrapKey("jwk",k,wrapping,p);
+      const back=await subtle.unwrapKey("jwk",wrapped,wrapping,p,"PAIR",true,["sign"]);
+      eq(await subtle.exportKey("jwk",back),jwk);
+      const raw=await subtle.importKey("raw-secret",bytes(1,2),{name:"HMAC",hash:"SHA-256"},true,["sign"]);
+      eq(hex(await subtle.exportKey("raw-secret",raw)),"0102");
+      await rejects(subtle.importKey("raw-public",bytes(1,2),{name:"HMAC",hash:"SHA-256"},true,["sign"]),"NotSupportedError");
+    "#,
+    );
+}
+
+#[test]
+fn derivation_checks_the_peer_key() {
+    run(
+        &with_rows(&[&pairs::AGREE, &pairs::PAIR]),
+        r#"
+      const a=await subtle.generateKey({name:"AGREE",namedCurve:"X"},false,["deriveBits","deriveKey"]);
+      const b=await subtle.generateKey({name:"AGREE",namedCurve:"X"},false,["deriveBits"]);
+      eq(a.publicKey.usages,[]);
+      eq(hex(await subtle.deriveBits({name:"AGREE",public:b.publicKey},a.privateKey,16)),"0707");
+      const key=await subtle.deriveKey({name:"AGREE",public:b.publicKey},a.privateKey,{name:"HMAC",hash:"SHA-256",length:256},true,["sign"]);
+      eq(hex(await subtle.exportKey("raw",key)),"07".repeat(32));
+      await rejects(subtle.deriveBits({name:"AGREE",public:{}},a.privateKey,8),"TypeError");
+      await rejects(subtle.deriveBits({name:"AGREE"},a.privateKey,8),"TypeError");
+      await rejects(subtle.deriveBits({name:"AGREE",public:b.privateKey},a.privateKey,8),"InvalidAccessError");
+      const other=await subtle.generateKey({name:"PAIR",namedCurve:"X"},true,["verify","sign"]);
+      await rejects(subtle.deriveBits({name:"AGREE",public:other.publicKey},a.privateKey,8),"InvalidAccessError");
+      await rejects(subtle.deriveBits({name:"AGREE",public:b.publicKey},b.publicKey,8),"InvalidAccessError");
+    "#,
+    );
+}
+
 #[test]
 fn registry_is_a_snapshot() {
     static EXTRA: Algorithm = Algorithm {

@@ -75,6 +75,9 @@ pub(super) unsafe fn wrap(g: *mut c_void, key: KeyHandle) -> Option<u64> {
     if let Some(length) = key.params.length {
         define(g, algorithm, "length", enc_f64(length as f64), 0);
     }
+    if let Some(curve) = key.params.named_curve {
+        define(g, algorithm, "namedCurve", js_string(g, curve), 0);
+    }
     freeze_value(g, algorithm);
     let usages = strings(g, key.options.usages.names());
     freeze_value(g, usages);
