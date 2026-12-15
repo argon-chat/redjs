@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "redjs"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-channel",
  "bytes",
@@ -2642,11 +2642,11 @@ dependencies = [
 
 [[package]]
 name = "redjs-macros"
-version = "0.12.0"
+version = "0.13.0"
 
 [[package]]
 name = "redjs-webgpu"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "half",
  "naga",
