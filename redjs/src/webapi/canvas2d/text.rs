@@ -8,9 +8,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight, ID};
+use harfrust::{
+    Direction, Feature, ShapeOptions, ShaperData, ShaperInstance, Tag, UnicodeBuffer, Variation,
+};
 use kurbo::{Affine, BezPath, Rect, Shape};
-use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder, Tag};
-use rustybuzz::{Direction, Face, Feature, UnicodeBuffer, Variation};
+use skrifa::{
+    instance::Size,
+    outline::{pen::PathStyle, DrawSettings, OutlinePen},
+    FontRef, GlyphId, MetadataProvider,
+};
 use unicode_bidi::{BidiInfo, Level};
 
 use crate::context::ContextId;
@@ -271,10 +277,40 @@ impl Layout {
     }
 }
 
+struct FaceData {
+    bytes: Arc<Vec<u8>>,
+    index: u32,
+    shaper: OnceLock<ShaperData>,
+}
+
+impl FaceData {
+    fn new(bytes: Arc<Vec<u8>>, index: u32) -> Self {
+        Self {
+            bytes,
+            index,
+            shaper: OnceLock::new(),
+        }
+    }
+
+    fn face(&self) -> Option<FontRef<'_>> {
+        FontRef::from_index(&self.bytes, self.index).ok()
+    }
+}
+
+fn instance(face: &FontRef<'_>, weight: Weight) -> ShaperInstance {
+    ShaperInstance::from_variations(
+        face,
+        [Variation {
+            tag: Tag::new(b"wght"),
+            value: f32::from(weight.0),
+        }],
+    )
+}
+
 struct Fonts {
     db: Database,
     system_loaded: bool,
-    data: HashMap<ID, (Arc<Vec<u8>>, u32)>,
+    data: HashMap<ID, Arc<FaceData>>,
     ranges: HashMap<ID, Vec<(u32, u32)>>,
     custom: Vec<ID>,
     selected: HashMap<(String, char), Option<ID>>,
@@ -373,13 +409,13 @@ impl Fonts {
         self.system_loaded = true;
     }
 
-    fn bytes(&mut self, id: ID) -> Option<(Arc<Vec<u8>>, u32)> {
+    fn face_data(&mut self, id: ID) -> Option<Arc<FaceData>> {
         if let Some(data) = self.data.get(&id) {
             return Some(data.clone());
         }
-        let data = self
-            .db
-            .with_face_data(id, |bytes, index| (Arc::new(bytes.to_vec()), index))?;
+        let data = self.db.with_face_data(id, |bytes, index| {
+            Arc::new(FaceData::new(Arc::new(bytes.to_vec()), index))
+        })?;
         if self.data.len().saturating_sub(self.custom.len()) >= 16 {
             if let Some(old) = self
                 .data
@@ -401,19 +437,20 @@ impl Fonts {
             return false;
         }
         let supports = |data: &[u8], index| {
-            let Some(face) = Face::from_slice(data, index) else {
+            let Ok(face) = FontRef::from_index(data, index) else {
                 return false;
             };
-            let Some(glyph) = face.glyph_index(c) else {
+            let cmap = face.charmap();
+            if cmap.is_symbol() {
+                return false;
+            }
+            let Some(glyph) = cmap.map(c) else {
                 return false;
             };
-            // Do not retain every system font while searching for one emoji.
-            c.is_whitespace()
-                || is_invisible(c)
-                || face.outline_glyph(glyph, &mut OutlineSink).is_some()
+            c.is_whitespace() || is_invisible(c) || has_outline(&face, glyph)
         };
-        if let Some((data, index)) = self.data.get(&id) {
-            supports(data, *index)
+        if let Some(data) = self.data.get(&id) {
+            supports(&data.bytes, data.index)
         } else {
             self.db.with_face_data(id, supports).unwrap_or(false)
         }
@@ -533,7 +570,9 @@ pub fn register_font(context: ContextId, font: FontRegistration) -> bool {
         face.stretch = stretch(&font.stretch);
         let index = face.index;
         let id = fonts.db.push_face_info(face);
-        fonts.data.insert(id, (data.clone(), index));
+        fonts
+            .data
+            .insert(id, Arc::new(FaceData::new(data.clone(), index)));
         fonts.ranges.insert(id, font.unicode_range.clone());
         fonts.custom.push(id);
     }
@@ -546,17 +585,36 @@ pub(crate) fn forget(context: ContextId) {
     registry().lock().unwrap().remove(&context);
 }
 
-fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+#[derive(Default)]
+struct SegmentCounter(usize);
+
+impl OutlinePen for SegmentCounter {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {
+        self.0 += 1;
+    }
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+        self.0 += 1;
+    }
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+        self.0 += 1;
+    }
+    fn close(&mut self) {}
 }
 
-struct OutlineSink;
-impl OutlineBuilder for OutlineSink {
-    fn move_to(&mut self, _: f32, _: f32) {}
-    fn line_to(&mut self, _: f32, _: f32) {}
-    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
-    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
-    fn close(&mut self) {}
+fn has_outline(face: &FontRef<'_>, id: GlyphId) -> bool {
+    let Some(glyph) = face.outline_glyphs().get(id) else {
+        return false;
+    };
+    let mut pen = SegmentCounter::default();
+    let settings =
+        DrawSettings::unhinted(Size::unscaled(), skrifa::instance::LocationRef::default())
+            .with_path_style(PathStyle::HarfBuzz);
+    glyph.draw(settings, &mut pen).is_ok() && pen.0 != 0
+}
+
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 struct Outline<'a> {
@@ -573,7 +631,7 @@ impl Outline<'_> {
         )
     }
 }
-impl OutlineBuilder for Outline<'_> {
+impl OutlinePen for Outline<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.path.move_to(self.point(x, y));
     }
@@ -633,12 +691,12 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
     );
     let mut features = Vec::new();
     if options.kerning == "none" {
-        features.push(Feature::new(Tag::from_bytes(b"kern"), 0, ..));
+        features.push(Feature::new(Tag::new(b"kern"), 0, ..));
     }
     if spacing != 0.0 {
         // Optional ligatures must not swallow letter-spacing boundaries.
-        features.push(Feature::new(Tag::from_bytes(b"liga"), 0, ..));
-        features.push(Feature::new(Tag::from_bytes(b"clig"), 0, ..));
+        features.push(Feature::new(Tag::new(b"liga"), 0, ..));
+        features.push(Feature::new(Tag::new(b"clig"), 0, ..));
     }
     for (caps, tags) in [
         ("small-caps", &[b"smcp"][..]),
@@ -650,7 +708,7 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
     ] {
         if options.caps == caps {
             for tag in tags {
-                features.push(Feature::new(Tag::from_bytes(tag), 1, ..));
+                features.push(Feature::new(Tag::new(tag), 1, ..));
             }
         }
     }
@@ -661,6 +719,12 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
             let rtl = levels[run.start].is_rtl();
             let mut segments: Vec<(usize, usize, ID)> = Vec::new();
             for (offset, c) in text[run.clone()].char_indices() {
+                if is_invisible(c) {
+                    if let Some(last) = segments.last_mut().filter(|s| s.1 == run.start + offset) {
+                        last.1 += c.len_utf8();
+                        continue;
+                    }
+                }
                 let Some(id) = fonts.select(&font, c, &selection) else {
                     continue;
                 };
@@ -675,19 +739,40 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
                 segments.reverse();
             }
             for (start, end, id) in segments {
-                let Some((data, index)) = fonts.bytes(id) else {
+                let Some(data) = fonts.face_data(id) else {
                     continue;
                 };
-                let Some(mut face) = Face::from_slice(&data, index) else {
+                let Some(face) = data.face() else {
                     continue;
                 };
-                face.set_variations(&[Variation {
-                    tag: Tag::from_bytes(b"wght"),
-                    value: f32::from(font.weight.0),
-                }]);
-                let scale = font.size / f64::from(face.units_per_em());
-                result.ascent = result.ascent.max(f64::from(face.ascender()) * scale);
-                result.descent = result.descent.max(-f64::from(face.descender()) * scale);
+                let instance = instance(&face, font.weight);
+                let metrics = face.metrics(Size::unscaled(), instance.coords());
+                if metrics.units_per_em == 0 {
+                    continue;
+                }
+                let scale = font.size / f64::from(metrics.units_per_em);
+                result.ascent = result.ascent.max(f64::from(metrics.ascent) * scale);
+                result.descent = result.descent.max(-f64::from(metrics.descent) * scale);
+                let shaper = data
+                    .shaper
+                    .get_or_init(|| ShaperData::new(&face))
+                    .shaper(&face)
+                    .instance(Some(&instance))
+                    .build();
+                let outlines = face.outline_glyphs();
+                let draw = |id, pen: &mut Outline<'_>| {
+                    let Some(glyph) = outlines.get(GlyphId::new(id)) else {
+                        return false;
+                    };
+                    let len = pen.path.elements().len();
+                    let settings = DrawSettings::unhinted(Size::unscaled(), instance.coords())
+                        .with_path_style(PathStyle::HarfBuzz);
+                    if glyph.draw(settings, pen).is_err() {
+                        pen.path.truncate(len);
+                        return false;
+                    }
+                    pen.path.elements().len() > len
+                };
                 let mut buffer = UnicodeBuffer::new();
                 buffer.push_str(&text[start..end]);
                 buffer.set_direction(if rtl {
@@ -699,7 +784,7 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
                     buffer.set_language(lang);
                 }
                 buffer.guess_segment_properties();
-                let glyphs = rustybuzz::shape(&face, &features, buffer);
+                let glyphs = shaper.shape(buffer, ShapeOptions::new().features(&features));
                 if !glyphs.glyph_infos().is_empty() {
                     if previous_segment {
                         result.width += spacing;
@@ -726,17 +811,14 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
                     // covers every code point, and the fallback search finds it),
                     // and take no width, as in a browser.
                     let invisible = character.is_some_and(is_invisible);
-                    let drawn = invisible
-                        || face
-                            .outline_glyph(GlyphId(info.glyph_id as u16), &mut outline)
-                            .is_some();
+                    let drawn = invisible || draw(info.glyph_id, &mut outline);
                     if !drawn
                         && position.x_advance != 0
                         && character.is_some_and(|c| !c.is_whitespace() && !is_invisible(c))
                     {
                         // A colour-only emoji font may have a cmap entry without
                         // any outlines. Prefer a real .notdef, then a visible box.
-                        if face.outline_glyph(GlyphId(0), &mut outline).is_none() {
+                        if !draw(0, &mut outline) {
                             let left = outline.x;
                             let top = outline.y - font.size * 0.8;
                             let right =
@@ -772,11 +854,13 @@ pub(crate) fn layout(context: ContextId, value: &str, options: Options<'_>) -> A
     // Empty text still exposes font metrics, but has an empty ink rectangle.
     if result.ascent == 0.0 && result.descent == 0.0 {
         if let Some(id) = fonts.select(&font, ' ', &selection) {
-            if let Some((data, index)) = fonts.bytes(id) {
-                if let Some(face) = Face::from_slice(&data, index) {
-                    let scale = font.size / f64::from(face.units_per_em());
-                    result.ascent = f64::from(face.ascender()) * scale;
-                    result.descent = -f64::from(face.descender()) * scale;
+            if let Some(data) = fonts.face_data(id) {
+                if let Some(face) = data.face() {
+                    let metrics =
+                        face.metrics(Size::unscaled(), instance(&face, font.weight).coords());
+                    let scale = font.size / f64::from(metrics.units_per_em.max(1));
+                    result.ascent = f64::from(metrics.ascent) * scale;
+                    result.descent = -f64::from(metrics.descent) * scale;
                 }
             }
         }
@@ -820,25 +904,104 @@ mod tests {
 
     #[test]
     fn real_font_fixture_has_outlines_for_latin_and_cyrillic() {
-        let face = Face::from_slice(
-            include_bytes!("../../../testdata/fonts/Roboto-Regular.ttf"),
-            0,
-        )
-        .unwrap();
+        let face =
+            FontRef::new(include_bytes!("../../../testdata/fonts/Roboto-Regular.ttf")).unwrap();
+        let cmap = face.charmap();
         for c in ['H', 'g', 'Ж', 'т'] {
-            let glyph = face
-                .glyph_index(c)
-                .expect("fixture covers Latin and Cyrillic");
-            assert!(face.outline_glyph(glyph, &mut OutlineSink).is_some());
+            let glyph = cmap.map(c).unwrap();
+            assert!(has_outline(&face, glyph));
         }
-        assert!(
-            face.glyph_hor_advance(face.glyph_index('W').unwrap())
-                .unwrap()
-                > face
-                    .glyph_hor_advance(face.glyph_index('i').unwrap())
-                    .unwrap()
-        );
+        assert!(!has_outline(&face, cmap.map(' ').unwrap()));
+        let metrics =
+            face.glyph_metrics(Size::unscaled(), skrifa::instance::LocationRef::default());
+        let advance = |c: char| metrics.advance_width(cmap.map(c).unwrap()).unwrap();
+        assert!(advance('W') > advance('i'));
     }
+
+    fn fixture(context: ContextId, data: &[u8]) -> Options<'static> {
+        assert!(register_font(
+            context,
+            FontRegistration {
+                family: "Fixture".into(),
+                data: data.to_vec(),
+                weight: "400".into(),
+                style: "normal".into(),
+                stretch: "normal".into(),
+                unicode_range: vec![],
+            }
+        ));
+        Options {
+            font: "40px Fixture",
+            direction: "ltr",
+            letter_spacing: "0px",
+            word_spacing: "0px",
+            kerning: "auto",
+            stretch: "normal",
+            caps: "normal",
+            lang: "",
+        }
+    }
+
+    #[test]
+    fn arabic_joining_and_weight_change_the_shaped_outlines() {
+        let context = ContextId(u64::MAX - 2);
+        let mut options = fixture(
+            context,
+            include_bytes!("../../../testdata/fonts/NotoNaskhArabic.ttf"),
+        );
+        options.direction = "rtl";
+        options.lang = "ar";
+        let joined = layout(context, "سلام", options.clone());
+        let broken = layout(context, "س\u{200c}ل\u{200c}ا\u{200c}م", options.clone());
+        options.font = "700 40px Fixture";
+        let bold = layout(context, "سلام", options);
+        forget(context);
+        assert!(joined.rtl && joined.bounds().is_some());
+        assert!(joined.width < broken.width);
+        assert_ne!(joined.path, bold.path);
+        assert!(bold.width > joined.width);
+    }
+
+    #[test]
+    fn devanagari_conjunct_and_prebase_vowel_form_one_cluster() {
+        let context = ContextId(u64::MAX - 3);
+        let mut options = fixture(
+            context,
+            include_bytes!("../../../testdata/fonts/NotoSansDevanagari.ttf"),
+        );
+        options.lang = "hi";
+        let conjunct = layout(context, "क्षि", options.clone());
+        options.letter_spacing = "10px";
+        let spaced = layout(context, "क्षि", options.clone());
+        let broken = layout(context, "क्\u{200c}षि", options);
+        forget(context);
+        assert!(conjunct.bounds().is_some());
+        assert_eq!(conjunct.width, spaced.width);
+        assert!(broken.width > spaced.width);
+    }
+
+    #[test]
+    fn bitmap_emoji_does_not_override_outline_fallback_for_a_zwj_sequence() {
+        let context = ContextId(u64::MAX - 4);
+        let options = fixture(
+            context,
+            include_bytes!("../../../testdata/fonts/NotoColorEmoji-subset.ttf"),
+        );
+        let text = "🤷\u{200d}♂\u{fe0f}";
+        {
+            let mut registry = registry().lock().unwrap();
+            let fonts = registry.get_mut(&context).unwrap();
+            let bitmap = fonts.custom[0];
+            for ch in text.chars().filter(|&c| !is_invisible(c)).chain(['😀']) {
+                assert!(!fonts.supports(bitmap, ch));
+            }
+        }
+        let joined = layout(context, text, options);
+        assert!(joined.width > 0.0);
+        assert!(joined.bounds().is_some());
+        forget(context);
+    }
+
     #[test]
     fn css_subset_faces_match_their_declared_unicode_ranges() {
         let context = ContextId(u64::MAX - 1);
