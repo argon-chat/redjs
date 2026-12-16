@@ -380,6 +380,11 @@ extern "C" {
     pub fn rjs_to_boolean(g: *mut c_void, v: u64) -> i32;
     pub fn rjs_strict_equals(g: *mut c_void, a: u64, b: u64) -> i32;
 
+    pub fn rjs_validate_utf8(src: *const u8, len: usize) -> bool;
+    pub fn rjs_utf16_length(src: *const u8, len: usize) -> usize;
+    pub fn rjs_utf8_to_utf16(src: *const u8, len: usize, dst: *mut u16) -> usize;
+    pub fn rjs_utf16_to_utf8(src: *const u16, len: usize, dst: *mut u8) -> usize;
+
     pub fn rjs_string16(g: *mut c_void, p: *const u16, len: usize, out: *mut u64) -> i32;
     pub fn rjs_string8(g: *mut c_void, p: *const u8, len: usize, out: *mut u64) -> i32;
     pub fn rjs_string_info(g: *mut c_void, v: u64, out: *mut RjsStr) -> i32;

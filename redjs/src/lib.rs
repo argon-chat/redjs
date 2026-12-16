@@ -40,6 +40,7 @@ pub mod module_loader;
 pub mod profiling;
 pub mod realm;
 pub mod trampoline;
+pub mod unicode;
 pub mod web;
 pub mod webapi;
 

@@ -202,7 +202,7 @@ impl From<&str> for StorageString {
                     .into(),
             )
         } else {
-            Self::Utf16(text.encode_utf16().collect())
+            Self::Utf16(crate::unicode::to_utf16(text))
         }
     }
 }
