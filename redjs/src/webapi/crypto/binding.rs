@@ -401,6 +401,8 @@ fn produced_pair(p: &Params, opts: Options, pair: KeyPair) -> Result<Output> {
         || private.kind != KeyKind::Private
         || public.params != private.params
         || !same_curve(p, &public.params)
+        || misplaced(public)
+        || misplaced(private)
         || !public.options.extractable
         || private.options.extractable != opts.extractable
         || public
@@ -421,6 +423,10 @@ fn produced_pair(p: &Params, opts: Options, pair: KeyPair) -> Result<Output> {
         return Err(unexpected());
     }
     Ok(Output::Pair(pair))
+}
+
+fn misplaced(k: &KeyHandle) -> bool {
+    k.options.usages.names().any(|n| usable(k, n).is_err())
 }
 
 fn usable(k: &KeyHandle, method: &str) -> Result<()> {

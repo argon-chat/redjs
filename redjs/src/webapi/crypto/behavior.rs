@@ -718,6 +718,16 @@ mod pairs {
                     opts,
                 ),
                 "renamed" => return halves(p, opts, &["verify"], &["sign"]),
+                "misplaced" => (
+                    Options {
+                        extractable: true,
+                        usages: usages(&["sign"]),
+                    },
+                    Options {
+                        extractable: opts.extractable,
+                        usages: usages(&["verify"]),
+                    },
+                ),
                 "dropped" => (
                     Options {
                         extractable: true,
@@ -813,7 +823,7 @@ fn key_pairs_follow_the_method_rules() {
       await rejects(subtle.generateKey({name:"PAIR"},true,["sign"]),"TypeError");
       await rejects(subtle.generateKey({name:"PAIR",namedCurve:"X"},true,["verify"]),"SyntaxError");
       await rejects(subtle.generateKey({name:"PAIR",namedCurve:"X"},true,["deriveBits"]),"SyntaxError");
-      for(const namedCurve of ["hidden","extra","dropped","swapped"])
+      for(const namedCurve of ["hidden","extra","dropped","swapped","misplaced"])
         await rejects(subtle.generateKey({name:"BROKEN",namedCurve},true,["sign","verify"]),"OperationError");
       await rejects(subtle.exportKey("jwk",privateKey),"InvalidAccessError");
       eq(hex(await subtle.sign("PAIR",privateKey,bytes(5))),"05");
