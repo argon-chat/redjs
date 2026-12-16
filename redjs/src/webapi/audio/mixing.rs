@@ -291,23 +291,26 @@ pub struct MixNode {
 impl AudioNode for MixNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_channel_mix")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::new(self.n_in).unwrap(),
                 num_outputs: ChannelCount::new(self.n_out).unwrap(),
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        MixProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(MixProcessor {
             matrix: self.matrix.clone(),
-        }
+        })
     }
 }
 
@@ -320,7 +323,6 @@ impl AudioNodeProcessor for MixProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         let mask = mix_block(

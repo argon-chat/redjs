@@ -97,27 +97,27 @@ pub(super) struct InputNode(pub Arc<MediaInput>);
 
 impl AudioNode for InputNode {
     type Configuration = EmptyConfig;
-    fn info(&self, _: &EmptyConfig) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _: &EmptyConfig) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("media_source")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::ZERO,
                 num_outputs: ChannelCount::new(mixing::MAX_CHANNELS).unwrap(),
-            })
+            }))
     }
     fn construct_processor(
         &self,
         _: &EmptyConfig,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        Processor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(Processor {
             input: self.0.clone(),
             block: vec![
                 0.0;
                 cx.stream_info.max_block_frames.get() as usize
                     * mixing::MAX_CHANNELS as usize
             ],
-        }
+        })
     }
 }
 
@@ -131,7 +131,6 @@ impl AudioNodeProcessor for Processor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _: &mut firewheel::event::ProcEvents,
         _: &mut ProcExtra,
     ) -> ProcessStatus {
         let width = self.input.read(&mut self.block, info.frames);

@@ -455,27 +455,30 @@ pub struct OscNode {
 impl AudioNode for OscNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_oscillator")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::ZERO,
                 num_outputs: ChannelCount::new(2).unwrap(),
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
         let shared = ArcGc::clone(&self.shared);
         let dsp = OscDsp::new(cx.stream_info.sample_rate.get(), shared.frequency());
-        OscProcessor {
+        Ok(OscProcessor {
             shared,
             dsp,
             scratch: vec![0.0; 0],
-        }
+        })
     }
 }
 
@@ -490,7 +493,6 @@ impl AudioNodeProcessor for OscProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         let gate = self.shared.is_playing();

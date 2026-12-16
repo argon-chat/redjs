@@ -8,18 +8,17 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use firewheel::backend::{AudioBackend, BackendProcessInfo};
+use audioadapter_buffers::direct::InterleavedSlice;
+use firewheel::backend::BackendProcessInfo;
 use firewheel::cpal::cpal;
 use firewheel::cpal::cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use firewheel::node::StreamStatus;
 use firewheel::processor::FirewheelProcessor;
-use firewheel::StreamInfo;
+use firewheel::ActivateInfo;
 
 const DEFAULT_BLOCK_FRAMES: u32 = 1024;
 
-/// The graph's block size on every stream. A restart reuses the processor, and a schedule compiled
-/// for the old stream can still reach it; firewheel 0.10 panics when their block sizes differ.
-/// Longer callbacks are rendered in blocks.
+/// A queued schedule may survive a device switch, so keep its block size across streams.
 const GRAPH_BLOCK_FRAMES: core::num::NonZeroU32 =
     core::num::NonZeroU32::new(DEFAULT_BLOCK_FRAMES).unwrap();
 const BUILD_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -312,17 +311,21 @@ impl Gate {
 
     fn render(
         &mut self,
-        p: &mut FirewheelProcessor<RedBackend>,
+        p: &mut FirewheelProcessor,
         out: &mut [f32],
         channels: usize,
-        info: BackendProcessInfo<RedBackend>,
+        info: BackendProcessInfo,
     ) {
         let want = !self.suspended.load(Ordering::Acquire);
         if !want && !self.open {
             out.fill(0.0);
             return;
         }
-        p.process_interleaved(&[], out, info);
+        p.process(
+            &InterleavedSlice::new(&[], 0, info.frames).unwrap(),
+            &mut InterleavedSlice::new_mut(out, channels, info.frames).unwrap(),
+            info,
+        );
         if want != self.open {
             self.open = want;
             let frames = (out.len() / channels.max(1)).max(1);
@@ -339,8 +342,8 @@ impl Gate {
 
 /// The context's half of a backend stream: render the graph into the backend's blocks.
 pub struct Renderer {
-    rx: mpsc::Receiver<FirewheelProcessor<RedBackend>>,
-    processor: Option<FirewheelProcessor<RedBackend>>,
+    rx: mpsc::Receiver<FirewheelProcessor>,
+    processor: Option<FirewheelProcessor>,
     bus: Arc<BusCell>,
     started: Instant,
     gate: Gate,
@@ -373,10 +376,9 @@ impl Renderer {
             head,
             channels,
             BackendProcessInfo {
-                num_in_channels: 0,
-                num_out_channels: channels,
                 frames: head.len() / channels.max(1),
-                process_timestamp: now,
+                process_timestamp: Some(now),
+                process_to_playback_delay: None,
                 duration_since_stream_start: now - self.started,
                 input_stream_status: StreamStatus::empty(),
                 output_stream_status: StreamStatus::empty(),
@@ -480,8 +482,8 @@ impl OutputStream for NoStream {
 }
 
 pub(crate) struct CpalOut {
-    errors: mpsc::Receiver<cpal::StreamError>,
-    to_stream: mpsc::SyncSender<FirewheelProcessor<RedBackend>>,
+    errors: mpsc::Receiver<cpal::Error>,
+    to_stream: mpsc::SyncSender<FirewheelProcessor>,
     _stream: cpal::Stream,
     pub channels: u32,
     /// Why the embedder's backend did not take the stream.
@@ -490,7 +492,7 @@ pub(crate) struct CpalOut {
 
 pub(crate) struct EmbedderOut {
     stream: Box<dyn OutputStream>,
-    to_renderer: mpsc::SyncSender<FirewheelProcessor<RedBackend>>,
+    to_renderer: mpsc::SyncSender<FirewheelProcessor>,
     pub channels: u32,
     pub channel_mask: u32,
     pub label: String,
@@ -504,16 +506,18 @@ pub(crate) enum RedBackend {
     Embedder(EmbedderOut),
 }
 
-impl AudioBackend for RedBackend {
-    type Enumerator = ();
-    type Config = RedConfig;
-    type StartStreamError = OutputError;
-    type StreamError = OutputError;
-    type Instant = Instant;
+impl RedBackend {
+    pub(super) fn open(
+        config: RedConfig,
+        fw: &mut firewheel::FirewheelContext,
+    ) -> Result<Self, OutputError> {
+        let (mut backend, info) = Self::start_stream(config)?;
+        let processor = fw.activate(info).map_err(|e| OutputError(e.to_string()))?;
+        backend.set_processor(processor)?;
+        Ok(backend)
+    }
 
-    fn enumerator() -> Self::Enumerator {}
-
-    fn start_stream(config: RedConfig) -> Result<(Self, StreamInfo), OutputError> {
+    fn start_stream(config: RedConfig) -> Result<(Self, ActivateInfo), OutputError> {
         if let Some(offline) = &config.offline {
             return open_offline(offline, &config);
         }
@@ -543,17 +547,18 @@ impl AudioBackend for RedBackend {
         Ok((RedBackend::Cpal(out), info))
     }
 
-    fn set_processor(&mut self, processor: FirewheelProcessor<Self>) {
+    fn set_processor(&mut self, processor: FirewheelProcessor) -> Result<(), OutputError> {
         let tx = match self {
             RedBackend::Cpal(c) => &c.to_stream,
             RedBackend::Embedder(e) => &e.to_renderer,
         };
         // The receiver lives as long as the stream does; a send can only fail after it stopped,
         // and then the processor goes back to the context with this drop.
-        let _ = tx.try_send(processor);
+        tx.try_send(processor)
+            .map_err(|_| OutputError("the output stream stopped while opening".into()))
     }
 
-    fn poll_status(&mut self) -> Result<(), OutputError> {
+    pub(super) fn poll_status(&mut self) -> Result<(), OutputError> {
         match self {
             RedBackend::Cpal(c) => match c.errors.try_recv() {
                 Ok(e) => Err(OutputError(e.to_string())),
@@ -562,16 +567,12 @@ impl AudioBackend for RedBackend {
             RedBackend::Embedder(e) => e.stream.poll().map_err(OutputError),
         }
     }
-
-    fn delay_from_last_process(&self, process_timestamp: Instant) -> Option<Duration> {
-        Some(process_timestamp.elapsed())
-    }
 }
 
 fn open_offline(
     o: &OfflineOut,
     config: &RedConfig,
-) -> Result<(RedBackend, StreamInfo), OutputError> {
+) -> Result<(RedBackend, ActivateInfo), OutputError> {
     let rate = core::num::NonZeroU32::new(o.sample_rate)
         .ok_or_else(|| OutputError("an offline context needs a sample rate".into()))?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -582,12 +583,12 @@ fn open_offline(
         started: Instant::now(),
         gate: Gate::new(Arc::clone(&config.suspended)),
     });
-    let info = StreamInfo {
+    let info = ActivateInfo {
         sample_rate: rate,
-        prev_sample_rate: rate,
         max_block_frames: GRAPH_BLOCK_FRAMES,
         num_stream_out_channels: o.channels,
-        ..Default::default()
+        num_stream_in_channels: 0,
+        input_to_output_latency_seconds: 0.0,
     };
     let out = EmbedderOut {
         stream: Box::new(NoStream),
@@ -630,7 +631,7 @@ const SILENT_TICK: Duration = Duration::from_millis(4);
 fn open_silent(
     config: &RedConfig,
     refused: Option<String>,
-) -> Result<(RedBackend, StreamInfo), OutputError> {
+) -> Result<(RedBackend, ActivateInfo), OutputError> {
     let rate = config
         .sample_rate
         .and_then(core::num::NonZeroU32::new)
@@ -665,12 +666,12 @@ fn open_silent(
             }
         })
         .map_err(|e| OutputError(e.to_string()))?;
-    let info = StreamInfo {
+    let info = ActivateInfo {
         sample_rate: rate,
-        prev_sample_rate: rate,
         max_block_frames: GRAPH_BLOCK_FRAMES,
         num_stream_out_channels: SILENT_CHANNELS as u32,
-        ..Default::default()
+        num_stream_in_channels: 0,
+        input_to_output_latency_seconds: 0.0,
     };
     let out = EmbedderOut {
         stream: Box::new(SilentStream {
@@ -690,7 +691,7 @@ fn open_silent(
 fn open_embedder(
     b: &dyn OutputBackend,
     config: &RedConfig,
-) -> Result<(RedBackend, StreamInfo), String> {
+) -> Result<(RedBackend, ActivateInfo), String> {
     let (tx, rx) = mpsc::sync_channel(1);
     let bus: Arc<BusCell> = Arc::new(OnceLock::new());
     let renderer = Renderer {
@@ -701,7 +702,7 @@ fn open_embedder(
         gate: Gate::new(Arc::clone(&config.suspended)),
     };
     let request = OutputRequest {
-        device_id: config.device.as_ref().map(|d| d.1.clone()),
+        device_id: config.device.as_ref().map(|d| d.id().to_owned()),
         sample_rate: config.sample_rate,
         objects: config.objects,
     };
@@ -722,13 +723,12 @@ fn open_embedder(
         ));
     }
     let _ = bus.set(ObjectBus::new(open.max_objects, open.max_block_frames));
-    let info = StreamInfo {
+    let info = ActivateInfo {
         sample_rate: rate,
-        prev_sample_rate: rate,
         max_block_frames: GRAPH_BLOCK_FRAMES,
         num_stream_out_channels: open.channels,
-        output_device_id: request.device_id.unwrap_or_default(),
-        ..Default::default()
+        num_stream_in_channels: 0,
+        input_to_output_latency_seconds: 0.0,
     };
     let out = EmbedderOut {
         stream: open.stream,
@@ -742,7 +742,7 @@ fn open_embedder(
     Ok((RedBackend::Embedder(out), info))
 }
 
-fn open_cpal(config: &RedConfig) -> Result<(CpalOut, StreamInfo), OutputError> {
+fn open_cpal(config: &RedConfig) -> Result<(CpalOut, ActivateInfo), OutputError> {
     let err = |e: &dyn core::fmt::Display| OutputError(e.to_string());
     let host = cpal::default_host();
     let mut device = config
@@ -757,7 +757,6 @@ fn open_cpal(config: &RedConfig) -> Result<(CpalOut, StreamInfo), OutputError> {
         device = host.default_output_device();
     }
     let device = device.ok_or_else(|| OutputError("there is no output device".into()))?;
-    let id = device.id().map(|d| d.to_string()).unwrap_or_default();
     let default = device.default_output_config().map_err(|e| err(&e))?;
 
     let mut rate = default.sample_rate();
@@ -790,7 +789,7 @@ fn open_cpal(config: &RedConfig) -> Result<(CpalOut, StreamInfo), OutputError> {
         buffer_size,
     };
 
-    let (to_stream, rx) = mpsc::sync_channel::<FirewheelProcessor<RedBackend>>(1);
+    let (to_stream, rx) = mpsc::sync_channel::<FirewheelProcessor>(1);
     let (err_tx, errors) = mpsc::channel();
     let mut cb = CpalCallback {
         rx,
@@ -804,7 +803,7 @@ fn open_cpal(config: &RedConfig) -> Result<(CpalOut, StreamInfo), OutputError> {
     };
     let stream = device
         .build_output_stream(
-            &stream_config,
+            stream_config,
             move |out: &mut [f32], _: &cpal::OutputCallbackInfo| cb.run(out),
             move |e| {
                 let _ = err_tx.send(e);
@@ -813,13 +812,13 @@ fn open_cpal(config: &RedConfig) -> Result<(CpalOut, StreamInfo), OutputError> {
         )
         .map_err(|e| err(&e))?;
     stream.play().map_err(|e| err(&e))?;
-    let info = StreamInfo {
+    let info = ActivateInfo {
         sample_rate: core::num::NonZeroU32::new(rate)
             .unwrap_or(core::num::NonZeroU32::new(48_000).unwrap()),
         max_block_frames: GRAPH_BLOCK_FRAMES,
         num_stream_out_channels: channels as u32,
-        output_device_id: id,
-        ..Default::default()
+        num_stream_in_channels: 0,
+        input_to_output_latency_seconds: 0.0,
     };
     Ok((
         CpalOut {
@@ -834,8 +833,8 @@ fn open_cpal(config: &RedConfig) -> Result<(CpalOut, StreamInfo), OutputError> {
 }
 
 struct CpalCallback {
-    rx: mpsc::Receiver<FirewheelProcessor<RedBackend>>,
-    processor: Option<FirewheelProcessor<RedBackend>>,
+    rx: mpsc::Receiver<FirewheelProcessor>,
+    processor: Option<FirewheelProcessor>,
     channels: usize,
     rate: f64,
     started: Instant,
@@ -868,10 +867,9 @@ impl CpalCallback {
             out,
             self.channels,
             BackendProcessInfo {
-                num_in_channels: 0,
-                num_out_channels: self.channels,
                 frames,
-                process_timestamp: now,
+                process_timestamp: Some(now),
+                process_to_playback_delay: None,
                 duration_since_stream_start: now - self.started,
                 input_stream_status: StreamStatus::empty(),
                 output_stream_status: if late {

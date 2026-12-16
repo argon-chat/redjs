@@ -8,7 +8,7 @@
 //! |--------------------------|----------------------------------------------|
 //! | `AudioContext`           | `FirewheelContext` + cpal output stream      |
 //! | `destination`            | master `VolumeNode` → graph out              |
-//! | `GainNode`               | `VolumeNode`                                 |
+//! | `GainNode`               | `GainNode`                                   |
 //! | `StereoPannerNode`       | `VolumePanNode`                              |
 //! | `PannerNode` + listener  | `WebPannerNode` (webapi/hrtf.rs): spec distance models + cones + listener basis; REAL HRTF via Chromium's HRIR set, or equal-power |
 //! | `BiquadFilterNode`       | `SvfNode` sized for the graph input           |
@@ -21,8 +21,8 @@
 //! | `ConvolverNode`          | `ConvNode` (audio/effects.rs): direct head + partitioned FFT |
 //! | `ChannelSplitterNode`    | `SplitterNode` (ours): output k = port k     |
 //! | `ChannelMergerNode`      | `MergerNode` (ours): input j = ports 2j, 2j+1 |
-//! | `RedStreamSourceNode`    | `StreamWriterNode` (webapi/pcm.rs) — ours     |
-//! | `MediaStreamAudioSourceNode` | `StreamWriterNode`, fed by a track (webapi/mediastream.rs) |
+//! | `RedStreamSourceNode`    | `PcmNode` (webapi/pcm.rs) — ours     |
+//! | `MediaStreamAudioSourceNode` | `PcmNode`, fed by a track (webapi/mediastream.rs) |
 //! | `MediaStreamAudioDestinationNode` | `TapNode` interleaves its input channels into the track |
 //! | `decodeAudioData`        | symphonium (resampled to the stream rate)    |
 //! | `currentTime`            | the audio-stream sample clock (seconds)      |
@@ -81,11 +81,6 @@ use firewheel::{
     Volume,
 };
 
-use firewheel::nodes::stream::{
-    writer::{StreamWriterConfig, StreamWriterNode, StreamWriterState},
-    ResamplingChannelConfig,
-};
-
 pub use super::audio_worklet::{
     register_processor, AudioProcessor, ProcessIo, ProcessorSpec, MAX_MESSAGE_VALUES,
     MAX_PROCESSOR_PARAMS,
@@ -127,7 +122,7 @@ pub use output::{
 };
 use output::{RedBackend, RedConfig};
 
-type FirewheelContext = firewheel::FirewheelCtx<RedBackend>;
+use firewheel::FirewheelContext;
 
 // ---------------------------------------------------------------------------
 // AudioParam kinds
@@ -322,8 +317,10 @@ impl SampleResource for SourceSample {
         buffers: &mut [&mut [f32]],
         buffer_range: Range<usize>,
         start_frame: u64,
-    ) {
-        let frames = buffer_range.len();
+    ) -> usize {
+        let frames = buffer_range
+            .len()
+            .min(self.len.saturating_sub(start_frame) as usize);
         let blen = self.buf.len_frames();
         let rate = self.rate();
         let mut pos = if start_frame == self.next_v.load(Ordering::Relaxed) {
@@ -348,7 +345,7 @@ impl SampleResource for SourceSample {
                 // Not looping and past the end of the buffer: silence, and the
                 // node has ended.
                 for out in buffers.iter_mut() {
-                    out[at..buffer_range.end].fill(0.0);
+                    out[at..buffer_range.start + frames].fill(0.0);
                 }
                 self.ctl.done.store(true, Ordering::Relaxed);
                 break;
@@ -367,6 +364,7 @@ impl SampleResource for SourceSample {
         }
         self.next_v.store(next, Ordering::Relaxed);
         self.pos.store(pos, Ordering::Relaxed);
+        frames
     }
 }
 
@@ -556,24 +554,27 @@ struct MonitorNode {
 impl firewheel::node::AudioNode for MonitorNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> firewheel::node::AudioNodeInfo {
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<firewheel::node::AudioNodeInfo, firewheel::node::NodeError> {
         let n = firewheel::channel_config::ChannelCount::new(self.channels).unwrap();
-        firewheel::node::AudioNodeInfo::new()
+        Ok(firewheel::node::AudioNodeInfo::new()
             .debug_name("webaudio_analyser")
             .channel_config(firewheel::channel_config::ChannelConfig {
                 num_inputs: n,
                 num_outputs: n,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: firewheel::node::ConstructProcessorContext,
-    ) -> impl firewheel::node::AudioNodeProcessor {
-        MonitorProcessor {
+    ) -> Result<impl firewheel::node::AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(MonitorProcessor {
             ring: ArcGc::clone(&self.ring),
-        }
+        })
     }
 }
 
@@ -586,7 +587,6 @@ impl firewheel::node::AudioNodeProcessor for MonitorProcessor {
         &mut self,
         info: &firewheel::node::ProcInfo,
         buffers: firewheel::node::ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut firewheel::node::ProcExtra,
     ) -> firewheel::node::ProcessStatus {
         let mut gains = [0.0f32; mixing::MAX_CHANNELS as usize];
@@ -596,15 +596,33 @@ impl firewheel::node::AudioNodeProcessor for MonitorProcessor {
             }
         }
         let mut cur = self.ring.cursor.load(Ordering::Relaxed);
-        for i in 0..info.frames {
-            let mut s = 0.0f32;
-            for (buf, &g) in buffers.inputs.iter().zip(&gains) {
-                if g != 0.0 {
-                    s += g * buf[i];
+        let mut write = |sample: f32| {
+            self.ring.samples[cur & (MONITOR_WINDOW - 1)]
+                .store(sample.to_bits(), Ordering::Relaxed);
+            cur = cur.wrapping_add(1);
+        };
+        match buffers.inputs {
+            [left, _] if gains[1] == 0.0 && gains[0] != 0.0 => {
+                for &v in &left[..info.frames] {
+                    write(gains[0] * v);
                 }
             }
-            self.ring.samples[cur & (MONITOR_WINDOW - 1)].store(s.to_bits(), Ordering::Relaxed);
-            cur = cur.wrapping_add(1);
+            [left, right] if gains[0] != 0.0 && gains[1] != 0.0 => {
+                for (&l, &r) in left[..info.frames].iter().zip(*right) {
+                    write(gains[0] * l + gains[1] * r);
+                }
+            }
+            inputs => {
+                for i in 0..info.frames {
+                    let mut sample = 0.0;
+                    for (buf, &g) in inputs.iter().zip(&gains) {
+                        if g != 0.0 {
+                            sample += g * buf[i];
+                        }
+                    }
+                    write(sample);
+                }
+            }
         }
         self.ring.cursor.store(cur, Ordering::Release);
         firewheel::node::ProcessStatus::Bypass
@@ -644,26 +662,29 @@ struct RefTapNode {
 impl firewheel::node::AudioNode for RefTapNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> firewheel::node::AudioNodeInfo {
-        firewheel::node::AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<firewheel::node::AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(firewheel::node::AudioNodeInfo::new()
             .debug_name("render_reference")
             .channel_config(firewheel::channel_config::ChannelConfig {
                 num_inputs: firewheel::channel_config::ChannelCount::STEREO,
                 num_outputs: firewheel::channel_config::ChannelCount::ZERO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: firewheel::node::ConstructProcessorContext,
-    ) -> impl firewheel::node::AudioNodeProcessor {
-        RefTapProcessor {
+    ) -> Result<impl firewheel::node::AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(RefTapProcessor {
             key: self.key,
             sink: self.sink,
             scratch: vec![0.0; cx.stream_info.max_block_frames.get() as usize * 2],
             rate: cx.stream_info.sample_rate.get(),
-        }
+        })
     }
 }
 
@@ -679,7 +700,6 @@ impl firewheel::node::AudioNodeProcessor for RefTapProcessor {
         &mut self,
         info: &firewheel::node::ProcInfo,
         buffers: firewheel::node::ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut firewheel::node::ProcExtra,
     ) -> firewheel::node::ProcessStatus {
         let frames = info.frames.min(self.scratch.len() / 2);
@@ -727,22 +747,25 @@ struct TapNode {
 impl firewheel::node::AudioNode for TapNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> firewheel::node::AudioNodeInfo {
-        firewheel::node::AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<firewheel::node::AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(firewheel::node::AudioNodeInfo::new()
             .debug_name("webaudio_media_stream_destination")
             .channel_config(firewheel::channel_config::ChannelConfig {
                 num_inputs: firewheel::channel_config::ChannelCount::new(self.channels).unwrap(),
                 num_outputs: firewheel::channel_config::ChannelCount::ZERO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: firewheel::node::ConstructProcessorContext,
-    ) -> impl firewheel::node::AudioNodeProcessor {
+    ) -> Result<impl firewheel::node::AudioNodeProcessor, firewheel::node::NodeError> {
         let rate = cx.stream_info.sample_rate.get();
-        TapProcessor {
+        Ok(TapProcessor {
             source: Arc::clone(&self.source),
             channels: self.channels as usize,
             scratch: vec![
@@ -750,7 +773,7 @@ impl firewheel::node::AudioNode for TapNode {
                 cx.stream_info.max_block_frames.get() as usize * self.channels as usize
             ],
             rate,
-        }
+        })
     }
 }
 
@@ -766,7 +789,6 @@ impl firewheel::node::AudioNodeProcessor for TapProcessor {
         &mut self,
         info: &firewheel::node::ProcInfo,
         buffers: firewheel::node::ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut firewheel::node::ProcExtra,
     ) -> firewheel::node::ProcessStatus {
         let frames = info.frames;
@@ -841,22 +863,25 @@ struct SplitterNode {
 impl firewheel::node::AudioNode for SplitterNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> firewheel::node::AudioNodeInfo {
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<firewheel::node::AudioNodeInfo, firewheel::node::NodeError> {
         let n = firewheel::channel_config::ChannelCount::new(self.n).unwrap();
-        firewheel::node::AudioNodeInfo::new()
+        Ok(firewheel::node::AudioNodeInfo::new()
             .debug_name("webaudio_channel_splitter")
             .channel_config(firewheel::channel_config::ChannelConfig {
                 num_inputs: n,
                 num_outputs: n,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: firewheel::node::ConstructProcessorContext,
-    ) -> impl firewheel::node::AudioNodeProcessor {
-        SplitterProcessor
+    ) -> Result<impl firewheel::node::AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(SplitterProcessor)
     }
 }
 
@@ -867,7 +892,6 @@ impl firewheel::node::AudioNodeProcessor for SplitterProcessor {
         &mut self,
         _info: &firewheel::node::ProcInfo,
         _buffers: firewheel::node::ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut firewheel::node::ProcExtra,
     ) -> firewheel::node::ProcessStatus {
         // Input channel k → output port k is the whole node, and the engine's
@@ -887,23 +911,26 @@ struct MergerNode {
 impl firewheel::node::AudioNode for MergerNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> firewheel::node::AudioNodeInfo {
-        firewheel::node::AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<firewheel::node::AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(firewheel::node::AudioNodeInfo::new()
             .debug_name("webaudio_channel_merger")
             .channel_config(firewheel::channel_config::ChannelConfig {
                 num_inputs: firewheel::channel_config::ChannelCount::new(2 * self.n).unwrap(),
                 num_outputs: firewheel::channel_config::ChannelCount::new(self.n).unwrap(),
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: firewheel::node::ConstructProcessorContext,
-    ) -> impl firewheel::node::AudioNodeProcessor {
-        MergerProcessor {
+    ) -> Result<impl firewheel::node::AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(MergerProcessor {
             discrete: ArcGc::clone(&self.discrete),
-        }
+        })
     }
 }
 
@@ -916,7 +943,6 @@ impl firewheel::node::AudioNodeProcessor for MergerProcessor {
         &mut self,
         info: &firewheel::node::ProcInfo,
         buffers: firewheel::node::ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut firewheel::node::ProcExtra,
     ) -> firewheel::node::ProcessStatus {
         let discrete = self.discrete.load(Ordering::Relaxed);
@@ -1040,7 +1066,7 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
 enum Params {
     /// The context's destination (the engine-owned master VolumeNode).
     Dest,
-    Gain(VolumeNode),
+    Gain(effects::GainNode),
     Pan(VolumePanNode),
     Svf(Box<SvfNode<2>>),
     /// PannerNode: equal-power / HRTF panner (see webapi/hrtf.rs).
@@ -1153,8 +1179,7 @@ struct NodeRec {
     /// PannerNode distance attenuation: model + [refDistance, maxDistance, rolloffFactor].
     dist_model: DistModel,
     dist: [f32; 3],
-    /// GainNode `gain` as the page set it. Its VolumeNode carries the
-    /// magnitude through [`gain_volume`].
+    /// GainNode `gain` as the page set it. The processor applies its magnitude.
     gain: f32,
     /// A DelayNode outside a cycle: its writer is wired to run before its reader.
     ordered: bool,
@@ -1293,6 +1318,9 @@ const ST_CLOSED: u8 = 2;
 
 struct Engine {
     g: usize,
+    // Drop both owners of a processor before the context waits for its return.
+    backend: Option<RedBackend>,
+    offline: Option<offline::Offline>,
     fw: FirewheelContext,
     /// A cpal stream is actually running (false on headless machines — the
     /// graph API still works, the clock just doesn't advance).
@@ -1335,18 +1363,20 @@ struct Engine {
     /// The context's wrapper, unrooted: read only while a call has the context in hand (creating
     /// one of its nodes), to give the node its `context`.
     wrapper: u64,
-    /// An `OfflineAudioContext`'s rendering.
-    offline: Option<offline::Offline>,
     worklet: Option<worklet_node::Host>,
 }
 
 impl Engine {
+    fn clock_seconds(&self) -> f64 {
+        self.fw.heartbeat() as f64 / self.sample_rate.max(1) as f64
+    }
+
     fn now(&self) -> f64 {
         if let Some(offline) = &self.offline {
             return offline.rendered as f64 / self.sample_rate.max(1) as f64;
         }
         self.held
-            .unwrap_or_else(|| self.fw.audio_clock().seconds.0 - self.clock_offset)
+            .unwrap_or_else(|| self.clock_seconds() - self.clock_offset)
     }
 
     /// `suspend()` and `resume()`. The callback renders one more block, faded out, after the
@@ -1357,7 +1387,7 @@ impl Engine {
             self.state = ST_SUSPENDED;
         } else if !suspended && self.state == ST_SUSPENDED {
             if let Some(at) = self.held.take() {
-                self.clock_offset = self.fw.audio_clock().seconds.0 - at;
+                self.clock_offset = self.clock_seconds() - at;
             }
             self.state = ST_RUNNING;
         } else {
@@ -1371,24 +1401,12 @@ impl Engine {
     }
 }
 
-/// How long `setSinkId` will wait for the previous output stream to finish
-/// tearing down before giving up.
-///
-/// `FirewheelCtx::stop_stream` drops the CPAL stream, but the processor travels
-/// back to the context through a ring buffer written from the audio thread, and
-/// `start_stream` refuses until it lands. In practice the CPAL stream's `Drop`
-/// has already joined that thread and the wait is zero iterations; the bound
-/// exists so a wedged audio thread rejects a promise instead of hanging the VM.
+/// A device switch waits for the audio thread to return the processor.
 const SINK_SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// Move an engine's output onto `device` (`None` = system default).
 ///
-/// The node graph survives: `stop_stream` only deactivates the graph, and
-/// `start_stream` recompiles the same one. Firewheel's clock survives too — it
-/// is rescaled, not reset, if the new device runs at a different rate — so
-/// `currentTime` stays monotonic and the `AudioParam` timelines keyed on it
-/// (which store absolute times) keep their meaning across the switch. The
-/// caller rewires the destination with `graph::resync` afterwards.
+/// Reactivating the same graph preserves the audio clock and its automation timelines.
 fn restart_stream(
     eng: &mut Engine,
     device: Option<firewheel::cpal::cpal::DeviceId>,
@@ -1403,16 +1421,10 @@ fn open_output(
     device: Option<firewheel::cpal::cpal::DeviceId>,
     fallback: bool,
 ) -> Result<(), String> {
-    if eng.fw.is_audio_stream_running() {
-        eng.fw.stop_stream();
-    }
-    let deadline = std::time::Instant::now() + SINK_SWITCH_TIMEOUT;
-    while !eng.fw.can_start_stream() {
-        if std::time::Instant::now() >= deadline {
-            eng.running = false;
-            return Err("the previous output stream did not finish stopping".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    eng.backend = None;
+    if eng.fw.deactivate_blocking(SINK_SWITCH_TIMEOUT).is_err() {
+        eng.running = false;
+        return Err("the previous output stream did not finish stopping".into());
     }
     graph::drop_objects(eng);
     if let Some(w) = eng.out_wire.take() {
@@ -1429,8 +1441,9 @@ fn open_output(
         suspended: Arc::clone(&eng.suspended),
         offline: eng.offline.as_ref().map(|o| o.out()),
     };
-    match eng.fw.start_stream(cfg) {
-        Ok(()) => {
+    match RedBackend::open(cfg, &mut eng.fw) {
+        Ok(backend) => {
+            eng.backend = Some(backend);
             eng.running = true;
             eng.retry_at = None;
             if let Some(rate) = eng.fw.stream_info().map(|i| i.sample_rate.get()) {
@@ -1442,10 +1455,7 @@ fn open_output(
         Err(e) => {
             eng.running = false;
             eng.refused = output::take_start_refusal();
-            Err(match e {
-                firewheel::error::StartStreamError::BackendError(e) => e.0,
-                e => format!("{e:?}"),
-            })
+            Err(e.0)
         }
     }
 }
@@ -1518,7 +1528,7 @@ struct Glob {
     next: u64,
 }
 
-// FirewheelCtx is !Send (its graph owns `Box<dyn DynAudioNode>`), but every
+// FirewheelContext is !Send (its graph owns `Box<dyn DynAudioNode>`), but every
 // access goes through this registry's mutex and only ever from the embedder
 // thread that owns the JS context (host calls + pump run under the VM lock).
 // Same assertion the WebState registry makes.
@@ -1662,9 +1672,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     class_registry().lock().unwrap().remove(&gone.key);
     let mut gl = glob().lock().unwrap();
     for eng in gl.engines.values_mut().filter(|e| e.g == gone.key) {
-        if eng.fw.is_audio_stream_running() {
-            eng.fw.stop_stream();
-        }
+        eng.backend = None;
         eng.running = false;
         eng.state = ST_CLOSED;
         eng.g = 0;
@@ -1781,9 +1789,7 @@ pub fn close_all(g: *mut c_void) -> usize {
         .values_mut()
         .filter(|e| e.g == g as usize && e.state != ST_CLOSED)
     {
-        if eng.fw.is_audio_stream_running() {
-            eng.fw.stop_stream();
-        }
+        eng.backend = None;
         eng.running = false;
         eng.state = ST_CLOSED;
         n += 1;
@@ -1949,14 +1955,7 @@ fn update_spatial(eng: &mut Engine, rec: &mut NodeRec) {
     update_spatial_with(eng, rec, |_| {});
 }
 
-/// Route a param write to the owning Firewheel node.
-/// GainNode `gain`, an amplitude as in the spec, as firewheel's `Volume`.
-/// `Volume::Linear` is a slider position that firewheel squares into an
-/// amplitude, so it is given the square root. Before this, every gain other
-/// than 0 and 1 played squared: 0.5 at 0.25 (−12 dB for −6), the Argon
-/// dialpad's 0.075 at 0.0056 (−45 dB for −22.5). A negative gain plays at its
-/// magnitude, since a VolumeNode cannot invert the phase (advisory, once).
-fn gain_volume(v: f32) -> Volume {
+fn gain_amplitude(v: f32) -> f32 {
     if v < 0.0 {
         static ONCE: OnceLock<()> = OnceLock::new();
         ONCE.get_or_init(|| {
@@ -1966,7 +1965,7 @@ fn gain_volume(v: f32) -> Volume {
             );
         });
     }
-    Volume::Linear(v.abs().sqrt())
+    v.abs()
 }
 
 fn set_param(
@@ -2005,7 +2004,7 @@ fn set_param(
             (Params::Gain(p), P_GAIN) => {
                 let old = *p;
                 rec.gain = v as f32;
-                p.volume = gain_volume(rec.gain);
+                p.amplitude = gain_amplitude(rec.gain);
                 queue_diff(&mut eng.fw, rec.id, &old, p);
                 resend = eng.objects.is_some();
             }
@@ -2098,14 +2097,10 @@ fn do_start(eng: &mut Engine, rec: &mut NodeRec, offset: f64, duration: Option<f
         rec.src.looping.load(Ordering::Relaxed),
         s.speed
     );
-    // Param changes go through Diff (NOT the sync_*_event helpers): in
-    // firewheel 0.10 `sync_play_event()` emits `ParamData::Bool`, but the
-    // derived Patch for `play: Notify<bool>` only accepts
-    // `ParamData::any(Notify<bool>)` — the event fails to downcast and is
-    // silently dropped, so the sampler never starts. Diff emits the correct
-    // payloads for every field (Notify's DerefMut bumps its counter).
     let baseline = (**s).clone();
-    arm_source(s, rec.buffer.as_ref(), &rec.src, offset, duration);
+    if let Some(sample) = arm_source(s, rec.buffer.as_ref(), &rec.src, offset, duration) {
+        eng.fw.queue_event_for(rec.id, sample);
+    }
     unsafe { queue_diff(&mut eng.fw, rec.id, &baseline, &**s) };
 }
 
@@ -2116,8 +2111,8 @@ fn arm_source(
     ctl: &Arc<SourceCtl>,
     offset: f64,
     duration: Option<f64>,
-) {
-    if let Some(buf) = buffer {
+) -> Option<NodeEventType> {
+    let sample = buffer.map(|buf| {
         // `offset` is clamped to the buffer; `duration` counts content
         // frames, loop iterations included (the spec's wording), which is
         // exactly what the sampler counts.
@@ -2133,13 +2128,12 @@ fn arm_source(
             ctl.done.store(true, Ordering::Relaxed);
         }
         let view = SourceSample::new(buf.clone(), ctl.clone(), start, len);
-        s.set_sample(ArcGc::new_unsized(|| {
-            Arc::new(view) as Arc<dyn SampleResource>
-        }));
-    }
+        SamplerNode::set_sample_event(view)
+    });
     // The view does the looping; the sampler plays it once from its start.
     s.repeat_mode = RepeatMode::PlayOnce;
     s.start_from(PlayFrom::BEGINNING);
+    sample
 }
 
 fn do_stop(eng: &mut Engine, rec: &mut NodeRec) {
@@ -2310,43 +2304,6 @@ unsafe fn release_downstream(g: *mut c_void, src_obj: u64, src: u64) {
     }
 }
 
-/// Open the producer→processor channel of a `StreamWriterNode` and publish the
-/// producer half in `pcm`'s registry under `handle`.
-///
-/// Runs at node-creation time, on the JS thread, because it is the only moment
-/// the `FirewheelContext` and the node's custom state are both reachable. After
-/// this returns, pushes never touch the graph again (see webapi/pcm.rs).
-fn open_pcm_channel(eng: &mut Engine, id: NodeID, handle: u64, cfg: PcmStreamConfig) -> bool {
-    let (Some(in_rate), Some(out_rate)) = (
-        NonZeroU32::new(cfg.sample_rate),
-        NonZeroU32::new(eng.sample_rate),
-    ) else {
-        return false;
-    };
-    let chan = ResamplingChannelConfig {
-        latency_seconds: cfg.latency_seconds,
-        capacity_seconds: cfg.capacity_seconds,
-        ..Default::default()
-    };
-    let (ev, producer) = {
-        let Some(st) = eng.fw.node_state_mut::<StreamWriterState>(id) else {
-            return false;
-        };
-        let Ok(ev) = st.start_stream(in_rate, out_rate, chan) else {
-            return false;
-        };
-        // The clone shares the producer `Arc` and the atomics with the state
-        // the node owns, so either side closing the stream closes it for both.
-        // That is the intent: `close()` from JS and the node's own death must
-        // both leave a native pusher holding a handle that reports NotReady
-        // rather than a dangling one.
-        (ev, st.clone())
-    };
-    eng.fw.queue_event_for(id, NodeEventType::custom(ev));
-    pcm::register(handle, producer, cfg);
-    true
-}
-
 /// Allocates a node in the graph + registry. Returns the new handle.
 fn alloc_node(gl: &mut Glob, engine: u64, mut params: Params) -> Option<u64> {
     let eng = gl.engines.get_mut(&engine)?;
@@ -2362,7 +2319,7 @@ fn alloc_node(gl: &mut Glob, engine: u64, mut params: Params) -> Option<u64> {
         Params::Delay { shared, writer } => {
             let (w, r) = graph::add_delay(&mut eng.fw, shared, 2);
             *writer = w;
-            r
+            Ok(r)
         }
         Params::Shaper(sh) => eng.fw.add_node(
             effects::ShaperNode {
@@ -2437,15 +2394,10 @@ fn alloc_node(gl: &mut Glob, engine: u64, mut params: Params) -> Option<u64> {
             None,
         ),
         Params::PcmStream(cfg) => {
-            let ch = firewheel::channel_config::NonZeroChannelCount::new(cfg.channels as u32)
-                .unwrap_or(firewheel::channel_config::NonZeroChannelCount::STEREO);
-            eng.fw.add_node(
-                StreamWriterNode,
-                Some(StreamWriterConfig {
-                    channels: ch,
-                    check_for_silence: true,
-                }),
-            )
+            let (node, state) = pcm::channel(*cfg, eng.running_rate()?);
+            let id = eng.fw.add_node(node, None).ok()?;
+            pcm::register(handle, state, *cfg);
+            Ok(id)
         }
         Params::Splitter(n) => eng.fw.add_node(SplitterNode { n: *n }, None),
         Params::Merger { n, discrete } => eng.fw.add_node(
@@ -2463,23 +2415,9 @@ fn alloc_node(gl: &mut Glob, engine: u64, mut params: Params) -> Option<u64> {
             },
             None,
         ),
-        Params::Dest => eng.master,
-    };
-
-    // Streaming PCM needs a second step the other nodes do not: opening the
-    // producer→processor channel, and publishing the producer half under
-    // `handle` so a native thread can find it (webapi/pcm.rs).
-    if let Params::PcmStream(cfg) = &params {
-        if !open_pcm_channel(eng, id, handle, *cfg) {
-            // The channel could not be opened (no output stream yet, or the
-            // node state vanished). Keep the node — it renders silence — but
-            // say so, because "connected and mute" is otherwise indetectable.
-            alog!(
-                "RedStreamSourceNode {handle}: no producer channel (running={})",
-                eng.running
-            );
-        }
+        Params::Dest => Ok(eng.master),
     }
+    .ok()?;
 
     gl.nodes.insert(handle, NodeRec::new(engine, id, params));
     Some(handle)
@@ -2982,7 +2920,9 @@ unsafe fn this_buf<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut BufDat
 
 unsafe fn wrap_buffer(g: *mut c_void, buf: Arc<PlanarBuffer>) -> u64 {
     let c = classes(g);
-    host_create(g, c.buffer_cls, c.buffer.proto, BufData { buf })
+    let obj = host_create(g, c.buffer_cls, c.buffer.proto, BufData { buf });
+    glue::rjs_define(g, obj, c.s_audio, new_object(g, NULL), 0);
+    obj
 }
 
 #[crate::host_fn]
@@ -3033,8 +2973,12 @@ unsafe fn buf_get_channel_data(g: *mut c_void, cf: *mut c_void) -> u64 {
             "AudioBuffer.getChannelData: channel index out of range",
         );
     };
-    // A copy, not the live store (spec returns the live buffer; the engine
-    // only reads decoded data, and copies keep the sampler race-free).
+    let slots = slots_of(g, cf_this(cf));
+    let key = i.to_string();
+    let existing = get(g, slots, &key);
+    if channel_view(g, existing, ch.len()).is_some() {
+        return existing;
+    }
     let mut out = UNDEF;
     if crate::ffi::redjs_typedarray_create(g, 8 /* f32 */, ch.len(), &mut out) != 0 {
         return UNDEF;
@@ -3043,7 +2987,34 @@ unsafe fn buf_get_channel_data(g: *mut c_void, cf: *mut c_void) -> u64 {
     if glue::rjs_typedarray_info(g, out, &mut ta) == 0 && !ta.data.is_null() {
         core::ptr::copy_nonoverlapping(ch.as_ptr(), ta.data as *mut f32, ch.len());
     }
+    define(g, slots, &key, out, 0);
     out
+}
+
+unsafe fn channel_view(g: *mut c_void, value: u64, len: usize) -> Option<*mut f32> {
+    let mut ta = crate::ffi::RjsTaInfo::default();
+    (is_cell(value)
+        && glue::rjs_typedarray_info(g, value, &mut ta) == 0
+        && ta.kind == 8
+        && ta.length as usize == len
+        && !ta.data.is_null())
+    .then_some(ta.data.cast())
+}
+
+// JS keeps writable channel views. The audio thread only sees immutable snapshots.
+unsafe fn acquire_buffer(g: *mut c_void, value: u64) -> Option<Arc<PlanarBuffer>> {
+    let b = host_data::<BufData>(g, classes(g).buffer_cls, value)?;
+    let slots = slots_of(g, value);
+    for i in 0..b.buf.data.len() {
+        let len = b.buf.data[i].len();
+        if let Some(ptr) = channel_view(g, get(g, slots, &i.to_string()), len) {
+            let samples = core::slice::from_raw_parts(ptr, len);
+            if samples != b.buf.data[i] {
+                Arc::make_mut(&mut b.buf).data[i].copy_from_slice(samples);
+            }
+        }
+    }
+    Some(b.buf.clone())
 }
 
 #[crate::host_fn]
@@ -3054,6 +3025,7 @@ unsafe fn buf_copy_to_channel(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(b) = this_buf(g, cf) else {
         return throw_type_error(g, "AudioBuffer.copyToChannel on wrong this");
     };
+    let view = get(g, slots_of(g, cf_this(cf)), &ch.to_string());
     let mut ta = crate::ffi::RjsTaInfo::default();
     if glue::rjs_typedarray_info(g, src, &mut ta) != 0 || ta.data.is_null() || ta.kind != 8 {
         return throw_type_error(
@@ -3068,6 +3040,9 @@ unsafe fn buf_copy_to_channel(g: *mut c_void, cf: *mut c_void) -> u64 {
         let start = start.min(chan.len());
         let n = src_slice.len().min(chan.len() - start);
         chan[start..start + n].copy_from_slice(&src_slice[..n]);
+        if let Some(ptr) = channel_view(g, view, chan.len()) {
+            core::ptr::copy_nonoverlapping(chan.as_ptr().add(start), ptr.add(start), n);
+        }
     }
     UNDEF
 }
@@ -3231,6 +3206,7 @@ unsafe fn src_start(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(handle) = this_node_handle(g, cf) else {
         return throw_type_error(g, "AudioScheduledSourceNode.start on wrong this");
     };
+    let snapshot = acquire_buffer(g, get(g, slots_of(g, this), "buffer"));
     let mut gl = glob().lock().unwrap();
     let gl = &mut *gl;
     let Some(rec) = gl.nodes.get_mut(&handle) else {
@@ -3267,6 +3243,9 @@ unsafe fn src_start(g: *mut c_void, cf: *mut c_void) -> u64 {
             "InvalidStateError",
             "start() has already been called on this source",
         );
+    }
+    if snapshot.is_some() {
+        rec.buffer = snapshot;
     }
     rec.started = true;
     // Spec: a playing source is kept alive even without JS references.
@@ -3926,14 +3905,14 @@ unsafe fn construct_context(
 ) -> u64 {
     let c = classes(g);
 
-    // As wide as any output can be, fixed: `set_graph_channel_config` resizes the graph's input
-    // node in place of its output node (firewheel-graph 0.10.2). Unused outputs stay silent.
     let mut fw = FirewheelContext::new(firewheel::FirewheelConfig {
         num_graph_outputs: firewheel::channel_config::ChannelCount::new(mixing::MAX_CHANNELS)
             .unwrap(),
         ..Default::default()
     });
-    let master = fw.add_node(VolumeNode::default(), None);
+    let master = fw
+        .add_node(VolumeNode::default(), None)
+        .expect("stereo master");
     // What the speakers play, for the microphone's echo canceller.
     let ref_tap = RENDER_REFERENCE
         .get()
@@ -3941,10 +3920,12 @@ unsafe fn construct_context(
         .map(|&sink| {
             let key = NEXT_REFERENCE_KEY.fetch_add(1, Ordering::Relaxed);
             fw.add_node(RefTapNode { key, sink }, None)
+                .expect("stereo reference tap")
         });
     let mut eng = Engine {
         g: g as usize,
         fw,
+        backend: None,
         running: false,
         state: if offline.is_some() {
             ST_SUSPENDED
@@ -3995,6 +3976,9 @@ unsafe fn construct_context(
         gl.next += 1;
         gl.engines.insert(engine_handle, eng);
         let dest_handle = alloc_node(gl, engine_handle, Params::Dest).unwrap();
+        if let Some(o) = &gl.engines[&engine_handle].offline {
+            gl.nodes.get_mut(&dest_handle).unwrap().ch_count = o.channels;
+        }
         graph::resync(&mut gl.engines, &mut gl.nodes, engine_handle);
         (engine_handle, dest_handle)
     };
@@ -4254,7 +4238,7 @@ unsafe fn ctx_close(g: *mut c_void, cf: *mut c_void) -> u64 {
     if let Some(eng) = gl.engines.get_mut(&h) {
         changed = eng.state != ST_CLOSED;
         eng.state = ST_CLOSED;
-        eng.fw.stop_stream();
+        eng.backend = None;
         eng.running = false;
     }
     drop(gl);
@@ -4301,7 +4285,7 @@ unsafe fn make_gain(g: *mut c_void, engine: u64, proto: u64) -> u64 {
     create_node_on(
         g,
         engine,
-        Params::Gain(VolumeNode::default()),
+        Params::Gain(effects::GainNode::default()),
         proto,
         &[("gain", P_GAIN, 1.0)],
     )
@@ -5293,17 +5277,16 @@ pub(crate) fn decode_bytes(
     bytes: Vec<u8>,
     target_rate: Option<u32>,
 ) -> Result<PlanarBuffer, String> {
-    static LOADER: OnceLock<Mutex<symphonium::SymphoniumLoader>> = OnceLock::new();
-    let loader = LOADER.get_or_init(|| Mutex::new(symphonium::SymphoniumLoader::new()));
-    let mut loader = loader.lock().unwrap();
-    let decoded = loader
-        .load_from_source(
-            Box::new(std::io::Cursor::new(bytes)),
-            None,
-            target_rate.and_then(NonZeroU32::new),
-            symphonium::ResampleQuality::default(),
-            None,
-        )
+    let decoded = symphonium::probe_from_source(Box::new(std::io::Cursor::new(bytes)), None, None)
+        .and_then(|source| {
+            symphonium::decode_f32(
+                source,
+                &Default::default(),
+                target_rate.and_then(NonZeroU32::new),
+                None,
+                None,
+            )
+        })
         .map_err(|e| {
             format!(
                 "decodeAudioData could not decode this data ({e}). \
@@ -5312,16 +5295,9 @@ pub(crate) fn decode_bytes(
                 supported_decode_formats().join(", ")
             )
         })?;
-    let frames = decoded.frames();
-    let mut data = Vec::with_capacity(decoded.channels());
-    for ch in 0..decoded.channels() {
-        let mut v = vec![0.0f32; frames];
-        let _ = decoded.fill_channel(ch, 0, &mut v);
-        data.push(v);
-    }
     Ok(PlanarBuffer {
-        data,
-        sample_rate: decoded.sample_rate().get(),
+        data: decoded.data,
+        sample_rate: decoded.sample_rate.get(),
     })
 }
 
@@ -5413,7 +5389,7 @@ pub unsafe fn pump(g: *mut c_void) {
         let dead_list: Vec<u64> = core::mem::take(&mut *dead().lock().unwrap());
         for h in dead_list {
             if let Some(mut eng) = gl.engines.remove(&h) {
-                eng.fw.stop_stream();
+                eng.backend = None;
                 if let Some(host) = eng.worklet.take() {
                     worklet_node::close(g, host);
                 }
@@ -5552,6 +5528,7 @@ pub unsafe fn pump(g: *mut c_void) {
                     }
                 }
 
+                let mut next_event = f64::INFINITY;
                 // Scheduled starts/stops + ended detection.
                 let eng = engines.get_mut(&eh).unwrap();
                 for rec in nodes.values_mut().filter(|r| r.engine == eh) {
@@ -5579,12 +5556,16 @@ pub unsafe fn pump(g: *mut c_void) {
                         if when <= now {
                             rec.pending_start = None;
                             do_start(eng, rec, offset, duration);
+                        } else {
+                            next_event = next_event.min(when);
                         }
                     }
                     if let Some(when) = rec.pending_stop {
                         if when <= now {
                             rec.pending_stop = None;
                             do_stop(eng, rec);
+                        } else {
+                            next_event = next_event.min(when);
                         }
                     }
                     if rec.started && !rec.ended && rec.src.done.load(Ordering::Relaxed) {
@@ -5608,10 +5589,10 @@ pub unsafe fn pump(g: *mut c_void) {
                             .fw
                             .node_state::<firewheel::nodes::sampler::SamplerState>(rec.id)
                         {
-                            if st.playing() {
+                            if st.currently_playing() {
                                 rec.saw_playing = true;
                             }
-                            if rec.saw_playing && st.stopped() {
+                            if rec.saw_playing && st.currently_stopped() {
                                 rec.ended = true;
                                 alog!("source ended node={:?}", rec.id);
                                 if rec.js_obj != 0 {
@@ -5658,21 +5639,25 @@ pub unsafe fn pump(g: *mut c_void) {
                 }
                 // Ship: graph changes since the last frame, and every value set
                 // above, in one go (see the top of this loop).
-                match eng.fw.update() {
-                    Ok(()) => {}
-                    Err(firewheel::error::UpdateError::StreamStoppedUnexpectedly(e)) => {
-                        eprintln!(
-                            "[audio] the output stopped ({}); reopening it",
-                            e.map(|e| e.0)
-                                .unwrap_or_else(|| "the audio thread ended".into())
-                        );
+                if let Some(backend) = &mut eng.backend {
+                    let status = backend.poll_status().and_then(|_| {
+                        if eng.fw.is_active() {
+                            Ok(())
+                        } else {
+                            Err(output::OutputError("the audio thread ended".into()))
+                        }
+                    });
+                    if let Err(e) = status {
+                        eprintln!("[audio] the output stopped ({e}), reopening it");
+                        eng.backend = None;
                         eng.running = false;
                         eng.retry_at = Some(std::time::Instant::now());
                     }
-                    // Always loud: a swallowed update error is silent audio.
-                    Err(e) => eprintln!("[audio] firewheel update error (engine {eh}): {e:?}"),
                 }
-                match offline::render_block(eng) {
+                if let Err(e) = eng.fw.update() {
+                    eprintln!("[audio] firewheel update error (engine {eh}): {e:?}");
+                }
+                match offline::render_block(eng, next_event) {
                     offline::Step::More if std::time::Instant::now() < deadline => {}
                     offline::Step::Finished => {
                         rendered.push(eh);
@@ -6362,7 +6347,7 @@ mod jsc_tests {
              const now = __d.currentTime; g.gain.setValueAtTime(0, now); \
              g.gain.linearRampToValueAtTime(0.075, now + 0.008); 'ok'",
         );
-        // The amplitude the queued VolumeNode will apply.
+        // The amplitude the queued GainNode will apply.
         let gains = || -> Vec<f32> {
             let gl = super::glob().lock().unwrap();
             gl.nodes
@@ -6373,7 +6358,7 @@ mod jsc_tests {
                         .is_some_and(|e| e.g == c.raw() as usize)
                 })
                 .filter_map(|r| match &r.params {
-                    super::Params::Gain(p) => Some(p.volume.amp()),
+                    super::Params::Gain(p) => Some(p.amplitude),
                     _ => None,
                 })
                 .collect()
@@ -6419,7 +6404,7 @@ mod jsc_tests {
                         .is_some_and(|e| e.g == c.raw() as usize)
                 })
                 .filter_map(|r| match &r.params {
-                    super::Params::Gain(p) => Some((r.gain, p.volume.amp())),
+                    super::Params::Gain(p) => Some((r.gain, p.amplitude)),
                     _ => None,
                 })
                 .collect()
@@ -7359,6 +7344,41 @@ mod jsc_tests {
     }
 
     #[test]
+    fn offline_source_snapshots_channel_views_and_starts_inside_a_quantum() {
+        let c = ctx();
+        c.eval(
+            "const ctx = new OfflineAudioContext(4, 256, 48000);
+            const b = ctx.createBuffer(1, 8, 48000);
+            const source = ctx.createBufferSource();
+            source.buffer = b;
+            const data = b.getChannelData(0);
+            data[0] = 1;
+            b.copyToChannel(new Float32Array([0.5]), 0, 1);
+            const gain = new GainNode(ctx, {gain: 0.9});
+            const merger = ctx.createChannelMerger(ctx.destination.channelCount);
+            source.connect(gain).connect(merger, 0, 3);
+            merger.connect(ctx.destination);
+            source.start(17 / 48000);
+            data.fill(0);
+            ctx.startRendering().then(v => globalThis.rendered = v); 0",
+        )
+        .unwrap();
+        for _ in 0..32 {
+            unsafe { super::pump(c.raw()) };
+            c.drain_microtasks();
+            if s(&c, "typeof rendered") != "undefined" {
+                break;
+            }
+        }
+        ok(
+            &c,
+            "data === b.getChannelData(0) && rendered.numberOfChannels === 4 &&
+            rendered.getChannelData(3)[17] === Math.fround(0.9) &&
+            rendered.getChannelData(3)[18] === Math.fround(0.45)",
+        );
+    }
+
+    #[test]
     fn an_offline_context_renders_its_graph() {
         let c = ctx();
         c.eval(
@@ -7722,67 +7742,18 @@ mod jsc_tests {
 #[cfg(test)]
 mod split_merge_graph_tests {
     //! The splitter and merger through a REAL Firewheel graph, rendered by
-    //! hand: an offline backend hands the test the processor, so every sample
+    //! hand: the test drives the processor directly, so every sample
     //! is known and the test means the same on a machine with no sound card.
     //! The port maps are `conn_ports` itself — exactly what `connect` wires.
     use super::*;
+    use audioadapter_buffers::direct::InterleavedSlice;
     use core::time::Duration;
-    use firewheel::backend::{AudioBackend, BackendProcessInfo};
+    use firewheel::backend::BackendProcessInfo;
     use firewheel::node::StreamStatus;
-    use firewheel::processor::FirewheelProcessor;
-    use firewheel::{FirewheelConfig, FirewheelCtx, StreamInfo};
+    use firewheel::{ActivateInfo, FirewheelConfig};
 
     const RATE: u32 = 48_000;
     const BLOCK: usize = 128;
-
-    #[derive(Debug)]
-    struct Never;
-
-    impl core::fmt::Display for Never {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str("never")
-        }
-    }
-
-    impl std::error::Error for Never {}
-
-    /// No device: `set_processor` keeps the processor for the test to drive.
-    struct Offline {
-        processor: Option<FirewheelProcessor<Offline>>,
-    }
-
-    impl AudioBackend for Offline {
-        type Enumerator = ();
-        type Config = ();
-        type StartStreamError = Never;
-        type StreamError = Never;
-        type Instant = ();
-
-        fn enumerator() -> Self::Enumerator {}
-
-        fn start_stream(_config: ()) -> Result<(Self, StreamInfo), Never> {
-            let info = StreamInfo {
-                sample_rate: NonZeroU32::new(RATE).unwrap(),
-                prev_sample_rate: NonZeroU32::new(RATE).unwrap(),
-                max_block_frames: NonZeroU32::new(BLOCK as u32).unwrap(),
-                num_stream_out_channels: 2,
-                ..Default::default()
-            };
-            Ok((Offline { processor: None }, info))
-        }
-
-        fn set_processor(&mut self, processor: FirewheelProcessor<Self>) {
-            self.processor = Some(processor);
-        }
-
-        fn poll_status(&mut self) -> Result<(), Never> {
-            Ok(())
-        }
-
-        fn delay_from_last_process(&self, _process_timestamp: ()) -> Option<Duration> {
-            None
-        }
-    }
 
     /// The known stereo signal, by sample clock: L a ±0.5 square of period 64,
     /// R a sawtooth over [-0.25, 0.24].
@@ -7804,21 +7775,24 @@ mod split_merge_graph_tests {
     impl firewheel::node::AudioNode for Known {
         type Configuration = firewheel::node::EmptyConfig;
 
-        fn info(&self, _config: &Self::Configuration) -> firewheel::node::AudioNodeInfo {
-            firewheel::node::AudioNodeInfo::new()
+        fn info(
+            &self,
+            _config: &Self::Configuration,
+        ) -> Result<firewheel::node::AudioNodeInfo, firewheel::node::NodeError> {
+            Ok(firewheel::node::AudioNodeInfo::new()
                 .debug_name("test_known_stereo")
                 .channel_config(firewheel::channel_config::ChannelConfig {
                     num_inputs: firewheel::channel_config::ChannelCount::ZERO,
                     num_outputs: firewheel::channel_config::ChannelCount::STEREO,
-                })
+                }))
         }
 
         fn construct_processor(
             &self,
             _config: &Self::Configuration,
             _cx: firewheel::node::ConstructProcessorContext,
-        ) -> impl firewheel::node::AudioNodeProcessor {
-            KnownProcessor { t: 0 }
+        ) -> Result<impl firewheel::node::AudioNodeProcessor, firewheel::node::NodeError> {
+            Ok(KnownProcessor { t: 0 })
         }
     }
 
@@ -7831,7 +7805,6 @@ mod split_merge_graph_tests {
             &mut self,
             info: &firewheel::node::ProcInfo,
             buffers: firewheel::node::ProcBuffers,
-            _events: &mut firewheel::event::ProcEvents,
             _extra: &mut firewheel::node::ProcExtra,
         ) -> firewheel::node::ProcessStatus {
             for i in 0..info.frames {
@@ -7844,14 +7817,17 @@ mod split_merge_graph_tests {
         }
     }
 
-    type Fw = FirewheelCtx<Offline>;
+    type Fw = FirewheelContext;
 
     fn rec(id: NodeID, params: Params) -> NodeRec {
         NodeRec::new(0, id, params)
     }
 
     fn splitter(fw: &mut Fw, n: u32) -> NodeRec {
-        let mut r = rec(fw.add_node(SplitterNode { n }, None), Params::Splitter(n));
+        let mut r = rec(
+            fw.add_node(SplitterNode { n }, None).unwrap(),
+            Params::Splitter(n),
+        );
         r.lin = n;
         r.lout = 1;
         r
@@ -7866,7 +7842,8 @@ mod split_merge_graph_tests {
                     discrete: ArcGc::clone(&d),
                 },
                 None,
-            ),
+            )
+            .unwrap(),
             Params::Merger { n, discrete: d },
         );
         r.lout = n;
@@ -7878,13 +7855,15 @@ mod split_merge_graph_tests {
     fn monitor(fw: &mut Fw, channels: u32) -> (NodeRec, ArcGc<MonitorRing>) {
         let ring = ArcGc::new(MonitorRing::new());
         ring.set_mix(&mixing::web_mix(channels, 1, Interp::Speakers));
-        let id = fw.add_node(
-            MonitorNode {
-                ring: ArcGc::clone(&ring),
-                channels: 2,
-            },
-            None,
-        );
+        let id = fw
+            .add_node(
+                MonitorNode {
+                    ring: ArcGc::clone(&ring),
+                    channels: 2,
+                },
+                None,
+            )
+            .unwrap();
         let mut r = rec(
             id,
             Params::Analyser {
@@ -7919,23 +7898,25 @@ mod split_merge_graph_tests {
     }
 
     fn render(fw: &mut Fw, blocks: usize) {
+        let mut p = fw
+            .activate(ActivateInfo {
+                sample_rate: NonZeroU32::new(RATE).unwrap(),
+                max_block_frames: NonZeroU32::new(BLOCK as u32).unwrap(),
+                num_stream_in_channels: 0,
+                num_stream_out_channels: 2,
+                input_to_output_latency_seconds: 0.0,
+            })
+            .unwrap();
         let mut out = vec![0.0f32; BLOCK * 2];
         for b in 0..blocks {
             fw.update().expect("firewheel update");
-            let p = fw
-                .active_backend_mut()
-                .unwrap()
-                .processor
-                .as_mut()
-                .expect("the processor was handed over");
-            p.process_interleaved(
-                &[],
-                &mut out,
+            p.process(
+                &InterleavedSlice::new(&[], 0, BLOCK).unwrap(),
+                &mut InterleavedSlice::new_mut(&mut out, 2, BLOCK).unwrap(),
                 BackendProcessInfo {
-                    num_in_channels: 0,
-                    num_out_channels: 2,
                     frames: BLOCK,
-                    process_timestamp: (),
+                    process_timestamp: None,
+                    process_to_playback_delay: None,
                     duration_since_stream_start: Duration::from_secs_f64(
                         (b * BLOCK) as f64 / RATE as f64,
                     ),
@@ -7970,8 +7951,8 @@ mod split_merge_graph_tests {
         // A stand-in record for the source: `conn_ports` reads only its shape
         // (two output ports, not a splitter).
         let src = rec(
-            fw.add_node(Known, None),
-            Params::Gain(firewheel::nodes::volume::VolumeNode::default()),
+            fw.add_node(Known, None).unwrap(),
+            Params::Gain(effects::GainNode::default()),
         );
 
         // Split: each output is one channel.
@@ -8017,7 +7998,6 @@ mod split_merge_graph_tests {
         let half_0 = tap(&mut fw, &split3, 0);
         let half_1 = tap(&mut fw, &split3, 1);
 
-        fw.start_stream(()).expect("the offline stream starts");
         let blocks = 40;
         render(&mut fw, blocks);
         let total = (blocks * BLOCK) as u64;
@@ -8093,9 +8073,14 @@ mod split_merge_graph_tests {
             speed,
             ..SamplerNode::default()
         };
-        let id = fw.add_node(s.clone(), Some(SamplerConfig::default()));
+        let id = fw
+            .add_node(s.clone(), Some(SamplerConfig::default()))
+            .unwrap();
         let baseline = s.clone();
-        arm_source(&mut s, Some(buffer), ctl, offset, duration);
+        fw.queue_event_for(
+            id,
+            arm_source(&mut s, Some(buffer), ctl, offset, duration).unwrap(),
+        );
         let mut evs: Vec<NodeEventType> = Vec::new();
         s.diff(&baseline, PathBuilder::default(), &mut evs);
         for e in evs {
@@ -8129,7 +8114,6 @@ mod split_merge_graph_tests {
         let atlas = ramp(4_000);
         let ctl = Arc::new(SourceCtl::default());
         let ring = source(&mut fw, &atlas, &ctl, secs(1_000), Some(secs(500)), 1.0);
-        fw.start_stream(()).expect("the offline stream starts");
         let blocks = 16;
         render(&mut fw, blocks);
         let got = recorded(&ring, blocks * BLOCK);
@@ -8159,7 +8143,6 @@ mod split_merge_graph_tests {
         let atlas = ramp(4_000);
         let ctl = Arc::new(SourceCtl::default());
         let ring = source(&mut fw, &atlas, &ctl, secs(1_000), Some(secs(500)), 2.0);
-        fw.start_stream(()).expect("the offline stream starts");
         let blocks = 16;
         render(&mut fw, blocks);
         let got = recorded(&ring, blocks * BLOCK);
@@ -8194,7 +8177,6 @@ mod split_merge_graph_tests {
             .store(secs(1_000).to_bits(), Ordering::Relaxed);
         ctl.loop_end.store(secs(1_200).to_bits(), Ordering::Relaxed);
         let ring = source(&mut fw, &atlas, &ctl, secs(900), None, 1.0);
-        fw.start_stream(()).expect("the offline stream starts");
         let blocks = 24;
         render(&mut fw, blocks);
         let got = recorded(&ring, blocks * BLOCK);

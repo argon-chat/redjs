@@ -547,7 +547,7 @@ unsafe fn set_response(g: *mut c_void, node: u64, value: u64) -> Result<(), ()> 
         throw_type_error(g, "ConvolverNode.buffer on wrong this");
         return Err(());
     };
-    let buf = host_data::<BufData>(g, classes(g).buffer_cls, value).map(|b| b.buf.clone());
+    let buf = acquire_buffer(g, value);
     if buf.is_none() && value != NULL && value != UNDEF {
         throw_type_error(
             g,

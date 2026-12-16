@@ -1429,9 +1429,9 @@ mod capture {
         mut feeder: Feeder,
         lost: Lost,
     ) -> Result<cpal::Stream, (&'static str, String)> {
-        let on_error = move |e: cpal::StreamError| {
+        let on_error = move |e: cpal::Error| {
             eprintln!("[redjs] microphone stream error: {e}");
-            if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+            if e.kind() == cpal::ErrorKind::DeviceNotAvailable {
                 match &lost {
                     Lost::Fail(source) => {
                         if let Some(s) = source.upgrade() {
@@ -1444,7 +1444,7 @@ mod capture {
         };
         let stream = match sample {
             cpal::SampleFormat::F32 => device.build_input_stream(
-                config,
+                *config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| feeder.push(data),
                 on_error,
                 None,
@@ -1452,7 +1452,7 @@ mod capture {
             cpal::SampleFormat::I16 => {
                 let mut buf: Vec<f32> = Vec::new();
                 device.build_input_stream(
-                    config,
+                    *config,
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
                         buf.clear();
                         buf.extend(data.iter().map(|&v| v as f32 / 32768.0));
@@ -1465,7 +1465,7 @@ mod capture {
             cpal::SampleFormat::I32 => {
                 let mut buf: Vec<f32> = Vec::new();
                 device.build_input_stream(
-                    config,
+                    *config,
                     move |data: &[i32], _: &cpal::InputCallbackInfo| {
                         buf.clear();
                         buf.extend(data.iter().map(|&v| v as f32 / 2_147_483_648.0));
@@ -1478,7 +1478,7 @@ mod capture {
             cpal::SampleFormat::U16 => {
                 let mut buf: Vec<f32> = Vec::new();
                 device.build_input_stream(
-                    config,
+                    *config,
                     move |data: &[u16], _: &cpal::InputCallbackInfo| {
                         buf.clear();
                         buf.extend(data.iter().map(|&v| (v as f32 - 32768.0) / 32768.0));

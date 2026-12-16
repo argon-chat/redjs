@@ -52,14 +52,16 @@ impl Wire {
                 from,
                 to,
             } => {
-                let m = fw.add_node(
-                    MixNode {
-                        n_in: *n_in,
-                        n_out: *n_out,
-                        matrix: matrix.clone(),
-                    },
-                    None,
-                );
+                let m = fw
+                    .add_node(
+                        MixNode {
+                            n_in: *n_in,
+                            n_out: *n_out,
+                            matrix: matrix.clone(),
+                        },
+                        None,
+                    )
+                    .expect("valid mixer channels");
                 let ins: Vec<(u32, u32)> = from
                     .iter()
                     .enumerate()
@@ -284,7 +286,10 @@ pub(super) fn add_delay(
         },
         None,
     );
-    (writer, reader)
+    (
+        writer.expect("valid delay input"),
+        reader.expect("valid delay output"),
+    )
 }
 
 /// The `DelayNode`s of `handles` that are in a cycle of connections.
@@ -340,7 +345,7 @@ fn rebuild(eng: &mut Engine, rec: &mut NodeRec, width: u32) {
         rec.in_ch = width;
         return;
     }
-    let new = match &rec.params {
+    let Ok(new) = (match &rec.params {
         Params::Shaper(sh) => eng.fw.add_node(
             ShaperNode {
                 shared: ArcGc::clone(sh),
@@ -366,7 +371,6 @@ fn rebuild(eng: &mut Engine, rec: &mut NodeRec, width: u32) {
                     cutoff_hz: p.cutoff_hz,
                     q_factor: p.q_factor,
                     gain: p.gain,
-                    enabled: p.enabled,
                     smooth_seconds: p.smooth_seconds,
                     coeff_update_factor: p.coeff_update_factor,
                 }
@@ -396,6 +400,8 @@ fn rebuild(eng: &mut Engine, rec: &mut NodeRec, width: u32) {
             }),
         ),
         _ => return,
+    }) else {
+        return;
     };
     let _ = eng.fw.remove_node(old);
     if matches!(rec.params, Params::Dest) {
@@ -599,7 +605,7 @@ pub(super) fn unwire(eng: &mut Engine, rec: &mut NodeRec) {
 
 /// Read what the stream that just started is: its channels, and the backend's objects.
 pub(super) fn adopt_output(eng: &mut Engine) {
-    let (channels, mask, objects, refused) = match eng.fw.active_backend() {
+    let (channels, mask, objects, refused) = match eng.backend.as_ref() {
         Some(RedBackend::Cpal(c)) => (c.channels, 0, None, c.refused.clone()),
         Some(RedBackend::Embedder(e)) if e.silent.is_some() => {
             (e.channels, 0, None, e.silent.clone().flatten())

@@ -8,16 +8,128 @@ use std::sync::{Arc, Mutex};
 
 use firewheel::channel_config::{ChannelConfig, ChannelCount};
 use firewheel::collector::ArcGc;
-use firewheel::event::ProcEvents;
+use firewheel::diff::{Diff, Patch};
 use firewheel::node::{
     AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
     ProcBuffers, ProcExtra, ProcInfo, ProcStreamCtx, ProcessStatus,
 };
+use firewheel::nodes::volume::VolumeNodeConfig;
+use firewheel::param::smoother::{SmoothedParam, DEFAULT_GAIN_SPAN};
 use firewheel::StreamInfo;
 
 use super::super::osc::Latest;
 use super::fft::Fft;
 use super::PlanarBuffer;
+
+/// Keep the Web Audio amplitude exact instead of rounding it through a squared slider.
+#[derive(Clone, Copy, Diff, Patch)]
+pub(super) struct GainNode {
+    pub amplitude: f32,
+}
+
+impl Default for GainNode {
+    fn default() -> Self {
+        Self { amplitude: 1.0 }
+    }
+}
+
+impl AudioNode for GainNode {
+    type Configuration = VolumeNodeConfig;
+
+    fn info(&self, cfg: &VolumeNodeConfig) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        let channels = cfg.channels.get();
+        Ok(AudioNodeInfo::new()
+            .debug_name("webaudio_gain")
+            .channel_config(ChannelConfig {
+                num_inputs: channels,
+                num_outputs: channels,
+            }))
+    }
+
+    fn construct_processor(
+        &self,
+        _: &VolumeNodeConfig,
+        cx: ConstructProcessorContext,
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(GainProcessor {
+            gain: SmoothedParam::new(
+                self.amplitude,
+                DEFAULT_GAIN_SPAN,
+                Default::default(),
+                cx.stream_info.sample_rate,
+            ),
+            silent: true,
+        })
+    }
+}
+
+struct GainProcessor {
+    gain: SmoothedParam,
+    silent: bool,
+}
+
+impl AudioNodeProcessor for GainProcessor {
+    fn events(
+        &mut self,
+        _: &ProcInfo,
+        events: &mut firewheel::event::ProcEvents,
+        _: &mut ProcExtra,
+    ) {
+        for GainNodePatch::Amplitude(value) in events.drain_patches::<GainNode>() {
+            self.gain.set_value(value);
+            if self.silent {
+                self.gain.reset_to_target();
+            }
+        }
+    }
+
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        extra: &mut ProcExtra,
+    ) -> ProcessStatus {
+        self.silent = buffers.inputs_settled_at_zero();
+        if info
+            .in_silence_mask
+            .all_channels_silent(buffers.inputs.len())
+        {
+            self.gain.reset_to_target();
+            return ProcessStatus::ClearAllOutputs;
+        }
+        let gains = &mut extra.scratch_buffers.first_mut()[..info.frames];
+        let constant = self.gain.has_settled();
+        let amp = self.gain.target_value();
+        if constant {
+            if amp == 1.0 {
+                return ProcessStatus::Bypass;
+            }
+            if amp == 0.0 {
+                return ProcessStatus::ClearAllOutputs;
+            }
+        } else {
+            self.gain.process_into_buffer(gains);
+        }
+        for (i, (out, input)) in buffers.outputs.iter_mut().zip(buffers.inputs).enumerate() {
+            if info.in_silence_mask.is_channel_silent(i) {
+                out.fill(0.0);
+            } else if constant {
+                for (v, &s) in out.iter_mut().zip(*input) {
+                    *v = s * amp;
+                }
+            } else {
+                for ((v, &s), &gain) in out.iter_mut().zip(*input).zip(gains.iter()) {
+                    *v = s * gain;
+                }
+            }
+        }
+        ProcessStatus::outputs_modified_with_silence_mask(info.in_silence_mask)
+    }
+
+    fn new_stream(&mut self, info: &StreamInfo, _: &mut ProcStreamCtx) {
+        self.gain.update_sample_rate(info.sample_rate);
+    }
+}
 
 pub(super) struct AtomicF32(AtomicU32);
 
@@ -110,23 +222,26 @@ pub(super) struct DelayIn {
 impl AudioNode for DelayIn {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_delay_in")
             .channel_config(ChannelConfig {
                 num_inputs: channels(self.channels),
                 num_outputs: ChannelCount::MONO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        DelayWriter {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(DelayWriter {
             shared: ArcGc::clone(&self.shared),
-        }
+        })
     }
 }
 
@@ -139,7 +254,6 @@ impl AudioNodeProcessor for DelayWriter {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         // SAFETY: this is the rendering thread (see `DelayShared`).
@@ -174,24 +288,27 @@ pub(super) struct DelayOut {
 impl AudioNode for DelayOut {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_delay_out")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::MONO,
                 num_outputs: channels(self.channels),
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        DelayReader {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(DelayReader {
             shared: ArcGc::clone(&self.shared),
             frames: None,
-        }
+        })
     }
 }
 
@@ -206,7 +323,6 @@ impl AudioNodeProcessor for DelayReader {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         // SAFETY: this is the rendering thread (see `DelayShared`).
@@ -426,26 +542,29 @@ pub(super) struct ShaperNode {
 impl AudioNode for ShaperNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
         let n = channels(self.channels);
-        AudioNodeInfo::new()
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_waveshaper")
             .channel_config(ChannelConfig {
                 num_inputs: n,
                 num_outputs: n,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        ShaperProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(ShaperProcessor {
             curve: self.shared.curve.get(),
             shared: ArcGc::clone(&self.shared),
             dsp: ShaperDsp::new(self.channels as usize),
-        }
+        })
     }
 }
 
@@ -460,7 +579,6 @@ impl AudioNodeProcessor for ShaperProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         self.shared.curve.follow(&mut self.curve);
@@ -599,24 +717,27 @@ pub(super) struct CompNode {
 impl AudioNode for CompNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_compressor")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        CompProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(CompProcessor {
             shared: ArcGc::clone(&self.shared),
             dsp: CompDsp::new(cx.stream_info.sample_rate.get(), 2),
-        }
+        })
     }
 }
 
@@ -630,7 +751,6 @@ impl AudioNodeProcessor for CompProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         let sh = &self.shared;
@@ -960,26 +1080,29 @@ pub(super) struct ConvNode {
 impl AudioNode for ConvNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_convolver")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
         let (buf, normalize) = self.shared.spec.lock().unwrap().clone();
-        ConvProcessor {
+        Ok(ConvProcessor {
             shared: ArcGc::clone(&self.shared),
             state: buf.and_then(|b| ConvState::new(&b, normalize)),
             quiet: 0,
-        }
+        })
     }
 }
 
@@ -995,7 +1118,6 @@ impl AudioNodeProcessor for ConvProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         if self.shared.fresh.swap(false, Ordering::AcqRel) {
@@ -1125,24 +1247,27 @@ pub(super) struct IirNode {
 impl AudioNode for IirNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_iir")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        IirProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(IirProcessor {
             shared: ArcGc::clone(&self.shared),
             state: [IirState::default(); 2],
-        }
+        })
     }
 }
 
@@ -1156,7 +1281,6 @@ impl AudioNodeProcessor for IirProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         let n = info.frames;
