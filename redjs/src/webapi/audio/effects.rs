@@ -14,14 +14,14 @@ use firewheel::node::{
     ProcBuffers, ProcExtra, ProcInfo, ProcStreamCtx, ProcessStatus,
 };
 use firewheel::nodes::volume::VolumeNodeConfig;
-use firewheel::param::smoother::{SmoothedParam, DEFAULT_GAIN_SPAN};
+use firewheel::param::smoother::{SmoothedParam, SmootherConfig, DEFAULT_GAIN_SPAN};
 use firewheel::StreamInfo;
 
 use super::super::osc::Latest;
 use super::fft::Fft;
 use super::PlanarBuffer;
 
-/// Keep the Web Audio amplitude exact instead of rounding it through a squared slider.
+/// A signed linear gain shared by all input channels.
 #[derive(Clone, Copy, Diff, Patch)]
 pub(super) struct GainNode {
     pub amplitude: f32,
@@ -55,7 +55,10 @@ impl AudioNode for GainNode {
             gain: SmoothedParam::new(
                 self.amplitude,
                 DEFAULT_GAIN_SPAN,
-                Default::default(),
+                SmootherConfig {
+                    smooth_seconds: super::SMOOTH_SECONDS,
+                    ..Default::default()
+                },
                 cx.stream_info.sample_rate,
             ),
             silent: true,

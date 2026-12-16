@@ -21,7 +21,7 @@
 //! | `ConvolverNode`          | `ConvNode` (audio/effects.rs): direct head + partitioned FFT |
 //! | `ChannelSplitterNode`    | `SplitterNode` (ours): output k = port k     |
 //! | `ChannelMergerNode`      | `MergerNode` (ours): input j = ports 2j, 2j+1 |
-//! | `RedStreamSourceNode`    | `PcmNode` (webapi/pcm.rs) — ours     |
+//! | `RedStreamSourceNode`    | `PcmNode` (webapi/pcm.rs) — ours             |
 //! | `MediaStreamAudioSourceNode` | `PcmNode`, fed by a track (webapi/mediastream.rs) |
 //! | `MediaStreamAudioDestinationNode` | `TapNode` interleaves its input channels into the track |
 //! | `decodeAudioData`        | symphonium (resampled to the stream rate)    |
@@ -127,6 +127,9 @@ use firewheel::FirewheelContext;
 // ---------------------------------------------------------------------------
 // AudioParam kinds
 // ---------------------------------------------------------------------------
+
+const SMOOTH_SECONDS: f32 = 0.015;
+const MIN_GAIN: f32 = 0.00001;
 
 const P_GAIN: u8 = 0; // GainNode.gain (also BiquadFilter.gain shares SvfNode)
 const P_PAN: u8 = 1; // StereoPannerNode.pan
@@ -1179,7 +1182,6 @@ struct NodeRec {
     /// PannerNode distance attenuation: model + [refDistance, maxDistance, rolloffFactor].
     dist_model: DistModel,
     dist: [f32; 3],
-    /// GainNode `gain` as the page set it. The processor applies its magnitude.
     gain: f32,
     /// A DelayNode outside a cycle: its writer is wired to run before its reader.
     ordered: bool,
@@ -1201,6 +1203,10 @@ struct NodeRec {
 }
 
 impl NodeRec {
+    fn awaiting_buffer(&self) -> bool {
+        matches!(self.params, Params::Sampler(_)) && self.buffer.is_none()
+    }
+
     fn new(engine: u64, id: NodeID, params: Params) -> Self {
         let (in_ch, out_ch) = match &params {
             // The producer's interleave width IS the node's output width, and
@@ -1955,19 +1961,6 @@ fn update_spatial(eng: &mut Engine, rec: &mut NodeRec) {
     update_spatial_with(eng, rec, |_| {});
 }
 
-fn gain_amplitude(v: f32) -> f32 {
-    if v < 0.0 {
-        static ONCE: OnceLock<()> = OnceLock::new();
-        ONCE.get_or_init(|| {
-            eprintln!(
-                "[audio] advisory: a GainNode was given a negative gain. It plays at the gain's \
-                 magnitude here, without the phase inversion a browser applies."
-            );
-        });
-    }
-    v.abs()
-}
-
 fn set_param(
     engines: &mut HashMap<u64, Engine>,
     nodes: &mut HashMap<u64, NodeRec>,
@@ -2004,7 +1997,7 @@ fn set_param(
             (Params::Gain(p), P_GAIN) => {
                 let old = *p;
                 rec.gain = v as f32;
-                p.amplitude = gain_amplitude(rec.gain);
+                p.amplitude = rec.gain;
                 queue_diff(&mut eng.fw, rec.id, &old, p);
                 resend = eng.objects.is_some();
             }
@@ -3068,12 +3061,11 @@ unsafe fn src_get_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 #[crate::host_fn]
 unsafe fn src_set_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let c = classes(g);
     let v = cf_arg(cf, 0);
     let Some(handle) = this_node_handle(g, cf) else {
         return throw_type_error(g, "AudioBufferSourceNode.buffer on wrong this");
     };
-    let arc = host_data::<BufData>(g, c.buffer_cls, v).map(|b| b.buf.clone());
+    let arc = acquire_buffer(g, v);
     {
         let mut gl = glob().lock().unwrap();
         let gl = &mut *gl;
@@ -3254,7 +3246,7 @@ unsafe fn src_start(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(eng) = gl.engines.get_mut(&rec.engine) else {
         return UNDEF;
     };
-    if when <= eng.now() || !eng.running {
+    if (when <= eng.now() || !eng.running) && !rec.awaiting_buffer() {
         do_start(eng, rec, offset, duration);
     } else {
         rec.pending_start = Some((when, offset, duration));
@@ -3906,13 +3898,18 @@ unsafe fn construct_context(
     let c = classes(g);
 
     let mut fw = FirewheelContext::new(firewheel::FirewheelConfig {
+        declick_seconds: 0.010,
+        clamp_graph_inputs_below: None,
         num_graph_outputs: firewheel::channel_config::ChannelCount::new(mixing::MAX_CHANNELS)
             .unwrap(),
         ..Default::default()
     });
-    let master = fw
-        .add_node(VolumeNode::default(), None)
-        .expect("stereo master");
+    let master_params = VolumeNode {
+        smooth_seconds: SMOOTH_SECONDS,
+        min_gain: MIN_GAIN,
+        ..Default::default()
+    };
+    let master = fw.add_node(master_params, None).expect("stereo master");
     // What the speakers play, for the microphone's echo canceller.
     let ref_tap = RENDER_REFERENCE
         .get()
@@ -3933,7 +3930,7 @@ unsafe fn construct_context(
             ST_RUNNING
         },
         master,
-        master_params: VolumeNode::default(),
+        master_params,
         listener: [0.0; 3],
         listener_fwd: [0.0, 0.0, -1.0],
         listener_up: [0.0, 1.0, 0.0],
@@ -4303,7 +4300,11 @@ unsafe fn make_stereo_panner(g: *mut c_void, engine: u64, proto: u64) -> u64 {
     create_node_on(
         g,
         engine,
-        Params::Pan(VolumePanNode::default()),
+        Params::Pan(VolumePanNode {
+            smooth_seconds: SMOOTH_SECONDS,
+            min_gain: MIN_GAIN,
+            ..Default::default()
+        }),
         proto,
         &[("pan", P_PAN, 0.0)],
     )
@@ -4347,6 +4348,8 @@ unsafe fn ctx_create_panner(g: *mut c_void, cf: *mut c_void) -> u64 {
 
 unsafe fn make_biquad(g: *mut c_void, engine: u64, proto: u64) -> u64 {
     let svf = SvfNode::<2> {
+        coeff_update_factor: firewheel::dsp::coeff_update::CoeffUpdateFactor(5),
+        smooth_seconds: SMOOTH_SECONDS,
         cutoff_hz: 350.0,
         ..Default::default()
     };
@@ -4602,7 +4605,10 @@ unsafe fn make_buffer_source(g: *mut c_void, engine: u64, proto: u64) -> u64 {
     let obj = create_node_on(
         g,
         engine,
-        Params::Sampler(Box::new(SamplerNode::default())),
+        Params::Sampler(Box::new(SamplerNode {
+            min_gain: MIN_GAIN,
+            ..Default::default()
+        })),
         proto,
         &[("playbackRate", P_RATE, 1.0), ("detune", P_INERT, 0.0)],
     );
@@ -5553,16 +5559,17 @@ pub unsafe fn pump(g: *mut c_void) {
                         }
                     }
                     if let Some((when, offset, duration)) = rec.pending_start {
-                        if when <= now {
+                        if when > now {
+                            next_event = next_event.min(when);
+                        } else if !rec.awaiting_buffer() {
                             rec.pending_start = None;
                             do_start(eng, rec, offset, duration);
-                        } else {
-                            next_event = next_event.min(when);
                         }
                     }
                     if let Some(when) = rec.pending_stop {
                         if when <= now {
                             rec.pending_stop = None;
+                            rec.pending_start = None;
                             do_stop(eng, rec);
                         } else {
                             next_event = next_event.min(when);
@@ -6383,9 +6390,6 @@ mod jsc_tests {
 
     #[test]
     fn a_gain_is_an_amplitude() {
-        // firewheel squares `Volume::Linear`, so a gain of 0.5 used to play at
-        // 0.25. The page reads back exactly what it set, a negative gain
-        // included; the node applies the magnitude.
         let c = ctx();
         let got = s(
             &c,
@@ -6413,7 +6417,7 @@ mod jsc_tests {
         assert_eq!(amps.len(), 5);
         for (set, amp) in amps {
             assert!(
-                (amp - set.abs()).abs() <= 1e-6 * set.abs().max(1.0),
+                (amp - set).abs() <= 1e-6 * set.abs().max(1.0),
                 "gain {set} plays at {amp}"
             );
         }
@@ -7380,6 +7384,86 @@ mod jsc_tests {
             rendered.getChannelData(3)[7] === Math.fround(0.9) &&
             rendered.getChannelData(3)[8] === Math.fround(0.45) &&
             rendered.getChannelData(2)[17] === 0 && rendered.getChannelData(2)[18] === 1",
+        );
+    }
+
+    fn check_offline_source(graph: &str, check: &str) {
+        let c = ctx();
+        c.eval(&format!(
+            "const ctx = new OfflineAudioContext(2, 4800, 48000);
+             {graph}
+             ctx.startRendering().then(b => globalThis.samples = b.getChannelData(0)); 0"
+        ))
+        .unwrap();
+        for _ in 0..400 {
+            unsafe { super::pump(c.raw()) };
+            c.drain_microtasks();
+            if s(&c, "typeof samples") != "undefined" {
+                break;
+            }
+        }
+        let result = s(
+            &c,
+            &format!("{{ const at = ms => samples[ms * 48]; {check} }}"),
+        );
+        assert_eq!(
+            result,
+            "true",
+            "samples at 18, 26, 35, 40, 50 and 56 ms: {}",
+            s(&c, "[18,26,35,40,50,56].map(t=>samples[t*48]).join()")
+        );
+    }
+
+    #[test]
+    fn offline_gain_ramp_reaches_its_target() {
+        check_offline_source(
+            "const k = new ConstantSourceNode(ctx);
+             const g = new GainNode(ctx, {gain: 0});
+             k.connect(g).connect(ctx.destination);
+             k.start();
+             g.gain.setValueAtTime(0, 0.02);
+             g.gain.linearRampToValueAtTime(1, 0.028);",
+            "at(18) === 0 && at(26) > 0 && at(26) < 1 && at(40) > 0.95",
+        );
+    }
+
+    #[test]
+    fn offline_short_note_has_an_attack_and_release() {
+        check_offline_source(
+            "const k = new ConstantSourceNode(ctx);
+             const g = new GainNode(ctx, {gain: 0});
+             k.connect(g).connect(ctx.destination);
+             k.start();
+             g.gain.setValueAtTime(0, 0.02);
+             g.gain.linearRampToValueAtTime(0.075, 0.028);
+             g.gain.setValueAtTime(0.075, 0.036);
+             g.gain.linearRampToValueAtTime(0, 0.044);",
+            "at(18) === 0 && at(35) > 0.07 && at(35) <= 0.076 && at(56) < 0.005",
+        );
+    }
+
+    #[test]
+    fn offline_negative_gain_inverts_the_signal() {
+        check_offline_source(
+            "const k = new ConstantSourceNode(ctx, {offset: 0.25});
+             k.connect(new GainNode(ctx, {gain: -0.5})).connect(ctx.destination);
+             k.start();",
+            "at(50) === -0.125",
+        );
+    }
+
+    #[test]
+    fn offline_buffer_assigned_after_start_captures_channel_data() {
+        check_offline_source(
+            "const src = ctx.createBufferSource();
+             src.connect(ctx.destination);
+             const b = ctx.createBuffer(1, 4800, 48000);
+             const data = b.getChannelData(0);
+             data.fill(0.25);
+             src.start();
+             src.buffer = b;
+             data.fill(0.75);",
+            "at(50) === 0.25",
         );
     }
 
