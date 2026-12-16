@@ -1199,7 +1199,8 @@ extern "C" int32_t rjs_string16(void* g, const char16_t* p, size_t len, uint64_t
         *out = JSValue::encode(jsEmptyString(vm));
         return RJS_OK;
     }
-    *out = JSValue::encode(jsString(vm, WTF::String(std::span<const char16_t> { p, len })));
+    auto text = WTF::StringImpl::create8BitIfPossible(std::span<const char16_t> { p, len });
+    *out = JSValue::encode(jsString(vm, WTF::String(WTF::move(text))));
     return RJS_OK;
 }
 

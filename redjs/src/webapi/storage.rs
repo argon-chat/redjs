@@ -78,32 +78,132 @@ use crate::{capi, glue};
 pub const DEFAULT_QUOTA_BYTES: usize = 5 * 1024 * 1024;
 
 /// A Web Storage key or value, including any unpaired UTF-16 code units.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct StorageString(Arc<[u16]>);
+#[derive(Clone, Debug, Eq)]
+pub enum StorageString {
+    Latin1(Arc<[u8]>),
+    Utf16(Arc<[u16]>),
+}
 
 impl StorageString {
-    pub fn units(&self) -> &[u16] {
-        &self.0
+    pub fn units(&self) -> std::borrow::Cow<'_, [u16]> {
+        match self {
+            Self::Latin1(s) => {
+                let mut units = vec![0; s.len()];
+                encoding_rs::mem::convert_latin1_to_utf16(s, &mut units);
+                units.into()
+            }
+            Self::Utf16(s) => s.as_ref().into(),
+        }
     }
 
     pub fn to_string_lossy(&self) -> String {
-        String::from_utf16_lossy(&self.0)
+        match self {
+            Self::Latin1(s) => encoding_rs::mem::decode_latin1(s).into_owned(),
+            Self::Utf16(s) => String::from_utf16_lossy(s),
+        }
     }
 
     fn bytes(&self) -> usize {
-        self.0.len() * 2
+        match self {
+            Self::Latin1(s) => s.len() * 2,
+            Self::Utf16(s) => s.len() * 2,
+        }
+    }
+
+    fn held(&self) -> usize {
+        match self {
+            Self::Latin1(s) => s.len(),
+            Self::Utf16(s) => s.len() * 2,
+        }
+    }
+
+    unsafe fn js(&self, g: *mut c_void) -> u64 {
+        match self {
+            Self::Latin1(s) => {
+                let mut out = UNDEF;
+                glue::rjs_string_latin1(g, s.as_ptr(), s.len(), &mut out);
+                out
+            }
+            Self::Utf16(s) => js_string16(g, s),
+        }
+    }
+}
+
+impl Default for StorageString {
+    fn default() -> Self {
+        Self::Latin1(Arc::default())
+    }
+}
+
+impl PartialEq for StorageString {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes() && self.cmp(other).is_eq()
+    }
+}
+
+impl PartialOrd for StorageString {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StorageString {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        match (self, other) {
+            (Self::Latin1(a), Self::Latin1(b)) => a.cmp(b),
+            (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
+            (Self::Latin1(a), Self::Utf16(b)) => {
+                a.iter().map(|&x| u16::from(x)).cmp(b.iter().copied())
+            }
+            (Self::Utf16(_), Self::Latin1(_)) => other.cmp(self).reverse(),
+        }
+    }
+}
+
+impl core::hash::Hash for StorageString {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.bytes());
+        match self {
+            Self::Latin1(s) => s.iter().for_each(|&x| state.write_u16(x.into())),
+            Self::Utf16(s) => s.iter().for_each(|&x| state.write_u16(x)),
+        }
+    }
+}
+
+impl From<&[u16]> for StorageString {
+    fn from(units: &[u16]) -> Self {
+        if encoding_rs::mem::is_utf16_latin1(units) {
+            let mut bytes = Arc::<[u8]>::new_uninit_slice(units.len());
+            for (dst, &unit) in Arc::get_mut(&mut bytes).unwrap().iter_mut().zip(units) {
+                dst.write(unit as u8);
+            }
+            // SAFETY: the loop initialized one byte per unit.
+            Self::Latin1(unsafe { bytes.assume_init() })
+        } else {
+            Self::Utf16(units.into())
+        }
     }
 }
 
 impl From<Vec<u16>> for StorageString {
     fn from(units: Vec<u16>) -> Self {
-        Self(units.into())
+        units.as_slice().into()
     }
 }
 
 impl From<&str> for StorageString {
     fn from(text: &str) -> Self {
-        Self(text.encode_utf16().collect())
+        if text.is_ascii() {
+            Self::Latin1(text.as_bytes().into())
+        } else if encoding_rs::mem::is_str_latin1(text) {
+            Self::Latin1(
+                encoding_rs::mem::encode_latin1_lossy(text)
+                    .into_owned()
+                    .into(),
+            )
+        } else {
+            Self::Utf16(text.encode_utf16().collect())
+        }
     }
 }
 
@@ -113,7 +213,19 @@ unsafe fn dom_string(g: *mut c_void, mut value: u64) -> Option<StorageString> {
     if glue::rjs_kind(g, value) != 5 && glue::rjs_to_string(g, value, &mut value) != 0 {
         return None;
     }
-    read_string16(g, value).map(StorageString::from)
+    let mut info = crate::ffi::RjsStr::default();
+    if glue::rjs_string_info(g, value, &mut info) != 0 {
+        return None;
+    }
+    Some(if info.len == 0 {
+        StorageString::default()
+    } else if info.is8bit != 0 {
+        StorageString::Latin1(
+            core::slice::from_raw_parts(info.ptr as *const u8, info.len as usize).into(),
+        )
+    } else {
+        core::slice::from_raw_parts(info.ptr as *const u16, info.len as usize).into()
+    })
 }
 
 /// The persistence backend behind `localStorage`.
@@ -147,12 +259,7 @@ pub trait StorageHost: Send + Sync {
     }
 
     fn store_utf16(&self, entries: &[StorageEntry]) {
-        self.store(
-            &entries
-                .iter()
-                .map(|(k, v)| (k.to_string_lossy(), v.to_string_lossy()))
-                .collect::<Vec<_>>(),
-        )
+        self.store(&utf8_snapshot(entries))
     }
 
     /// The cap `setItem` enforces, in bytes, counting each key and value as
@@ -166,6 +273,32 @@ pub trait StorageHost: Send + Sync {
     fn describe(&self) -> String {
         String::from("the host's storage backend")
     }
+}
+
+/// Project to distinct UTF-8 keys, preserving first position and last value on collisions.
+pub fn utf8_snapshot(entries: &[StorageEntry]) -> Vec<(String, String)> {
+    let mut positions = HashMap::<String, usize>::new();
+    let mut out: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        let key = key.to_string_lossy();
+        let value = value.to_string_lossy();
+        if let Some(&i) = positions.get(&key) {
+            out[i].1 = value;
+        } else {
+            positions.insert(key.clone(), out.len());
+            out.push((key, value));
+        }
+    }
+    out
+}
+
+/// Project to distinct UTF-8 keys in insertion order.
+pub fn utf8_keys(keys: &[StorageString]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    keys.iter()
+        .map(StorageString::to_string_lossy)
+        .filter(|k| seen.insert(k.clone()))
+        .collect()
 }
 
 fn widen(entries: Vec<(String, String)>) -> Vec<StorageEntry> {
@@ -299,7 +432,10 @@ impl Ordered {
             Some((_, v)) => self.usage - v.bytes() + value.bytes(),
             None => self.usage + key.bytes() + value.bytes(),
         };
-        let held = usage + (self.entries.len() + usize::from(old.is_none())) * NODE_BYTES;
+        let held = match old {
+            Some((_, v)) => self.held - v.held() + value.held(),
+            None => self.held + NODE_BYTES + key.held() + value.held(),
+        };
         if usage > quota
             || (old.is_none() && self.entries.len() >= MAX_ENTRIES)
             || writer.is_some_and(|c| !c.try_resize(held))
@@ -373,12 +509,13 @@ impl StorageArea {
     }
 
     pub fn snapshot(&self) -> Vec<(Arc<str>, Arc<str>)> {
-        self.snapshot_utf16()
-            .iter()
-            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+        utf8_snapshot(&self.snapshot_utf16())
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
             .collect()
     }
 
+    /// Return all entries in insertion order, including lone surrogates.
     pub fn snapshot_utf16(&self) -> Vec<StorageEntry> {
         let a = self.area.lock().unwrap();
         a.order
@@ -390,17 +527,16 @@ impl StorageArea {
         self.area.lock().unwrap().usage
     }
     pub fn keys(&self) -> Vec<String> {
-        self.keys_utf16()
-            .iter()
-            .map(StorageString::to_string_lossy)
-            .collect()
+        utf8_keys(&self.keys_utf16())
     }
+    /// Return every key in insertion order, including lone surrogates.
     pub fn keys_utf16(&self) -> Vec<StorageString> {
         self.area.lock().unwrap().order.values().cloned().collect()
     }
     pub fn get(&self, key: &str) -> Option<String> {
         self.get_utf16(&key.into()).map(|v| v.to_string_lossy())
     }
+    /// Look up a key by its exact UTF-16 spelling.
     pub fn get_utf16(&self, key: &StorageString) -> Option<StorageString> {
         self.area
             .lock()
@@ -430,6 +566,7 @@ impl StorageArea {
     pub fn set(&self, key: &str, value: String, quota: usize) -> Result<(), &'static str> {
         self.set_utf16(&key.into(), value.as_str().into(), quota)
     }
+    /// Store exact UTF-16 code units within the supplied byte quota.
     pub fn set_utf16(
         &self,
         key: &StorageString,
@@ -445,17 +582,18 @@ impl StorageArea {
     pub fn delete(&self, key: &str) -> Result<bool, &'static str> {
         self.delete_utf16(&key.into())
     }
+    /// Delete a key by its exact UTF-16 spelling.
     pub fn delete_utf16(&self, key: &StorageString) -> Result<bool, &'static str> {
         let mut a = self.area.lock().unwrap();
         if a.closed {
             return Err("Storage is closed");
         }
-        let Some((id, v)) = a.entries.remove(key) else {
+        let Some((key, (id, v))) = a.entries.remove_entry(key) else {
             return Ok(false);
         };
         a.order.remove(&id);
         a.usage -= key.bytes() + v.bytes();
-        a.held -= NODE_BYTES + key.bytes() + v.bytes();
+        a.held -= NODE_BYTES + key.held() + v.held();
         a.shrink();
         (self.changed)();
         Ok(true)
@@ -708,7 +846,7 @@ unsafe fn storage_key(g: *mut c_void, cf: *mut c_void) -> u64 {
         })
     };
     match found {
-        Some(k) => js_string16(g, k.units()),
+        Some(k) => k.js(g),
         None => NULL,
     }
 }
@@ -727,7 +865,7 @@ unsafe fn storage_get_item(g: *mut c_void, cf: *mut c_void) -> u64 {
         })
     };
     match found {
-        Some(v) => js_string16(g, v.units()),
+        Some(v) => v.js(g),
         None => NULL,
     }
 }
@@ -846,9 +984,11 @@ unsafe fn storage_event_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         if raw == UNDEF || raw == NULL {
             NULL
         } else {
-            match read_string(g, raw) {
-                Some(s) => js_string(g, &s),
-                None => NULL,
+            let mut value = raw;
+            if glue::rjs_kind(g, raw) == 5 || glue::rjs_to_string(g, raw, &mut value) == 0 {
+                value
+            } else {
+                NULL
             }
         }
     };
@@ -1024,7 +1164,7 @@ unsafe fn named_keys(g: *mut c_void, cf: *mut c_void) -> u64 {
     if let Some(data) = host_data::<StorageData>(g, c.storage_class, obj) {
         if let Some(b) = c.binding(data.local) {
             for (i, key) in b.area.keys_utf16().iter().enumerate() {
-                set_i(g, out, i as u32, js_string16(g, key.units()));
+                set_i(g, out, i as u32, key.js(g));
             }
             return out;
         }
@@ -1455,7 +1595,7 @@ mod jsc_tests {
             s(
                 &c,
                 r#"(() => {
-            const keys = ["\ud800", "\udc00", "\udc00\ud800", "\ud800\udc00", "\ufffd"];
+            const keys = ["\ud800", "\udc00", "\udc00\ud800", "\ud800\udc00", "\ufffd", "\0", "\ufffe", "\uffff", "\ud800\ud800\udc00", "é"];
             return [localStorage, sessionStorage].every(area => {
                 keys.forEach(k => area.setItem(k, {toString: () => k}));
                 const names = Object.keys(area);
@@ -1620,6 +1760,47 @@ mod jsc_tests {
     }
 
     #[test]
+    fn compact_strings_charge_actual_bytes_but_have_utf16_identity_and_quota() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        let k = StorageString::from("é");
+        let wide = StorageString::Utf16(Arc::from([233]));
+        assert_eq!(k, wide);
+        assert_eq!(hash.hash_one(&k), hash.hash_one(&wide));
+        let area = StorageArea::default();
+        area.set_utf16(&k, "123".into(), 8).unwrap();
+        assert_eq!(area.usage(), 8);
+        assert_eq!(area.area.lock().unwrap().held, NODE_BYTES + 4);
+        assert!(area.set_utf16(&wide, "1234".into(), 8).is_err());
+        area.set_utf16(&wide, "漢".into(), 8).unwrap();
+        assert_eq!(area.area.lock().unwrap().held, NODE_BYTES + 3);
+        assert!(area.delete_utf16(&wide).unwrap());
+        assert_eq!(area.area.lock().unwrap().held, 0);
+    }
+
+    #[test]
+    fn utf8_views_collapse_replacement_collisions() {
+        let _guard = serial();
+        let entries = vec![
+            (vec![0xd800].into(), "a".into()),
+            ("x".into(), "x".into()),
+            ("�".into(), "b".into()),
+        ];
+        MemoryHost.store_utf16(&entries);
+        assert_eq!(
+            MemoryHost.load(),
+            [("�".into(), "b".into()), ("x".into(), "x".into())]
+        );
+        let area = StorageArea::from_utf16(entries.clone(), || {}).unwrap();
+        assert_eq!(area.keys(), ["�", "x"]);
+        assert_eq!(
+            area.snapshot(),
+            [("�".into(), "b".into()), ("x".into(), "x".into())]
+        );
+        assert_eq!(area.snapshot_utf16(), entries);
+    }
+
+    #[test]
     fn storage_event_is_constructible_and_dispatchable_even_though_we_never_fire_it() {
         // The escape hatch named in the module header: an app that wants
         // same-process notification builds the event itself.
@@ -1635,6 +1816,13 @@ mod jsc_tests {
                  seen"
             ),
             "k=new|old|"
+        );
+        ok(
+            &c,
+            r#"(() => {
+            const e = new StorageEvent('storage', {key:'\ud800',oldValue:'\udc00',newValue:'\ud800\ud800\udc00'});
+            return e.key === '\ud800' && e.oldValue === '\udc00' && e.newValue === '\ud800\ud800\udc00';
+        })()"#,
         );
         ok(&c, "new StorageEvent('storage') instanceof Event");
         ok(&c, "new StorageEvent('storage').key === null");
