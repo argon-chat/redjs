@@ -1,6 +1,6 @@
 use super::super::{domexception, jobs, util::*};
 use super::registry::{Bytes, *};
-use super::{handle, registry, strings, wrap};
+use super::{advise, handle, registry, strings, wrap};
 use crate::{ffi, glue};
 use core::ffi::c_void;
 
@@ -81,6 +81,10 @@ unsafe fn format(g: *mut c_void, v: u64) -> Js<Format> {
         "jwk" => Ok(Format::Jwk),
         "spki" => Ok(Format::Spki),
         "pkcs8" => Ok(Format::Pkcs8),
+        "raw-public" => Ok(Format::RawPublic),
+        "raw-private" => Ok(Format::RawPrivate),
+        "raw-seed" => Ok(Format::RawSeed),
+        "raw-secret" => Ok(Format::RawSecret),
         _ => Err(error_value(g, 1, "Unknown key format")),
     }
 }
@@ -135,9 +139,12 @@ unsafe fn key_data(g: *mut c_void, v: u64, f: Format) -> Js<KeyData> {
         let x = prop(g, v, name)?;
         (x != UNDEF).then(|| string(g, x)).transpose()
     };
+    let secret = |name| field(name).map(|s| s.map(zeroize::Zeroizing::new));
     let alg = field("alg")?;
+    let crv = field("crv")?;
+    let d = secret("d")?;
     let ext = prop(g, v, "ext")?;
-    let k = field("k")?.map(zeroize::Zeroizing::new);
+    let k = secret("k")?;
     let ops = prop(g, v, "key_ops")?;
     let key_ops = if ops == UNDEF {
         None
@@ -149,13 +156,21 @@ unsafe fn key_data(g: *mut c_void, v: u64, f: Format) -> Js<KeyData> {
         })?;
         Some(names)
     };
+    let kty = field("kty")?;
+    let r#priv = secret("priv")?;
     Ok(KeyData::Jwk(Jwk {
         alg,
+        crv,
+        d,
         ext: (ext != UNDEF).then(|| to_bool(g, ext)),
         k,
         key_ops,
-        kty: field("kty")?,
+        kty,
+        r#priv,
+        r#pub: field("pub")?,
         usage: field("use")?,
+        x: field("x")?,
+        y: field("y")?,
     }))
 }
 
@@ -214,6 +229,17 @@ unsafe fn normalize(g: *mut c_void, v: u64, op: Op) -> Js<Params> {
                 delayed.push((name, idl, Root(g, x)));
                 continue;
             }
+            Idl::String => {
+                fields.push((name, Value::String(string(g, x)?)));
+                continue;
+            }
+            Idl::Key => {
+                let Some(k) = handle(g, x) else {
+                    return Err(error_value(g, 1, &format!("{name} must be a CryptoKey")));
+                };
+                fields.push((name, Value::Key(k)));
+                continue;
+            }
             Idl::U8 => 255,
             Idl::U16 => 65535,
             Idl::U32 => u32::MAX,
@@ -259,27 +285,41 @@ unsafe fn array_buffer(g: *mut c_void, bytes: Bytes) -> Js<u64> {
 enum Output {
     Buffer(Bytes),
     Key(KeyHandle),
+    Pair(KeyPair),
     Bool(bool),
     Jwk(Jwk),
+}
+unsafe fn key_object(g: *mut c_void, k: KeyHandle) -> Js<u64> {
+    advise(g, &k);
+    wrap(g, k).ok_or_else(|| exception(g, Error::unsupported("Unregistered key algorithm")))
 }
 unsafe fn convert(g: *mut c_void, result: Result<Output>) -> Js<u64> {
     match result.map_err(|e| exception(g, e))? {
         Output::Buffer(b) => array_buffer(g, b),
         Output::Bool(b) => Ok(enc_bool(b)),
-        Output::Key(k) => {
-            wrap(g, k).ok_or_else(|| exception(g, Error::unsupported("Unregistered key algorithm")))
+        Output::Key(k) => key_object(g, k),
+        Output::Pair(pair) => {
+            let private = key_object(g, pair.private)?;
+            let public = key_object(g, pair.public)?;
+            let v = new_object(g, UNDEF);
+            define(g, v, "privateKey", private, 0);
+            define(g, v, "publicKey", public, 0);
+            Ok(v)
         }
         Output::Jwk(j) => {
             let v = new_object(g, UNDEF);
-            if let Some(alg) = j.alg {
-                define(g, v, "alg", js_string(g, &alg), 0);
-            }
+            let text = |name, value: Option<&str>| {
+                if let Some(s) = value {
+                    define(g, v, name, js_string(g, s), 0);
+                }
+            };
+            text("alg", j.alg.as_deref());
+            text("crv", j.crv.as_deref());
+            text("d", j.d.as_deref().map(String::as_str));
             if let Some(ext) = j.ext {
                 define(g, v, "ext", enc_bool(ext), 0);
             }
-            if let Some(k) = j.k {
-                define(g, v, "k", js_string(g, &k), 0);
-            }
+            text("k", j.k.as_deref().map(String::as_str));
             if let Some(ops) = j.key_ops {
                 define(
                     g,
@@ -289,24 +329,138 @@ unsafe fn convert(g: *mut c_void, result: Result<Output>) -> Js<u64> {
                     0,
                 );
             }
-            if let Some(kty) = j.kty {
-                define(g, v, "kty", js_string(g, &kty), 0);
-            }
-            if let Some(usage) = j.usage {
-                define(g, v, "use", js_string(g, &usage), 0);
-            }
+            text("kty", j.kty.as_deref());
+            text("priv", j.r#priv.as_deref().map(String::as_str));
+            text("pub", j.r#pub.as_deref());
+            text("use", j.usage.as_deref());
+            text("x", j.x.as_deref());
+            text("y", j.y.as_deref());
             Ok(v)
         }
     }
 }
 
-fn produced(p: &Params, opts: Options, key: KeyHandle) -> Result<Output> {
-    if !std::ptr::eq(p.algorithm, key.algorithm) || key.options != opts {
-        return Err(Error::operation(
-            "The algorithm returned a key with unexpected properties",
-        ));
+fn unexpected() -> Error {
+    Error::operation("The algorithm returned a key with unexpected properties")
+}
+
+fn same_curve(p: &Params, params: &KeyParams) -> bool {
+    p.string("namedCurve")
+        .is_none_or(|c| params.named_curve == Some(c))
+}
+
+fn produced(p: &Params, opts: Options, key: KeyHandle, kind: KeyKind) -> Result<Output> {
+    if !std::ptr::eq(p.algorithm, key.algorithm)
+        || key.options != opts
+        || key.kind != kind
+        || !same_curve(p, &key.params)
+    {
+        return Err(unexpected());
     }
     Ok(Output::Key(key))
+}
+
+fn imported(p: &Params, f: Format, data: &KeyData) -> KeyKind {
+    let pair = p.algorithm.generate_pair.is_some();
+    match (f, data) {
+        (Format::Spki | Format::RawPublic, _) => KeyKind::Public,
+        (Format::Pkcs8 | Format::RawPrivate | Format::RawSeed, _) => KeyKind::Private,
+        (Format::RawSecret, _) => KeyKind::Secret,
+        (Format::Jwk, KeyData::Jwk(j)) if pair && (j.d.is_some() || j.r#priv.is_some()) => {
+            KeyKind::Private
+        }
+        _ if pair => KeyKind::Public,
+        _ => KeyKind::Secret,
+    }
+}
+
+fn import(p: &Params, f: Format, data: KeyData, opts: Options) -> Result<Output> {
+    let kind = imported(p, f, &data);
+    produced(
+        p,
+        opts,
+        p.algorithm.import.unwrap()(p, f, data, opts)?,
+        kind,
+    )
+}
+
+fn produced_pair(p: &Params, opts: Options, pair: KeyPair) -> Result<Output> {
+    let (public, private) = (&pair.public, &pair.private);
+    if !std::ptr::eq(p.algorithm, public.algorithm)
+        || !std::ptr::eq(p.algorithm, private.algorithm)
+        || public.kind != KeyKind::Public
+        || private.kind != KeyKind::Private
+        || public.params != private.params
+        || !same_curve(p, &public.params)
+        || misplaced(public)
+        || misplaced(private)
+        || !public.options.extractable
+        || private.options.extractable != opts.extractable
+        || public
+            .options
+            .usages
+            .names()
+            .any(|n| !opts.usages.contains(n))
+        || private
+            .options
+            .usages
+            .names()
+            .any(|n| !opts.usages.contains(n))
+        || opts
+            .usages
+            .names()
+            .any(|n| !public.options.usages.contains(n) && !private.options.usages.contains(n))
+    {
+        return Err(unexpected());
+    }
+    Ok(Output::Pair(pair))
+}
+
+fn misplaced(k: &KeyHandle) -> bool {
+    k.options.usages.names().any(|n| usable(k, n).is_err())
+}
+
+fn usable(k: &KeyHandle, method: &str) -> Result<()> {
+    let wrong = match method {
+        "sign" | "decrypt" | "unwrapKey" | "deriveBits" | "deriveKey" => KeyKind::Public,
+        _ => KeyKind::Private,
+    };
+    if k.kind == wrong {
+        return Err(Error::access(format!(
+            "A {} key cannot be used for {method}",
+            wrong.name()
+        )));
+    }
+    Ok(())
+}
+
+fn check(k: &KeyHandle, p: &Params, method: &str) -> Result<()> {
+    k.check(p, method)?;
+    usable(k, method)
+}
+
+fn cost(k: &KeyHandle, len: usize) -> Lane {
+    if k.kind == KeyKind::Secret {
+        lane(len)
+    } else {
+        Lane::Regular
+    }
+}
+
+fn wrap_lane(k: &KeyHandle, dedicated: bool, len: usize) -> Lane {
+    if dedicated && k.kind == KeyKind::Secret {
+        Lane::Inline
+    } else {
+        cost(k, len)
+    }
+}
+
+fn import_lane(p: &Params, lane: Lane) -> Lane {
+    if p.algorithm.generate_pair.is_some() {
+        Lane::Regular
+    } else {
+        lane
+    }
 }
 
 type Work = Box<dyn FnOnce() -> Result<Output> + Send>;
@@ -325,7 +479,11 @@ fn lane(len: usize) -> Lane {
 
 unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Work)> {
     let arg = |i| cf_arg(cf, i);
-    let get_key = |i| handle(g, arg(i)).ok_or_else(|| error_value(g, 1, "Expected a CryptoKey"));
+    let get_key = |i| -> Js<KeyHandle> {
+        let k = handle(g, arg(i)).ok_or_else(|| error_value(g, 1, "Expected a CryptoKey"))?;
+        advise(g, &k);
+        Ok(k)
+    };
     let err = |e| exception(g, e);
     let source = |i, name: &str| {
         if hold_bytes(g, arg(i)).is_some_and(|b| !b.shared) {
@@ -357,18 +515,23 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let p = normalize(g, arg(2), Op::Import)?;
             let data = key_data(g, arg(1), f)?;
             Ok((
-                Lane::Inline,
-                Box::new(move || {
-                    produced(&p, opts, p.algorithm.import.unwrap()(&p, f, data, opts)?)
-                }),
+                import_lane(&p, Lane::Inline),
+                Box::new(move || import(&p, f, data, opts)),
             ))
         }
         "generateKey" => {
             let opts = options(g, cf, 1)?;
             let p = normalize(g, arg(0), Op::Generate)?;
+            if let Some(generate) = p.algorithm.generate {
+                return Ok((
+                    Lane::Inline,
+                    Box::new(move || produced(&p, opts, generate(&p, opts)?, KeyKind::Secret)),
+                ));
+            }
+            let generate = p.algorithm.generate_pair.unwrap();
             Ok((
-                Lane::Inline,
-                Box::new(move || produced(&p, opts, p.algorithm.generate.unwrap()(&p, opts)?)),
+                Lane::Regular,
+                Box::new(move || produced_pair(&p, opts, generate(&p, opts)?)),
             ))
         }
         "exportKey" => {
@@ -392,7 +555,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let encrypt = method == "encrypt";
             let p = normalize(g, arg(0), if encrypt { Op::Encrypt } else { Op::Decrypt })?;
             let data = copy(g, input, "data")?;
-            k.check(&p, method).map_err(err)?;
+            check(&k, &p, method).map_err(err)?;
             let op = if encrypt {
                 p.algorithm.encrypt
             } else {
@@ -400,7 +563,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             }
             .unwrap();
             Ok((
-                lane(data.len()),
+                cost(&k, data.len()),
                 Box::new(move || op(&p, &k, &data).map(Output::Buffer)),
             ))
         }
@@ -411,18 +574,21 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let k = get_key(2)?;
             let p =
                 normalize(g, arg(3), Op::Wrap).or_else(|_| normalize(g, arg(3), Op::Encrypt))?;
-            k.check(&p, method).map_err(err)?;
+            check(&k, &p, method).map_err(err)?;
             let export = exporter(&key).map_err(err)?;
             let op = p.algorithm.wrap.or(p.algorithm.encrypt).unwrap();
-            let bytes = super::jwk::encode(export(&key, f).map_err(err)?).map_err(err)?;
-            let queue = if p.algorithm.wrap.is_some() {
-                Lane::Inline
+            let queue = if key.kind == KeyKind::Secret {
+                let len = key.params.length.unwrap_or(0) as usize / 4;
+                wrap_lane(&k, p.algorithm.wrap.is_some(), len)
             } else {
-                lane(bytes.len())
+                Lane::Regular
             };
             Ok((
                 queue,
-                Box::new(move || op(&p, &k, &bytes).map(Output::Buffer)),
+                Box::new(move || {
+                    let bytes = super::jwk::encode(export(&key, f)?)?;
+                    op(&p, &k, &bytes).map(Output::Buffer)
+                }),
             ))
         }
         #[cfg(feature = "webcrypto")]
@@ -435,22 +601,14 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
                 normalize(g, arg(3), Op::Unwrap).or_else(|_| normalize(g, arg(3), Op::Decrypt))?;
             let target = normalize(g, arg(4), Op::Import)?;
             let data = copy(g, input, "wrappedKey")?;
-            k.check(&p, method).map_err(err)?;
+            check(&k, &p, method).map_err(err)?;
             let op = p.algorithm.unwrap.or(p.algorithm.decrypt).unwrap();
-            let queue = if p.algorithm.unwrap.is_some() {
-                Lane::Inline
-            } else {
-                lane(data.len())
-            };
+            let queue = wrap_lane(&k, p.algorithm.unwrap.is_some(), data.len());
             Ok((
-                queue,
+                import_lane(&target, queue),
                 Box::new(move || {
                     let decoded = super::jwk::decode(f, op(&p, &k, &data)?)?;
-                    produced(
-                        &target,
-                        opts,
-                        target.algorithm.import.unwrap()(&target, f, decoded, opts)?,
-                    )
+                    import(&target, f, decoded, opts)
                 }),
             ))
         }
@@ -462,9 +620,9 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let p = normalize(g, arg(0), if verify { Op::Verify } else { Op::Sign })?;
             let sig = sig.map(|v| copy(g, v, "signature")).transpose()?;
             let data = copy(g, input, "data")?;
-            k.check(&p, method).map_err(err)?;
+            check(&k, &p, method).map_err(err)?;
             Ok((
-                lane(data.len() + sig.as_ref().map_or(0, |s| s.len())),
+                cost(&k, data.len() + sig.as_ref().map_or(0, |s| s.len())),
                 Box::new(move || match sig {
                     Some(sig) => p.algorithm.verify.unwrap()(&p, &k, &sig, &data).map(Output::Bool),
                     None => p.algorithm.sign.unwrap()(&p, &k, &data).map(Output::Buffer),
@@ -491,24 +649,29 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             } else {
                 None
             };
-            k.check(&p, method).map_err(err)?;
+            check(&k, &p, method).map_err(err)?;
+            for (_, value) in &p.fields {
+                if let Value::Key(peer) = value {
+                    if peer.kind != KeyKind::Public || !std::ptr::eq(peer.algorithm, p.algorithm) {
+                        return Err(err(Error::access(
+                            "The peer key must be a public key of the same algorithm",
+                        )));
+                    }
+                }
+            }
             let lane = if p.algorithm.name == "PBKDF2" {
                 Lane::Pbkdf2
             } else {
-                Lane::Inline
+                cost(&k, 0)
             };
             Ok((
                 lane,
                 Box::new(move || {
                     let derive = p.algorithm.derive_bits.unwrap();
-                    if let Some((import, length, opts)) = target {
+                    if let Some((target, length, opts)) = target {
                         let bits = length.algorithm.key_length.unwrap()(&length)?;
                         let data = KeyData::Raw(derive(&p, &k, bits)?);
-                        produced(
-                            &import,
-                            opts,
-                            import.algorithm.import.unwrap()(&import, Format::Raw, data, opts)?,
-                        )
+                        import(&target, Format::RawSecret, data, opts)
                     } else {
                         derive(&p, &k, length).map(Output::Buffer)
                     }

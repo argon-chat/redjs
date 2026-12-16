@@ -163,6 +163,7 @@ pub(super) mod symmetric {
             KeyParams {
                 hash: Some(hash),
                 length: Some(length),
+                ..KeyParams::default()
             },
         )
     }
@@ -183,7 +184,7 @@ pub(super) mod symmetric {
         hash: Option<&str>,
     ) -> Result<Bytes> {
         let jwk = match (format, data) {
-            (Format::Raw, KeyData::Raw(b)) => return Ok(b),
+            (Format::Raw | Format::RawSecret, KeyData::Raw(b)) => return Ok(b),
             (Format::Jwk, KeyData::Jwk(j)) => j,
             _ => return Err(Error::unsupported("Unsupported key format")),
         };
@@ -225,14 +226,14 @@ pub(super) mod symmetric {
     pub(in crate::webapi::crypto) fn export(key: &KeyHandle, format: Format) -> Result<KeyData> {
         let b = key.material::<Bytes>()?;
         match format {
-            Format::Raw => Ok(KeyData::Raw(b.clone())),
+            Format::Raw | Format::RawSecret => Ok(KeyData::Raw(b.clone())),
             Format::Jwk => Ok(KeyData::Jwk(Jwk {
                 kty: Some("oct".into()),
                 k: Some(Zeroizing::new(Base64UrlUnpadded::encode_string(b))),
                 alg: Some(alg(key.algorithm.name, key.params.hash, b.len() * 8)),
                 key_ops: Some(key.options.usages.names().map(str::to_owned).collect()),
                 ext: Some(key.options.extractable),
-                usage: None,
+                ..Jwk::default()
             })),
             _ => Err(Error::unsupported("Unsupported key format")),
         }
@@ -258,6 +259,7 @@ pub(super) mod symmetric {
             KeyParams {
                 hash: Some(hash),
                 length: Some(n),
+                ..KeyParams::default()
             },
             b,
         )
@@ -269,7 +271,7 @@ pub(super) mod symmetric {
         data: KeyData,
         options: Options,
     ) -> Result<KeyHandle> {
-        let (Format::Raw, KeyData::Raw(b)) = (format, data) else {
+        let (Format::Raw | Format::RawSecret, KeyData::Raw(b)) = (format, data) else {
             return Err(Error::unsupported("Derivation requires a raw key"));
         };
         options.usages.only(&["deriveBits", "deriveKey"])?;

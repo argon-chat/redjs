@@ -93,6 +93,7 @@ fn generate(p: &Params, opts: Options) -> Result<KeyHandle> {
         KeyParams {
             hash: None,
             length: length(p)?,
+            ..KeyParams::default()
         },
     )
 }
@@ -108,6 +109,7 @@ fn import(p: &Params, format: Format, data: KeyData, opts: Options) -> Result<Ke
         KeyParams {
             hash: None,
             length: Some(b.len() as u32 * 8),
+            ..KeyParams::default()
         },
         b,
     )

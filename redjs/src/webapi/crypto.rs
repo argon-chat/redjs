@@ -75,6 +75,9 @@ pub(super) unsafe fn wrap(g: *mut c_void, key: KeyHandle) -> Option<u64> {
     if let Some(length) = key.params.length {
         define(g, algorithm, "length", enc_f64(length as f64), 0);
     }
+    if let Some(curve) = key.params.named_curve {
+        define(g, algorithm, "namedCurve", js_string(g, curve), 0);
+    }
     freeze_value(g, algorithm);
     let usages = strings(g, key.options.usages.names());
     freeze_value(g, usages);
@@ -184,6 +187,43 @@ pub(super) unsafe fn new_uuid(g: *mut c_void) -> u64 {
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
     );
     js_string(g, &s)
+}
+
+/// Where an algorithm's key advisory goes; called on the JS thread of the context that met the key.
+pub type AdvisorySink = unsafe fn(*mut c_void, &str);
+
+fn advised() -> &'static std::sync::Mutex<(Option<AdvisorySink>, Vec<&'static str>)> {
+    static A: OnceLock<std::sync::Mutex<(Option<AdvisorySink>, Vec<&'static str>)>> =
+        OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+/// Routes key advisories to the embedder's log instead of stderr.
+pub fn set_advisory_sink(sink: AdvisorySink) {
+    advised().lock().unwrap().0 = Some(sink);
+}
+
+/// Every key advisory said so far, in order.
+pub fn advisories() -> Vec<&'static str> {
+    advised().lock().unwrap().1.clone()
+}
+
+pub(super) unsafe fn advise(g: *mut c_void, key: &KeyHandle) {
+    let Some(msg) = key.algorithm.advisory.and_then(|a| a(&key.params)) else {
+        return;
+    };
+    let sink = {
+        let mut a = advised().lock().unwrap();
+        if a.1.contains(&msg) {
+            return;
+        }
+        a.1.push(msg);
+        a.0
+    };
+    match sink {
+        Some(sink) => sink(g, msg),
+        None => eprintln!("[redjs] {msg}"),
+    }
 }
 
 pub unsafe fn install(g: *mut c_void) {
