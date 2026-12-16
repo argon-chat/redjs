@@ -364,6 +364,8 @@ pub type EncapsulateFn = fn(&Params, &KeyHandle) -> Result<Encapsulated>;
 pub type DeriveFn = fn(&Params, &KeyHandle, Option<u32>) -> Result<Bytes>;
 pub type KeyLengthFn = fn(&Params) -> Result<Option<u32>>;
 pub type DigestFn = fn(&Params, &[u8]) -> Result<Bytes>;
+/// The advisory for keys with these parameters, said once per process.
+pub type AdvisoryFn = fn(&KeyParams) -> Option<&'static str>;
 
 pub struct Algorithm {
     pub name: &'static str,
@@ -383,6 +385,7 @@ pub struct Algorithm {
     pub unwrap: Option<CipherFn>,
     pub encapsulate: Option<EncapsulateFn>,
     pub decapsulate: Option<CipherFn>,
+    pub advisory: Option<AdvisoryFn>,
 }
 
 impl Algorithm {
@@ -405,6 +408,7 @@ impl Algorithm {
             unwrap: None,
             encapsulate: None,
             decapsulate: None,
+            advisory: None,
         }
     }
     pub fn supports(&self, op: Op) -> bool {
