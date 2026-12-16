@@ -85,14 +85,13 @@ unicode-bidi = { version = "0.3.18", optional = true }
 # Audio: the native Web Audio implementation (webapi/audio.rs) maps the
 # WebAudio node graph onto Firewheel's; symphonium (the same decoder firewheel
 # uses) backs decodeAudioData. wav/flac/mp3/ogg-vorbis = the base formats.
-# `stream_nodes` = StreamWriterNode, the producer end of `RedStreamSourceNode`
-# (webapi/pcm.rs) — how a native decoder pushes PCM into a running graph.
-firewheel = { version = "0.10", features = [
+firewheel = { version = "0.15", features = [
     "spatial_basic_node",
     "svf_node",
-    "stream_nodes",
 ], optional = true }
-symphonium = { version = "0.7", default-features = false, features = ["resampler", "wav", "pcm", "flac", "mp3", "ogg", "vorbis"], optional = true }
+fixed-resample = { version = "0.13", optional = true }
+audioadapter-buffers = { version = "5.1", optional = true }
+symphonium = { version = "0.13", default-features = false, features = ["resampler", "wav", "pcm", "flac", "mp3", "ogg", "vorbis"], optional = true }
 # gzip / zlib / raw-deflate for CompressionStream and DecompressionStream
 # (webapi/compression.rs). `rust_backend` = miniz_oxide: pure Rust, no C toolchain,
 # no zlib link, and it is the dependency that lets those two classes be a REAL
@@ -173,7 +172,7 @@ webcrypto = ["dep:base64ct", "dep:subtle", "dep:hmac", "dep:pbkdf2", "dep:hkdf",
 # zero-copy ArrayBuffer transfer.
 workers = []
 # Web Audio (AudioContext & co) + navigator.mediaDevices over the Firewheel graph.
-audio = ["dep:firewheel", "dep:symphonium"]
+audio = ["dep:firewheel", "dep:fixed-resample", "dep:audioadapter-buffers", "dep:symphonium"]
 # decodeAudioData beyond the base formats: AAC-LC + the MP4/M4A, CAF, MKV and
 # AIFF containers, ALAC and ADPCM. OFF by default because it is ~10 extra
 # symphonia crates that an app shipping its own .ogg/.wav assets never touches;

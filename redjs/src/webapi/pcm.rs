@@ -76,10 +76,160 @@
 //! read-and-clear) so a caller can log or adapt instead of guessing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use firewheel::nodes::stream::writer::PushStatus;
-pub use firewheel::nodes::stream::writer::StreamWriterState;
+use audioadapter_buffers::direct::SequentialSliceOfSlices;
+use firewheel::channel_config::{ChannelConfig, ChannelCount};
+use firewheel::node::{
+    AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
+    NodeError, ProcBuffers, ProcExtra, ProcInfo, ProcStreamCtx, ProcessStatus,
+};
+use fixed_resample::{
+    PushStatus, ReadStatus, ResamplingChannelConfig, ResamplingCons, ResamplingProd,
+};
+
+#[derive(Default)]
+struct Status {
+    underflow: AtomicBool,
+    overflow: AtomicBool,
+    closed: AtomicBool,
+}
+
+pub(crate) struct StreamWriterState {
+    prod: ResamplingProd<f32>,
+    status: Arc<Status>,
+}
+
+impl StreamWriterState {
+    fn is_ready(&self) -> bool {
+        !self.status.closed.load(Ordering::Acquire) && self.prod.output_stream_ready()
+    }
+}
+
+pub(crate) struct PcmNode {
+    channels: ChannelCount,
+    processor: std::cell::Cell<Option<PcmProcessor>>,
+}
+
+fn resampler(cfg: PcmStreamConfig, rate: u32) -> (ResamplingProd<f32>, ResamplingCons<f32>) {
+    fixed_resample::resampling_channel(
+        cfg.channels as usize,
+        cfg.sample_rate,
+        rate,
+        true,
+        ResamplingChannelConfig {
+            latency_seconds: cfg.latency_seconds,
+            capacity_seconds: cfg.capacity_seconds,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn channel(cfg: PcmStreamConfig, rate: u32) -> (PcmNode, Arc<Mutex<StreamWriterState>>) {
+    let (prod, cons) = resampler(cfg, rate);
+    let status = Arc::new(Status::default());
+    let writer = Arc::new(Mutex::new(StreamWriterState {
+        prod,
+        status: status.clone(),
+    }));
+    let processor = PcmProcessor {
+        cons,
+        status,
+        cfg,
+        writer: writer.clone(),
+    };
+    (
+        PcmNode {
+            channels: ChannelCount::new(cfg.channels).unwrap(),
+            processor: std::cell::Cell::new(Some(processor)),
+        },
+        writer,
+    )
+}
+
+impl AudioNode for PcmNode {
+    type Configuration = EmptyConfig;
+
+    fn info(&self, _: &EmptyConfig) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
+            .debug_name("webaudio_pcm")
+            .channel_config(ChannelConfig {
+                num_inputs: ChannelCount::ZERO,
+                num_outputs: self.channels,
+            }))
+    }
+
+    fn construct_processor(
+        &self,
+        _: &EmptyConfig,
+        context: ConstructProcessorContext,
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
+        let mut processor = self
+            .processor
+            .take()
+            .ok_or_else(|| std::io::Error::other("PCM channel is already in use"))?;
+        processor.set_output_rate(context.stream_info.sample_rate.get());
+        Ok(processor)
+    }
+}
+
+struct PcmProcessor {
+    cons: ResamplingCons<f32>,
+    status: Arc<Status>,
+    cfg: PcmStreamConfig,
+    writer: Arc<Mutex<StreamWriterState>>,
+}
+
+impl PcmProcessor {
+    fn set_output_rate(&mut self, rate: u32) {
+        if self.cons.out_sample_rate() != f64::from(rate) {
+            let (prod, cons) = resampler(self.cfg, rate);
+            // Existing sinks share this writer across device switches.
+            self.writer.lock().unwrap().prod = prod;
+            self.cons = cons;
+        }
+    }
+}
+
+impl AudioNodeProcessor for PcmProcessor {
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        _: &mut ProcExtra,
+    ) -> ProcessStatus {
+        let mut channels: [&mut [f32]; 16] = std::array::from_fn(|_| &mut [][..]);
+        for (dst, src) in channels.iter_mut().zip(buffers.outputs.iter_mut()) {
+            *dst = src;
+        }
+        let mut out = SequentialSliceOfSlices::new_mut(
+            &mut channels[..self.cons.num_channels()],
+            self.cons.num_channels(),
+            info.frames,
+        )
+        .unwrap();
+        match self.cons.read(&mut out, None, None, false) {
+            ReadStatus::UnderflowOccurred { .. } => {
+                self.status.underflow.store(true, Ordering::Relaxed)
+            }
+            ReadStatus::OverflowCorrected { .. } => {
+                self.status.overflow.store(true, Ordering::Relaxed)
+            }
+            ReadStatus::InputNotReady => return ProcessStatus::ClearAllOutputs,
+            ReadStatus::Ok => {}
+        }
+        buffers.check_for_silence_on_outputs(0.0)
+    }
+
+    fn new_stream(&mut self, info: &firewheel::StreamInfo, _: &mut ProcStreamCtx) {
+        self.set_output_rate(info.sample_rate.get());
+    }
+
+    fn stream_stopped(&mut self, _: &mut ProcStreamCtx) {
+        self.cons.set_output_stream_ready(false);
+    }
+}
 
 /// What a push did. A flattened `fixed_resample::PushStatus` so callers do not
 /// need that crate in their dependency graph.
@@ -155,19 +305,21 @@ fn sinks() -> &'static Mutex<HashMap<u64, Entry>> {
 
 /// Publish a started `StreamWriterState` under `id`. Called by `audio.rs` on
 /// the JS thread when the node is created.
-pub(crate) fn register(id: u64, state: StreamWriterState, cfg: PcmStreamConfig) {
-    sinks().lock().unwrap().insert(
-        id,
-        Entry {
-            state: Arc::new(Mutex::new(state)),
-            cfg,
-        },
-    );
+pub(crate) fn register(id: u64, state: Arc<Mutex<StreamWriterState>>, cfg: PcmStreamConfig) {
+    sinks().lock().unwrap().insert(id, Entry { state, cfg });
 }
 
 /// Drop the producer half. Later pushes return `NotReady`.
 pub(crate) fn unregister(id: u64) {
-    sinks().lock().unwrap().remove(&id);
+    if let Some(entry) = sinks().lock().unwrap().remove(&id) {
+        entry
+            .state
+            .lock()
+            .unwrap()
+            .status
+            .closed
+            .store(true, Ordering::Release);
+    }
 }
 
 /// A push handle for one streaming-PCM node.
@@ -230,7 +382,10 @@ impl PcmSink {
         }
         let usable = data.len() - (data.len() % ch);
         let mut st = self.state.lock().unwrap();
-        match st.push_interleaved(&data[..usable]) {
+        if !st.is_ready() {
+            return PushOutcome::NotReady;
+        }
+        match st.prod.push_interleaved(&data[..usable]) {
             PushStatus::Ok => PushOutcome::Ok,
             PushStatus::OutputNotReady => PushOutcome::NotReady,
             PushStatus::OverflowOccurred { num_frames_pushed } => PushOutcome::Overflow {
@@ -247,23 +402,39 @@ impl PcmSink {
     /// Frames that can be pushed right now without overflowing. `0` when the
     /// graph is not consuming.
     pub fn available_frames(&self) -> usize {
-        self.state.lock().unwrap().available_frames()
+        let mut st = self.state.lock().unwrap();
+        if st.is_ready() {
+            st.prod.available_frames()
+        } else {
+            0
+        }
     }
 
     /// Seconds of audio currently buffered ahead of the device, or `None` when
     /// there is no active stream.
     pub fn occupied_seconds(&self) -> Option<f64> {
-        self.state.lock().unwrap().occupied_seconds()
+        let st = self.state.lock().unwrap();
+        (!st.status.closed.load(Ordering::Acquire)).then(|| st.prod.occupied_seconds())
     }
 
     /// Read-and-clear: did the device run dry since the last check?
     pub fn underflowed(&self) -> bool {
-        self.state.lock().unwrap().underflow_occurred()
+        self.state
+            .lock()
+            .unwrap()
+            .status
+            .underflow
+            .swap(false, Ordering::Relaxed)
     }
 
     /// Read-and-clear: did the producer outrun the device since the last check?
     pub fn overflowed(&self) -> bool {
-        self.state.lock().unwrap().overflow_occurred()
+        self.state
+            .lock()
+            .unwrap()
+            .status
+            .overflow
+            .swap(false, Ordering::Relaxed)
     }
 
     /// Is the graph actually pulling from this node?
@@ -301,6 +472,29 @@ mod tests {
         assert!(c.sample_rate <= 384_000);
         assert!(c.channels <= 16);
         assert!(c.capacity_seconds >= c.latency_seconds * 2.0);
+    }
+
+    #[test]
+    fn an_existing_sink_follows_the_output_rate_across_device_switches() {
+        let cfg = PcmStreamConfig::default();
+        let (node, writer) = channel(cfg, 48_000);
+        let mut processor = node.processor.take().unwrap();
+        let id = u64::MAX - 1;
+        register(id, writer, cfg);
+        let sink = sink(id).unwrap();
+        for rate in [48_000, 44_100, 48_000] {
+            processor.set_output_rate(rate);
+            assert_eq!(processor.cons.out_sample_rate(), f64::from(rate));
+            assert_eq!(sink.sample_rate(), 48_000);
+            assert!(!sink.is_ready());
+            processor.cons.set_output_stream_ready(true);
+            assert_eq!(sink.push_interleaved(&[0.5; 128]), PushOutcome::Ok);
+            processor.cons.set_output_stream_ready(false);
+        }
+        unregister(id);
+        processor.set_output_rate(44_100);
+        processor.cons.set_output_stream_ready(true);
+        assert_eq!(sink.push_interleaved(&[0.5; 128]), PushOutcome::NotReady);
     }
 
     #[test]

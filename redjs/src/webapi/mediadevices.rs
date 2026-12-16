@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use firewheel::cpal::cpal::DeviceId;
-use firewheel::cpal::CpalEnumerator;
+use firewheel::cpal::default_host_enumerator;
 
 use super::events;
 use super::util::*;
@@ -154,8 +154,7 @@ pub struct AudioDevice {
 
 /// The system's audio capture endpoints, as CPAL lists them.
 pub fn input_devices() -> Vec<AudioDevice> {
-    CpalEnumerator
-        .default_host()
+    default_host_enumerator()
         .input_devices()
         .into_iter()
         .map(|d| AudioDevice {
@@ -183,8 +182,7 @@ fn fake_inputs() -> Vec<AudioDevice> {
 /// Does not include the synthetic `"default"` entry — that is added by the JS
 /// surface only. Callers resolving a sink id want the real endpoints.
 pub fn output_devices() -> Vec<AudioDevice> {
-    let enumerator = CpalEnumerator;
-    let host = enumerator.default_host();
+    let host = default_host_enumerator();
     host.output_devices()
         .into_iter()
         .map(|d| AudioDevice {

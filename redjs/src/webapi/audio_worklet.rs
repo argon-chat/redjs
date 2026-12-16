@@ -171,24 +171,27 @@ pub struct NativeNode {
 impl AudioNode for NativeNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name(self.kind.name())
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        NativeProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(NativeProcessor {
             shared: ArcGc::clone(&self.shared),
             dsp: NativeDsp::new(self.kind, cx.stream_info.sample_rate.get()),
-        }
+        })
     }
 }
 
@@ -202,7 +205,6 @@ impl AudioNodeProcessor for NativeProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         self.dsp.render(
@@ -589,28 +591,31 @@ pub(crate) struct CustomNode {
 impl AudioNode for CustomNode {
     type Configuration = firewheel::node::EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_native_processor")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
         let sample_rate = cx.stream_info.sample_rate.get();
-        CustomProcessor {
+        Ok(CustomProcessor {
             shared: ArcGc::clone(&self.shared),
             processor: (self.spec.create)(sample_rate),
             params: [0.0; MAX_PROCESSOR_PARAMS],
             count: self.spec.params.len(),
             sample_rate,
-        }
+        })
     }
 }
 
@@ -627,7 +632,6 @@ impl AudioNodeProcessor for CustomProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut firewheel::event::ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         let n = info.frames;

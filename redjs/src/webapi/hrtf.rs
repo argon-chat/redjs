@@ -390,30 +390,33 @@ pub struct WebPannerConfig {
 impl AudioNode for WebPannerNode {
     type Configuration = WebPannerConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_panner")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::new(2).unwrap(),
                 num_outputs: ChannelCount::new(2).unwrap(),
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
         let mut dsp = PannerDsp::new(config.db.clone(), cx.stream_info.sample_rate.get() as f32);
         if self.hrtf {
             dsp.set_direction(self.azimuth, self.elevation);
         }
-        WebPannerProcessor {
+        Ok(WebPannerProcessor {
             params: *self,
             dsp,
             route: PannerRoute::default(),
             silence: vec![0.0; cx.stream_info.max_block_frames.get() as usize],
-        }
+        })
     }
 }
 
@@ -434,13 +437,7 @@ struct WebPannerProcessor {
 }
 
 impl AudioNodeProcessor for WebPannerProcessor {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        _extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, _: &ProcInfo, events: &mut ProcEvents, _: &mut ProcExtra) {
         let before = self.params;
         for mut event in events.drain() {
             if event.downcast_swap(&mut self.route) {
@@ -458,7 +455,14 @@ impl AudioNodeProcessor for WebPannerProcessor {
             self.dsp
                 .set_direction(self.params.azimuth, self.params.elevation);
         }
+    }
 
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         // Treat the input as stereo only when the right channel carries its
         // own signal; a silent right channel means a mono routing (dual-mono
         // keeps the browser's mono pan law and loudness).

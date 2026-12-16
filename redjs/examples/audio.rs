@@ -11,10 +11,9 @@
 //! Run: `cargo run --release --example audio` — you should hear two beeps.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 
 use firewheel::{
-    collector::ArcGc,
+    cpal::CpalStream,
     nodes::{sampler::SamplerNode, volume::VolumeNode},
     sample_resource::{SampleResource, SampleResourceInfo},
     FirewheelContext,
@@ -38,47 +37,52 @@ impl SampleResourceInfo for Sine {
 }
 
 impl SampleResource for Sine {
-    fn fill_buffers(&self, buffers: &mut [&mut [f32]], range: std::ops::Range<usize>, start: u64) {
+    fn fill_buffers(
+        &self,
+        buffers: &mut [&mut [f32]],
+        range: std::ops::Range<usize>,
+        start: u64,
+    ) -> usize {
+        let s = (start as usize).min(self.data.len());
+        let n = range.len().min(self.data.len() - s);
         for out in buffers.iter_mut() {
             let out = &mut out[range.clone()];
-            let s = (start as usize).min(self.data.len());
-            let n = out.len().min(self.data.len() - s);
             out[..n].copy_from_slice(&self.data[s..s + n]);
             out[n..].fill(0.0);
         }
+        n
     }
 }
 
 fn stage1() {
     println!("[stage1] pure firewheel…");
     let mut fw = FirewheelContext::new(firewheel::FirewheelConfig::default());
-    let master = fw.add_node(VolumeNode::default(), None);
+    let master = fw.add_node(VolumeNode::default(), None).expect("master");
     let out = fw.graph_out_node_id();
     fw.connect(master, out, &[(0, 0), (1, 1)], true)
         .expect("master->out");
 
-    match fw.start_stream(firewheel::cpal::CpalConfig::default()) {
-        Ok(()) => println!(
-            "[stage1] stream started, rate={:?}",
-            fw.stream_info().map(|i| i.sample_rate.get())
-        ),
+    let stream = match CpalStream::new(&mut fw, Default::default()) {
+        Ok(stream) => stream,
         Err(e) => {
             println!("[stage1] STREAM FAILED: {e:?}");
             return;
         }
-    }
-
-    let rate = fw.stream_info().unwrap().sample_rate.get();
+    };
+    let rate = stream.info().sample_rate.get();
+    println!("[stage1] stream started, rate={rate}");
     let sine: Vec<f32> = (0..rate as usize)
         .map(|i| (i as f32 * 440.0 * core::f32::consts::TAU / rate as f32).sin() * 0.3)
         .collect();
 
     let mut sampler = SamplerNode::default();
-    sampler.set_sample(ArcGc::new_unsized(|| {
-        Arc::new(Sine { data: sine, rate }) as Arc<dyn SampleResource>
-    }));
+    let node = fw.add_node(sampler.clone(), None).expect("sampler");
+    fw.queue_event_for(
+        node,
+        SamplerNode::set_sample_event(Sine { data: sine, rate }),
+    );
     sampler.start_or_restart();
-    let node = fw.add_node(sampler.clone(), None);
+    fw.queue_event_for(node, sampler.sync_play_event());
     fw.connect(node, master, &[(0, 0), (1, 1)], true)
         .expect("sampler->master");
 
@@ -87,76 +91,15 @@ fn stage1() {
         if i % 5 == 0 {
             let st = fw.node_state::<firewheel::nodes::sampler::SamplerState>(node);
             println!(
-                "[stage1] t={:.2}s playing={:?} clock={:.3}",
+                "[stage1] t={:.2}s playing={:?}",
                 i as f64 * 0.05,
-                st.map(|s| s.playing()),
-                fw.audio_clock().seconds.0
+                st.map(|s| s.currently_playing())
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    fw.stop_stream();
+    drop(stream);
     println!("[stage1] done — did you hear beep #1?");
-}
-
-/// DELIBERATE BUG REPRO (firewheel 0.10): starting via the `sync_*_event`
-/// helpers stays SILENT — `sync_play_event()` emits `ParamData::Bool`, but
-/// the derived Patch for `play: Notify<bool>` only downcasts
-/// `ParamData::any(Notify<bool>)`, so the processor drops the event.
-/// webapi/audio.rs therefore uses Diff-generated events (see stage2).
-fn stage1b() {
-    println!("[stage1b] sync_*_event start (expected SILENT — firewheel bug repro)…");
-    let mut fw = FirewheelContext::new(firewheel::FirewheelConfig::default());
-    let master = fw.add_node(VolumeNode::default(), None);
-    let out = fw.graph_out_node_id();
-    fw.connect(master, out, &[(0, 0), (1, 1)], true).unwrap();
-    if fw
-        .start_stream(firewheel::cpal::CpalConfig::default())
-        .is_err()
-    {
-        println!("[stage1b] no stream");
-        return;
-    }
-    let rate = fw.stream_info().unwrap().sample_rate.get();
-    let sine: Vec<f32> = (0..rate as usize)
-        .map(|i| (i as f32 * 550.0 * core::f32::consts::TAU / rate as f32).sin() * 0.3)
-        .collect();
-
-    let mut sampler = SamplerNode::default();
-    let node = fw.add_node(sampler.clone(), None);
-    fw.connect(node, master, &[(0, 0), (1, 1)], true).unwrap();
-    fw.update().unwrap();
-
-    // Now start it the webapi way: mutate the local copy + queue sync events.
-    sampler.set_sample(ArcGc::new_unsized(|| {
-        Arc::new(Sine { data: sine, rate }) as Arc<dyn SampleResource>
-    }));
-    sampler.start_from(firewheel::nodes::sampler::PlayFrom::Seconds(0.0));
-    for ev in [
-        sampler.sync_sample_event(),
-        sampler.sync_repeat_mode_event(),
-        sampler.sync_speed_event(),
-        sampler.sync_volume_event(),
-        sampler.sync_play_from_event(),
-        sampler.sync_play_event(),
-    ] {
-        fw.queue_event_for(node, ev);
-    }
-
-    for i in 0..30 {
-        fw.update().expect("update");
-        if i % 5 == 0 {
-            let st = fw.node_state::<firewheel::nodes::sampler::SamplerState>(node);
-            println!(
-                "[stage1b] t={:.2}s playing={:?}",
-                i as f64 * 0.05,
-                st.map(|s| s.playing())
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    fw.stop_stream();
-    println!("[stage1b] done — did you hear beep #1b?");
 }
 
 fn stage2() {
@@ -269,6 +212,5 @@ fn stage2() {
 
 fn main() {
     stage1();
-    stage1b();
     stage2();
 }

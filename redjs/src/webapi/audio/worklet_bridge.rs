@@ -11,7 +11,6 @@ use std::thread::Thread;
 use firewheel::{
     channel_config::{ChannelConfig, ChannelCount},
     collector::ArcGc,
-    event::ProcEvents,
     node::{
         AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
         ProcBuffers, ProcExtra, ProcInfo, ProcessStatus,
@@ -151,23 +150,26 @@ pub(super) struct WorkletNode {
 impl AudioNode for WorkletNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(
+        &self,
+        _config: &Self::Configuration,
+    ) -> Result<AudioNodeInfo, firewheel::node::NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("webaudio_worklet")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        WorkletProcessor {
+    ) -> Result<impl AudioNodeProcessor, firewheel::node::NodeError> {
+        Ok(WorkletProcessor {
             bridge: ArcGc::clone(&self.bridge),
-        }
+        })
     }
 }
 
@@ -180,7 +182,6 @@ impl AudioNodeProcessor for WorkletProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         let n = info.frames;

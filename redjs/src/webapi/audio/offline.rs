@@ -67,14 +67,20 @@ pub(super) enum Step {
 
 /// Render the next block of a context that is rendering. The pump has just run the timelines
 /// and shipped the graph for the time this block starts at.
-pub(super) fn render_block(eng: &mut Engine) -> Step {
+pub(super) fn render_block(eng: &mut Engine, next_event: f64) -> Step {
     let Some(o) = eng.offline.as_mut().filter(|o| o.rendering) else {
         return Step::Idle;
     };
-    let frames = QUANTUM.min(o.length - o.rendered);
+    // Compare in seconds like the pump. Multiplication can round a frame boundary up.
+    let rate = f64::from(o.sample_rate);
+    let floor = (next_event * rate) as usize;
+    let event_frame = floor.saturating_add(usize::from(floor as f64 / rate < next_event));
+    let frames = (QUANTUM - o.rendered % QUANTUM)
+        .min(o.length - o.rendered)
+        .min(event_frame.saturating_sub(o.rendered).max(1));
     let channels = o.channels as usize;
     if let Some(renderer) = o.renderer.lock().unwrap().as_mut() {
-        renderer.render(&mut o.block, channels, QUANTUM);
+        renderer.render(&mut o.block, channels, frames);
     } else {
         o.block.fill(0.0);
     }
@@ -97,12 +103,13 @@ pub(super) unsafe fn complete(g: *mut c_void, engine: u64) {
             return;
         };
         eng.state = ST_CLOSED;
-        eng.fw.stop_stream();
+        eng.backend = None;
         eng.running = false;
         let rate = eng.sample_rate;
         let Some(o) = eng.offline.as_mut() else {
             return;
         };
+        o.renderer.lock().unwrap().take();
         (core::mem::take(&mut o.data), rate, o.resolve, o.wrapper)
     };
     let buffer = wrap_buffer(
