@@ -676,6 +676,28 @@ mod pairs {
         ..Algorithm::new("AGREE")
     };
 
+    pub static KEM: Algorithm = Algorithm {
+        generate_pair: Some(|p, opts| {
+            halves(
+                p,
+                opts,
+                &["encapsulateKey", "encapsulateBits"],
+                &["decapsulateKey", "decapsulateBits"],
+            )
+        }),
+        encapsulate: Some(|_, _| {
+            Ok(Encapsulated {
+                shared_key: Bytes::new(vec![9; 32]),
+                ciphertext: Bytes::new(vec![1, 2, 3]),
+            })
+        }),
+        decapsulate: Some(|_, _, ciphertext| {
+            let fill = if ciphertext == [1, 2, 3] { 9 } else { 0 };
+            Ok(Bytes::new(vec![fill; 32]))
+        }),
+        ..Algorithm::new("KEM")
+    };
+
     pub static BROKEN: Algorithm = Algorithm {
         params: &[ParamSet(Op::Generate, CURVE)],
         generate_pair: Some(|p, opts| {
@@ -911,6 +933,63 @@ fn derivation_checks_the_peer_key() {
       const other=await subtle.generateKey({name:"PAIR",namedCurve:"X"},true,["verify","sign"]);
       await rejects(subtle.deriveBits({name:"AGREE",public:other.publicKey},a.privateKey,8),"InvalidAccessError");
       await rejects(subtle.deriveBits({name:"AGREE",public:b.publicKey},b.publicKey,8),"InvalidAccessError");
+    "#,
+    );
+}
+
+#[test]
+fn encapsulation_follows_the_method_rules() {
+    run(
+        &with_rows(&[&pairs::KEM, &pairs::PAIR]),
+        r#"
+      const all=["encapsulateKey","encapsulateBits","decapsulateKey","decapsulateBits"];
+      const {publicKey,privateKey}=await subtle.generateKey("KEM",false,all);
+      eq([publicKey.usages,privateKey.usages],[all.slice(0,2),all.slice(2)]);
+      const bits=await subtle.encapsulateBits("KEM",publicKey);
+      eq(Object.keys(bits),["ciphertext","sharedKey"]);
+      eq([hex(bits.ciphertext),hex(bits.sharedKey)],["010203","09".repeat(32)]);
+      eq(hex(await subtle.decapsulateBits("KEM",privateKey,bits.ciphertext)),"09".repeat(32));
+      eq(hex(await subtle.decapsulateBits("KEM",privateKey,bytes(1,2,4))),"00".repeat(32));
+      const {sharedKey,ciphertext}=await subtle.encapsulateKey("KEM",publicKey,{name:"HMAC",hash:"SHA-256"},true,["sign"]);
+      eq([sharedKey.type,sharedKey.extractable,sharedKey.usages,sharedKey.algorithm.length],["secret",true,["sign"],256]);
+      eq([hex(ciphertext),hex(await subtle.exportKey("raw",sharedKey))],["010203","09".repeat(32)]);
+      const aes=await subtle.decapsulateKey("KEM",privateKey,ciphertext,"AES-GCM",false,["decrypt"]);
+      eq([aes.type,aes.extractable,aes.algorithm],["secret",false,{name:"AES-GCM",length:256}]);
+      await rejects(subtle.encapsulateBits("KEM",privateKey),"InvalidAccessError");
+      await rejects(subtle.decapsulateBits("KEM",publicKey,ciphertext),"InvalidAccessError");
+      await rejects(subtle.encapsulateKey("KEM",publicKey,{name:"HMAC",hash:"SHA-256"},true,[]),"SyntaxError");
+      await rejects(subtle.decapsulateKey("KEM",privateKey,ciphertext,"KEM",true,["decapsulateBits"]),"NotSupportedError");
+      await rejects(subtle.encapsulateBits("PAIR",publicKey),"NotSupportedError");
+      await rejects(subtle.decapsulateBits("KEM",privateKey,{}),"TypeError");
+      await rejects(subtle.encapsulateKey("KEM",publicKey),"TypeError");
+      const bitsOnly=await subtle.generateKey("KEM",false,["encapsulateBits","decapsulateBits"]);
+      await rejects(subtle.encapsulateKey("KEM",bitsOnly.publicKey,"AES-GCM",true,["encrypt"]),"InvalidAccessError");
+      await rejects(subtle.decapsulateKey("KEM",bitsOnly.privateKey,ciphertext,"AES-GCM",true,["encrypt"]),"InvalidAccessError");
+      const reads=[];
+      const late=bytes(0,2,3);
+      const name={toString(){reads.push("name");late[0]=1;return "KEM"}};
+      const shared={get name(){reads.push("shared");return "HMAC"},get hash(){return "SHA-256"}};
+      const k=await subtle.decapsulateKey({name},privateKey,late,shared,true,["verify"]);
+      eq(reads,["name","name","shared","shared"]);
+      eq(hex(await subtle.exportKey("raw",k)),"09".repeat(32));
+    "#,
+    );
+}
+
+#[test]
+fn the_default_registry_has_no_encapsulation() {
+    run(
+        &with_rows(&[]),
+        r#"
+      const key=await subtle.generateKey({name:"HMAC",hash:"SHA-256"},false,["sign"]);
+      for(const name of ["ML-KEM-512","ML-KEM-768","ML-KEM-1024"]){
+        await rejects(subtle.encapsulateBits(name,key),"NotSupportedError");
+        await rejects(subtle.encapsulateKey(name,key,"AES-GCM",true,["encrypt"]),"NotSupportedError");
+        await rejects(subtle.decapsulateBits(name,key,bytes(1)),"NotSupportedError");
+        await rejects(subtle.decapsulateKey(name,key,bytes(1),"AES-GCM",true,["encrypt"]),"NotSupportedError");
+        await rejects(subtle.generateKey(name,true,["decapsulateBits"]),"NotSupportedError");
+      }
+      await rejects(subtle.importKey("raw",bytes(1),{name:"HMAC",hash:"SHA-256"},true,["encapsulateBits"]),"SyntaxError");
     "#,
     );
 }
