@@ -392,6 +392,8 @@ fn produced_pair(p: &Params, opts: Options, pair: KeyPair) -> Result<Output> {
         || private.kind != KeyKind::Private
         || public.params != private.params
         || !same_curve(p, &public.params)
+        || misplaced(public)
+        || misplaced(private)
         || !public.options.extractable
         || private.options.extractable != opts.extractable
         || public
@@ -412,6 +414,10 @@ fn produced_pair(p: &Params, opts: Options, pair: KeyPair) -> Result<Output> {
         return Err(unexpected());
     }
     Ok(Output::Pair(pair))
+}
+
+fn misplaced(k: &KeyHandle) -> bool {
+    k.options.usages.names().any(|n| usable(k, n).is_err())
 }
 
 fn usable(k: &KeyHandle, method: &str) -> Result<()> {
@@ -446,6 +452,14 @@ fn wrap_lane(k: &KeyHandle, dedicated: bool, len: usize) -> Lane {
         Lane::Inline
     } else {
         cost(k, len)
+    }
+}
+
+fn import_lane(p: &Params, lane: Lane) -> Lane {
+    if p.algorithm.generate_pair.is_some() {
+        Lane::Regular
+    } else {
+        lane
     }
 }
 
@@ -500,7 +514,10 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let opts = options(g, cf, 3)?;
             let p = normalize(g, arg(2), Op::Import)?;
             let data = key_data(g, arg(1), f)?;
-            Ok((Lane::Inline, Box::new(move || import(&p, f, data, opts))))
+            Ok((
+                import_lane(&p, Lane::Inline),
+                Box::new(move || import(&p, f, data, opts)),
+            ))
         }
         "generateKey" => {
             let opts = options(g, cf, 1)?;
@@ -588,7 +605,7 @@ unsafe fn prepare(g: *mut c_void, cf: *mut c_void, method: &str) -> Js<(Lane, Wo
             let op = p.algorithm.unwrap.or(p.algorithm.decrypt).unwrap();
             let queue = wrap_lane(&k, p.algorithm.unwrap.is_some(), data.len());
             Ok((
-                queue,
+                import_lane(&target, queue),
                 Box::new(move || {
                     let decoded = super::jwk::decode(f, op(&p, &k, &data)?)?;
                     import(&target, f, decoded, opts)
