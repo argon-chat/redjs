@@ -66,6 +66,7 @@
 #include <JavaScriptCore/TypedArrayType.h>
 #include <JavaScriptCore/VM.h>
 #include <wtf/NakedPtr.h>
+#include <wtf/SIMDUTF.h>
 #include <wtf/text/WTFString.h>
 #include <wtf/text/StringBuilder.h>
 #include <cstdlib>
@@ -1190,6 +1191,26 @@ extern "C" int32_t rjs_strict_equals(void* g, uint64_t a, uint64_t b)
 // Strings
 // ---------------------------------------------------------------------------
 
+extern "C" bool rjs_validate_utf8(const char* src, size_t len)
+{
+    return simdutf::validate_utf8(src, len);
+}
+
+extern "C" size_t rjs_utf16_length(const char* src, size_t len)
+{
+    return simdutf::utf16_length_from_utf8(src, len);
+}
+
+extern "C" size_t rjs_utf8_to_utf16(const char* src, size_t len, char16_t* dst)
+{
+    return simdutf::convert_valid_utf8_to_utf16(src, len, dst);
+}
+
+extern "C" size_t rjs_utf16_to_utf8(const char16_t* src, size_t len, char* dst)
+{
+    return simdutf::convert_utf16_to_utf8(src, len, dst);
+}
+
 extern "C" int32_t rjs_string16(void* g, const char16_t* p, size_t len, uint64_t* out)
 {
     JSGlobalObject* go = G(g);
@@ -1199,7 +1220,8 @@ extern "C" int32_t rjs_string16(void* g, const char16_t* p, size_t len, uint64_t
         *out = JSValue::encode(jsEmptyString(vm));
         return RJS_OK;
     }
-    *out = JSValue::encode(jsString(vm, WTF::String(std::span<const char16_t> { p, len })));
+    auto text = WTF::StringImpl::create8BitIfPossible(std::span<const char16_t> { p, len });
+    *out = JSValue::encode(jsString(vm, WTF::String(WTF::move(text))));
     return RJS_OK;
 }
 
