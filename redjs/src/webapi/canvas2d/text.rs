@@ -440,14 +440,14 @@ impl Fonts {
             let Ok(face) = FontRef::from_index(data, index) else {
                 return false;
             };
-            let Some(glyph) = face.charmap().map(c) else {
+            let cmap = face.charmap();
+            if cmap.is_symbol() {
+                return false;
+            }
+            let Some(glyph) = cmap.map(c) else {
                 return false;
             };
-            // Do not retain every system font while searching for one emoji.
-            c.is_whitespace()
-                || is_invisible(c)
-                || face.outline_glyphs().get(glyph).is_some()
-                || (self.custom.contains(&id) && face.table_data(Tag::new(b"CBDT")).is_some())
+            c.is_whitespace() || is_invisible(c) || has_outline(&face, glyph)
         };
         if let Some(data) = self.data.get(&id) {
             supports(&data.bytes, data.index)
@@ -583,6 +583,34 @@ pub fn register_font(context: ContextId, font: FontRegistration) -> bool {
 
 pub(crate) fn forget(context: ContextId) {
     registry().lock().unwrap().remove(&context);
+}
+
+#[derive(Default)]
+struct SegmentCounter(usize);
+
+impl OutlinePen for SegmentCounter {
+    fn move_to(&mut self, _: f32, _: f32) {}
+    fn line_to(&mut self, _: f32, _: f32) {
+        self.0 += 1;
+    }
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+        self.0 += 1;
+    }
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+        self.0 += 1;
+    }
+    fn close(&mut self) {}
+}
+
+fn has_outline(face: &FontRef<'_>, id: GlyphId) -> bool {
+    let Some(glyph) = face.outline_glyphs().get(id) else {
+        return false;
+    };
+    let mut pen = SegmentCounter::default();
+    let settings =
+        DrawSettings::unhinted(Size::unscaled(), skrifa::instance::LocationRef::default())
+            .with_path_style(PathStyle::HarfBuzz);
+    glyph.draw(settings, &mut pen).is_ok() && pen.0 != 0
 }
 
 fn is_invisible(c: char) -> bool {
@@ -881,8 +909,9 @@ mod tests {
         let cmap = face.charmap();
         for c in ['H', 'g', 'Ж', 'т'] {
             let glyph = cmap.map(c).unwrap();
-            assert!(face.outline_glyphs().get(glyph).is_some());
+            assert!(has_outline(&face, glyph));
         }
+        assert!(!has_outline(&face, cmap.map(' ').unwrap()));
         let metrics =
             face.glyph_metrics(Size::unscaled(), skrifa::instance::LocationRef::default());
         let advance = |c: char| metrics.advance_width(cmap.map(c).unwrap()).unwrap();
@@ -952,19 +981,25 @@ mod tests {
     }
 
     #[test]
-    fn emoji_zwj_sequence_keeps_one_advance() {
+    fn bitmap_emoji_does_not_override_outline_fallback_for_a_zwj_sequence() {
         let context = ContextId(u64::MAX - 4);
         let options = fixture(
             context,
             include_bytes!("../../../testdata/fonts/NotoColorEmoji-subset.ttf"),
         );
-        let joined = layout(context, "🤷\u{200d}♂\u{fe0f}", options.clone());
-        let single = layout(context, "🤷", options.clone());
-        let separate = layout(context, "🤷♂", options);
-        forget(context);
+        let text = "🤷\u{200d}♂\u{fe0f}";
+        {
+            let mut registry = registry().lock().unwrap();
+            let fonts = registry.get_mut(&context).unwrap();
+            let bitmap = fonts.custom[0];
+            for ch in text.chars().filter(|&c| !is_invisible(c)).chain(['😀']) {
+                assert!(!fonts.supports(bitmap, ch));
+            }
+        }
+        let joined = layout(context, text, options);
+        assert!(joined.width > 0.0);
         assert!(joined.bounds().is_some());
-        assert_eq!(joined.width, single.width);
-        assert_eq!(separate.width, single.width * 2.0);
+        forget(context);
     }
 
     #[test]
