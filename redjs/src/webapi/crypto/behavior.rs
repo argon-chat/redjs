@@ -534,21 +534,65 @@ mod pairs {
     impl KeyMaterial for Toy {}
 
     fn key(p: &Params, kind: KeyKind, options: Options, jwk: Jwk, f: Format) -> Result<KeyHandle> {
+        key_on(p, kind, options, jwk, f, "X")
+    }
+
+    fn key_on(
+        p: &Params,
+        kind: KeyKind,
+        options: Options,
+        jwk: Jwk,
+        f: Format,
+        curve: &'static str,
+    ) -> Result<KeyHandle> {
         let params = KeyParams {
-            named_curve: Some("X"),
+            named_curve: Some(curve),
             ..KeyParams::default()
         };
         KeyHandle::new(p.algorithm, params, kind, options, Box::new(Toy(jwk, f)))
     }
 
     fn pair(p: &Params, public: Options, private: Options) -> Result<KeyPair> {
+        pair_on(p, public, private, "X")
+    }
+
+    fn pair_on(
+        p: &Params,
+        public: Options,
+        private: Options,
+        curve: &'static str,
+    ) -> Result<KeyPair> {
         Ok(KeyPair {
-            public: key(p, KeyKind::Public, public, Jwk::default(), Format::Raw)?,
-            private: key(p, KeyKind::Private, private, Jwk::default(), Format::Raw)?,
+            public: key_on(
+                p,
+                KeyKind::Public,
+                public,
+                Jwk::default(),
+                Format::Raw,
+                curve,
+            )?,
+            private: key_on(
+                p,
+                KeyKind::Private,
+                private,
+                Jwk::default(),
+                Format::Raw,
+                curve,
+            )?,
         })
     }
 
     fn halves(p: &Params, opts: Options, public: &[&str], private: &[&str]) -> Result<KeyPair> {
+        halves_on(p, opts, public, private, "X")
+    }
+
+    fn halves_on(
+        p: &Params,
+        opts: Options,
+        public: &[&str],
+        private: &[&str],
+        curve: &'static str,
+    ) -> Result<KeyPair> {
         let all: Vec<_> = public.iter().chain(private).copied().collect();
         opts.usages.only(&all)?;
         let public_opts = Options {
@@ -559,7 +603,7 @@ mod pairs {
             extractable: opts.extractable,
             usages: opts.usages.intersection(private),
         };
-        pair(p, public_opts, private_opts)
+        pair_on(p, public_opts, private_opts, curve)
     }
 
     fn copy(j: &Jwk) -> Jwk {
@@ -580,9 +624,13 @@ mod pairs {
     }
 
     const CURVE: &[Member] = &[Member("namedCurve", Idl::String, true)];
+    const ANY_CURVE: &[Member] = &[Member("namedCurve", Idl::String, false)];
 
     pub static PAIR: Algorithm = Algorithm {
-        params: &[ParamSet(Op::Generate, CURVE)],
+        params: &[
+            ParamSet(Op::Generate, CURVE),
+            ParamSet(Op::Import, ANY_CURVE),
+        ],
         generate_pair: Some(|p, opts| {
             if p.string("namedCurve") != Some("X") {
                 return Err(Error::unsupported("curve"));
@@ -647,6 +695,7 @@ mod pairs {
                     },
                     opts,
                 ),
+                "renamed" => return halves(p, opts, &["verify"], &["sign"]),
                 "dropped" => (
                     Options {
                         extractable: true,
@@ -668,6 +717,42 @@ mod pairs {
             pair(p, public, private)
         }),
         ..Algorithm::new("BROKEN")
+    };
+
+    pub static LIAR: Algorithm = Algorithm {
+        params: &[ParamSet(Op::Length, &[])],
+        generate: Some(|p, opts| key(p, KeyKind::Public, opts, Jwk::default(), Format::Raw)),
+        import: Some(|p, f, _, opts| key(p, KeyKind::Public, opts, Jwk::default(), f)),
+        key_length: Some(|_| Ok(Some(128))),
+        ..Algorithm::new("LIAR")
+    };
+
+    pub const WEAK: &str = "test advisory: the weak curve";
+    pub const FAINT: &str = "test advisory: the faint curve";
+
+    pub static WARY: Algorithm = Algorithm {
+        params: &[ParamSet(Op::Generate, CURVE), ParamSet(Op::Import, CURVE)],
+        generate_pair: Some(|p, opts| {
+            let curve = match p.string("namedCurve") {
+                Some("weak") => "weak",
+                _ => "strong",
+            };
+            halves_on(p, opts, &["verify"], &["sign"], curve)
+        }),
+        import: Some(|p, f, _, opts| {
+            let curve = match p.string("namedCurve") {
+                Some("faint") => "faint",
+                _ => "strong",
+            };
+            key_on(p, KeyKind::Public, opts, Jwk::default(), f, curve)
+        }),
+        sign: Some(|_, _, data| Ok(Bytes::new(data.to_vec()))),
+        advisory: Some(|k| match k.named_curve {
+            Some("weak") => Some(WEAK),
+            Some("faint") => Some(FAINT),
+            _ => None,
+        }),
+        ..Algorithm::new("WARY")
     };
 }
 
@@ -720,13 +805,57 @@ fn key_pairs_follow_the_method_rules() {
       const clone=structuredClone(pair);
       eq(clone.privateKey!==privateKey && clone.privateKey.type==="private",true);
       eq(hex(await subtle.sign("PAIR",clone.privateKey,bytes(6))),"06");
-      for(const f of ["raw","spki","pkcs8","raw-public","raw-private","raw-seed","raw-secret"]){
+      for(const f of ["raw","spki","pkcs8","raw-public","raw-private","raw-seed"]){
         const k=await subtle.importKey(f,bytes(1),"PAIR",true,["sign"]);
         eq(new TextDecoder().decode(await subtle.exportKey(f,k)).toLowerCase(),f.replace("-",""));
       }
       await rejects(subtle.importKey("raw-bogus",bytes(1),"PAIR",true,["sign"]),"TypeError");
     "#,
     );
+}
+
+#[test]
+fn a_row_returning_the_wrong_kind_or_curve_is_an_operation_error() {
+    run(
+        &with_rows(&[&pairs::PAIR, &pairs::AGREE, &pairs::BROKEN, &pairs::LIAR]),
+        r#"
+      await rejects(subtle.importKey("raw-secret",bytes(1),"PAIR",true,["sign"]),"OperationError");
+      eq((await subtle.importKey("raw-public",bytes(1),{name:"PAIR",namedCurve:"X"},true,["verify"])).type,"public");
+      await rejects(subtle.importKey("raw-public",bytes(1),{name:"PAIR",namedCurve:"Y"},true,["verify"]),"OperationError");
+      await rejects(subtle.importKey("jwk",{kty:"T",x:"X"},{name:"PAIR",namedCurve:"Y"},true,["verify"]),"OperationError");
+      await rejects(subtle.generateKey({name:"BROKEN",namedCurve:"renamed"},true,["sign","verify"]),"OperationError");
+      await rejects(subtle.generateKey("LIAR",true,["sign"]),"OperationError");
+      await rejects(subtle.importKey("raw-secret",bytes(1),"LIAR",true,["sign"]),"OperationError");
+      const a=await subtle.generateKey({name:"AGREE",namedCurve:"X"},false,["deriveKey"]);
+      await rejects(subtle.deriveKey({name:"AGREE",public:a.publicKey},a.privateKey,"LIAR",true,["sign"]),"OperationError");
+      const wrapping=await subtle.generateKey({name:"AES-GCM",length:128},false,["wrapKey","unwrapKey"]);
+      const p={name:"AES-GCM",iv:bytes(1)};
+      const k=await subtle.importKey("pkcs8",bytes(1),"PAIR",true,["sign"]);
+      const wrapped=await subtle.wrapKey("pkcs8",k,wrapping,p);
+      eq((await subtle.unwrapKey("pkcs8",wrapped,wrapping,p,"PAIR",true,["sign"])).type,"private");
+      await rejects(subtle.unwrapKey("pkcs8",wrapped,wrapping,p,{name:"PAIR",namedCurve:"Y"},true,["sign"]),"OperationError");
+    "#,
+    );
+}
+
+#[test]
+fn a_key_advisory_is_said_once_for_the_parameters_its_row_names() {
+    let said = |msg| super::advisories().iter().filter(|m| **m == msg).count();
+    run(
+        &with_rows(&[&pairs::WARY]),
+        r#"
+      await subtle.generateKey({name:"WARY",namedCurve:"strong"},false,["sign"]);
+      await subtle.importKey("raw",bytes(1),{name:"WARY",namedCurve:"strong"},false,[]);
+      for(let i=0;i<3;i++){
+        const {privateKey}=await subtle.generateKey({name:"WARY",namedCurve:"weak"},false,["sign"]);
+        await subtle.sign("WARY",privateKey,bytes(1));
+      }
+      await subtle.importKey("raw",bytes(1),{name:"WARY",namedCurve:"faint"},false,[]);
+    "#,
+    );
+    assert_eq!(said(pairs::WEAK), 1);
+    assert_eq!(said(pairs::FAINT), 1);
+    assert!(super::advisories().iter().all(|m| !m.contains("strong")));
 }
 
 #[test]

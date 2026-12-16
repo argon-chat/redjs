@@ -352,6 +352,8 @@ pub type VerifyFn = fn(&Params, &KeyHandle, &[u8], &[u8]) -> Result<bool>;
 pub type DeriveFn = fn(&Params, &KeyHandle, Option<u32>) -> Result<Bytes>;
 pub type KeyLengthFn = fn(&Params) -> Result<Option<u32>>;
 pub type DigestFn = fn(&Params, &[u8]) -> Result<Bytes>;
+/// The advisory for keys with these parameters, said once per process.
+pub type AdvisoryFn = fn(&KeyParams) -> Option<&'static str>;
 
 pub struct Algorithm {
     pub name: &'static str,
@@ -369,6 +371,7 @@ pub struct Algorithm {
     pub decrypt: Option<CipherFn>,
     pub wrap: Option<CipherFn>,
     pub unwrap: Option<CipherFn>,
+    pub advisory: Option<AdvisoryFn>,
 }
 
 impl Algorithm {
@@ -389,6 +392,7 @@ impl Algorithm {
             decrypt: None,
             wrap: None,
             unwrap: None,
+            advisory: None,
         }
     }
     pub fn supports(&self, op: Op) -> bool {
