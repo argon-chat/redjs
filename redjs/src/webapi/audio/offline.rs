@@ -71,7 +71,10 @@ pub(super) fn render_block(eng: &mut Engine, next_event: f64) -> Step {
     let Some(o) = eng.offline.as_mut().filter(|o| o.rendering) else {
         return Step::Idle;
     };
-    let event_frame = (next_event * o.sample_rate as f64).ceil() as usize;
+    // Compare in seconds like the pump. Multiplication can round a frame boundary up.
+    let rate = f64::from(o.sample_rate);
+    let floor = (next_event * rate) as usize;
+    let event_frame = floor.saturating_add(usize::from(floor as f64 / rate < next_event));
     let frames = (QUANTUM - o.rendered % QUANTUM)
         .min(o.length - o.rendered)
         .min(event_frame.saturating_sub(o.rendered).max(1));

@@ -7358,7 +7358,11 @@ mod jsc_tests {
             const merger = ctx.createChannelMerger(ctx.destination.channelCount);
             source.connect(gain).connect(merger, 0, 3);
             merger.connect(ctx.destination);
-            source.start(17 / 48000);
+            source.start(7 / 48000);
+            const second = ctx.createBufferSource();
+            second.buffer = b;
+            second.connect(merger, 0, 2);
+            second.start(17.5 / 48000);
             data.fill(0);
             ctx.startRendering().then(v => globalThis.rendered = v); 0",
         )
@@ -7373,8 +7377,9 @@ mod jsc_tests {
         ok(
             &c,
             "data === b.getChannelData(0) && rendered.numberOfChannels === 4 &&
-            rendered.getChannelData(3)[17] === Math.fround(0.9) &&
-            rendered.getChannelData(3)[18] === Math.fround(0.45)",
+            rendered.getChannelData(3)[7] === Math.fround(0.9) &&
+            rendered.getChannelData(3)[8] === Math.fround(0.45) &&
+            rendered.getChannelData(2)[17] === 0 && rendered.getChannelData(2)[18] === 1",
         );
     }
 
