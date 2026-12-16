@@ -112,8 +112,8 @@ pub(crate) struct PcmNode {
     processor: std::cell::Cell<Option<PcmProcessor>>,
 }
 
-pub(crate) fn channel(cfg: PcmStreamConfig, rate: u32) -> (PcmNode, StreamWriterState) {
-    let (prod, cons) = fixed_resample::resampling_channel(
+fn resampler(cfg: PcmStreamConfig, rate: u32) -> (ResamplingProd<f32>, ResamplingCons<f32>) {
+    fixed_resample::resampling_channel(
         cfg.channels as usize,
         cfg.sample_rate,
         rate,
@@ -123,18 +123,28 @@ pub(crate) fn channel(cfg: PcmStreamConfig, rate: u32) -> (PcmNode, StreamWriter
             capacity_seconds: cfg.capacity_seconds,
             ..Default::default()
         },
-    );
+    )
+}
+
+pub(crate) fn channel(cfg: PcmStreamConfig, rate: u32) -> (PcmNode, Arc<Mutex<StreamWriterState>>) {
+    let (prod, cons) = resampler(cfg, rate);
     let status = Arc::new(Status::default());
+    let writer = Arc::new(Mutex::new(StreamWriterState {
+        prod,
+        status: status.clone(),
+    }));
     let processor = PcmProcessor {
         cons,
-        status: status.clone(),
+        status,
+        cfg,
+        writer: writer.clone(),
     };
     (
         PcmNode {
             channels: ChannelCount::new(cfg.channels).unwrap(),
             processor: std::cell::Cell::new(Some(processor)),
         },
-        StreamWriterState { prod, status },
+        writer,
     )
 }
 
@@ -153,17 +163,33 @@ impl AudioNode for PcmNode {
     fn construct_processor(
         &self,
         _: &EmptyConfig,
-        _: ConstructProcessorContext,
+        context: ConstructProcessorContext,
     ) -> Result<impl AudioNodeProcessor, NodeError> {
-        self.processor
+        let mut processor = self
+            .processor
             .take()
-            .ok_or_else(|| std::io::Error::other("PCM channel is already in use").into())
+            .ok_or_else(|| std::io::Error::other("PCM channel is already in use"))?;
+        processor.set_output_rate(context.stream_info.sample_rate.get());
+        Ok(processor)
     }
 }
 
 struct PcmProcessor {
     cons: ResamplingCons<f32>,
     status: Arc<Status>,
+    cfg: PcmStreamConfig,
+    writer: Arc<Mutex<StreamWriterState>>,
+}
+
+impl PcmProcessor {
+    fn set_output_rate(&mut self, rate: u32) {
+        if self.cons.out_sample_rate() != f64::from(rate) {
+            let (prod, cons) = resampler(self.cfg, rate);
+            // Existing sinks share this writer across device switches.
+            self.writer.lock().unwrap().prod = prod;
+            self.cons = cons;
+        }
+    }
 }
 
 impl AudioNodeProcessor for PcmProcessor {
@@ -194,6 +220,10 @@ impl AudioNodeProcessor for PcmProcessor {
             ReadStatus::Ok => {}
         }
         buffers.check_for_silence_on_outputs(0.0)
+    }
+
+    fn new_stream(&mut self, info: &firewheel::StreamInfo, _: &mut ProcStreamCtx) {
+        self.set_output_rate(info.sample_rate.get());
     }
 
     fn stream_stopped(&mut self, _: &mut ProcStreamCtx) {
@@ -275,14 +305,8 @@ fn sinks() -> &'static Mutex<HashMap<u64, Entry>> {
 
 /// Publish a started `StreamWriterState` under `id`. Called by `audio.rs` on
 /// the JS thread when the node is created.
-pub(crate) fn register(id: u64, state: StreamWriterState, cfg: PcmStreamConfig) {
-    sinks().lock().unwrap().insert(
-        id,
-        Entry {
-            state: Arc::new(Mutex::new(state)),
-            cfg,
-        },
-    );
+pub(crate) fn register(id: u64, state: Arc<Mutex<StreamWriterState>>, cfg: PcmStreamConfig) {
+    sinks().lock().unwrap().insert(id, Entry { state, cfg });
 }
 
 /// Drop the producer half. Later pushes return `NotReady`.
@@ -448,6 +472,29 @@ mod tests {
         assert!(c.sample_rate <= 384_000);
         assert!(c.channels <= 16);
         assert!(c.capacity_seconds >= c.latency_seconds * 2.0);
+    }
+
+    #[test]
+    fn an_existing_sink_follows_the_output_rate_across_device_switches() {
+        let cfg = PcmStreamConfig::default();
+        let (node, writer) = channel(cfg, 48_000);
+        let mut processor = node.processor.take().unwrap();
+        let id = u64::MAX - 1;
+        register(id, writer, cfg);
+        let sink = sink(id).unwrap();
+        for rate in [48_000, 44_100, 48_000] {
+            processor.set_output_rate(rate);
+            assert_eq!(processor.cons.out_sample_rate(), f64::from(rate));
+            assert_eq!(sink.sample_rate(), 48_000);
+            assert!(!sink.is_ready());
+            processor.cons.set_output_stream_ready(true);
+            assert_eq!(sink.push_interleaved(&[0.5; 128]), PushOutcome::Ok);
+            processor.cons.set_output_stream_ready(false);
+        }
+        unregister(id);
+        processor.set_output_rate(44_100);
+        processor.cons.set_output_stream_ready(true);
+        assert_eq!(sink.push_interleaved(&[0.5; 128]), PushOutcome::NotReady);
     }
 
     #[test]
