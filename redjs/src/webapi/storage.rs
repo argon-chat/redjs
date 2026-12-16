@@ -50,13 +50,6 @@
 //! text and `quota`/`requested` null (Web Storage does not report them). Before
 //! `webapi::domexception` existed this was an `Error` with that name.
 //!
-//! # Divergence 3: values round-trip through UTF-8
-//!
-//! JS strings are UTF-16 and may contain lone surrogates; the host trait speaks
-//! `String`. A lone surrogate stored here comes back as U+FFFD. This is
-//! redjs-wide (`read_string`), not specific to storage, and no real key or value
-//! is affected.
-//!
 //! # The named-property surface is a `Proxy`
 //!
 //! `localStorage.token = "x"`, `delete localStorage.token`,
@@ -84,6 +77,45 @@ use crate::{capi, glue};
 /// application code is written against: 5 MiB per area.
 pub const DEFAULT_QUOTA_BYTES: usize = 5 * 1024 * 1024;
 
+/// A Web Storage key or value, including any unpaired UTF-16 code units.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StorageString(Arc<[u16]>);
+
+impl StorageString {
+    pub fn units(&self) -> &[u16] {
+        &self.0
+    }
+
+    pub fn to_string_lossy(&self) -> String {
+        String::from_utf16_lossy(&self.0)
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.len() * 2
+    }
+}
+
+impl From<Vec<u16>> for StorageString {
+    fn from(units: Vec<u16>) -> Self {
+        Self(units.into())
+    }
+}
+
+impl From<&str> for StorageString {
+    fn from(text: &str) -> Self {
+        Self(text.encode_utf16().collect())
+    }
+}
+
+pub type StorageEntry = (StorageString, StorageString);
+
+unsafe fn dom_string(g: *mut c_void, mut value: u64) -> Option<StorageString> {
+    if glue::rjs_kind(g, value) != 5 && glue::rjs_to_string(g, value, &mut value) != 0 {
+        return None;
+    }
+    read_string16(g, value).map(StorageString::from)
+}
+
 /// The persistence backend behind `localStorage`.
 ///
 /// One implementation per embedder. Deliberately free of any browser-shaped
@@ -109,6 +141,20 @@ pub trait StorageHost: Send + Sync {
     /// [`quota_bytes`](StorageHost::quota_bytes) is for).
     fn store(&self, entries: &[(String, String)]);
 
+    /// Override both UTF-16 hooks to persist lone surrogates. The defaults adapt UTF-8 hosts.
+    fn load_utf16(&self) -> Vec<StorageEntry> {
+        widen(self.load())
+    }
+
+    fn store_utf16(&self, entries: &[StorageEntry]) {
+        self.store(
+            &entries
+                .iter()
+                .map(|(k, v)| (k.to_string_lossy(), v.to_string_lossy()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// The cap `setItem` enforces, in bytes, counting each key and value as
     /// two bytes per UTF-16 code unit. Default [`DEFAULT_QUOTA_BYTES`].
     fn quota_bytes(&self) -> usize {
@@ -120,6 +166,13 @@ pub trait StorageHost: Send + Sync {
     fn describe(&self) -> String {
         String::from("the host's storage backend")
     }
+}
+
+fn widen(entries: Vec<(String, String)>) -> Vec<StorageEntry> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.as_str().into(), v.as_str().into()))
+        .collect()
 }
 
 static HOST: RwLock<Option<&'static dyn StorageHost>> = RwLock::new(None);
@@ -161,13 +214,13 @@ fn advise_no_host() {
 /// tens of keys, where a linear scan beats a hash plus a side table.
 #[derive(Default)]
 struct Area {
-    entries: Vec<(String, String)>,
+    entries: Vec<StorageEntry>,
     /// `localStorage` only: has [`StorageHost::load`] run yet?
     loaded: bool,
 }
 
 impl Area {
-    fn index_of(&self, key: &str) -> Option<usize> {
+    fn index_of(&self, key: &StorageString) -> Option<usize> {
         self.entries.iter().position(|(k, _)| k == key)
     }
 
@@ -177,13 +230,9 @@ impl Area {
     fn size(&self) -> usize {
         self.entries
             .iter()
-            .map(|(k, v)| utf16_bytes(k) + utf16_bytes(v))
+            .map(|(k, v)| k.bytes() + v.bytes())
             .sum()
     }
-}
-
-fn utf16_bytes(s: &str) -> usize {
-    s.encode_utf16().count() * 2
 }
 
 enum Outcome {
@@ -192,20 +241,20 @@ enum Outcome {
     Stored,
     Quota(usize),
 }
-fn put(a: &mut Area, quota: usize, key: &str, value: String) -> (Outcome, bool) {
+fn put(a: &mut Area, quota: usize, key: &StorageString, value: StorageString) -> (Outcome, bool) {
     match a.index_of(key) {
         Some(i) => {
             if a.entries[i].1 == value {
                 return (Outcome::Unchanged, false);
             }
-            let after = a.size() - utf16_bytes(&a.entries[i].1) + utf16_bytes(&value);
+            let after = a.size() - a.entries[i].1.bytes() + value.bytes();
             if after > quota {
                 return (Outcome::Quota(quota), false);
             }
             a.entries[i].1 = value;
         }
         None => {
-            let after = a.size() + utf16_bytes(key) + utf16_bytes(&value);
+            let after = a.size() + key.bytes() + value.bytes();
             if after > quota {
                 return (Outcome::Quota(quota), false);
             }
@@ -223,8 +272,8 @@ const NODE_BYTES: usize = 256;
 #[derive(Default)]
 struct Ordered {
     closed: bool,
-    entries: std::collections::BTreeMap<Arc<str>, (u64, Arc<str>)>,
-    order: std::collections::BTreeMap<u64, Arc<str>>,
+    entries: std::collections::BTreeMap<StorageString, (u64, StorageString)>,
+    order: std::collections::BTreeMap<u64, StorageString>,
     next: u64,
     usage: usize,
     held: usize,
@@ -234,8 +283,8 @@ struct Ordered {
 impl Ordered {
     fn insert(
         &mut self,
-        key: &str,
-        value: String,
+        key: &StorageString,
+        value: StorageString,
         quota: usize,
         writer: Option<&super::isolate::Charge>,
     ) -> Outcome {
@@ -243,19 +292,14 @@ impl Ordered {
             return Outcome::Closed;
         }
         let old = self.entries.get(key);
-        if old.is_some_and(|(_, v)| v.as_ref() == value) {
+        if old.is_some_and(|(_, v)| v == &value) {
             return Outcome::Unchanged;
         }
-        let (usage, held) = match old {
-            Some((_, v)) => (
-                self.usage - utf16_bytes(v) + utf16_bytes(&value),
-                self.held - v.len() + value.len(),
-            ),
-            None => (
-                self.usage + utf16_bytes(key) + utf16_bytes(&value),
-                self.held + key.len() + value.len() + NODE_BYTES,
-            ),
+        let usage = match old {
+            Some((_, v)) => self.usage - v.bytes() + value.bytes(),
+            None => self.usage + key.bytes() + value.bytes(),
         };
+        let held = usage + (self.entries.len() + usize::from(old.is_none())) * NODE_BYTES;
         if usage > quota
             || (old.is_none() && self.entries.len() >= MAX_ENTRIES)
             || writer.is_some_and(|c| !c.try_resize(held))
@@ -263,11 +307,11 @@ impl Ordered {
             return Outcome::Quota(quota);
         }
         if let Some((_, v)) = self.entries.get_mut(key) {
-            *v = value.into()
+            *v = value
         } else {
-            let k: Arc<str> = key.into();
+            let k = key.clone();
             self.order.insert(self.next, k.clone());
-            self.entries.insert(k, (self.next, value.into()));
+            self.entries.insert(k, (self.next, value));
             self.next += 1;
         }
         self.usage = usage;
@@ -304,6 +348,13 @@ impl StorageArea {
         entries: Vec<(String, String)>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, &'static str> {
+        Self::from_utf16(widen(entries), changed)
+    }
+
+    pub fn from_utf16(
+        entries: Vec<StorageEntry>,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, &'static str> {
         let mut area = Ordered::default();
         for (k, v) in entries {
             if matches!(area.insert(&k, v, MAX_AREA_BYTES, None), Outcome::Quota(_)) {
@@ -322,6 +373,13 @@ impl StorageArea {
     }
 
     pub fn snapshot(&self) -> Vec<(Arc<str>, Arc<str>)> {
+        self.snapshot_utf16()
+            .iter()
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .collect()
+    }
+
+    pub fn snapshot_utf16(&self) -> Vec<StorageEntry> {
         let a = self.area.lock().unwrap();
         a.order
             .values()
@@ -332,26 +390,29 @@ impl StorageArea {
         self.area.lock().unwrap().usage
     }
     pub fn keys(&self) -> Vec<String> {
-        self.area
-            .lock()
-            .unwrap()
-            .order
-            .values()
-            .map(ToString::to_string)
+        self.keys_utf16()
+            .iter()
+            .map(StorageString::to_string_lossy)
             .collect()
     }
+    pub fn keys_utf16(&self) -> Vec<StorageString> {
+        self.area.lock().unwrap().order.values().cloned().collect()
+    }
     pub fn get(&self, key: &str) -> Option<String> {
+        self.get_utf16(&key.into()).map(|v| v.to_string_lossy())
+    }
+    pub fn get_utf16(&self, key: &StorageString) -> Option<StorageString> {
         self.area
             .lock()
             .unwrap()
             .entries
             .get(key)
-            .map(|(_, v)| v.to_string())
+            .map(|(_, v)| v.clone())
     }
     fn insert(
         &self,
-        key: &str,
-        value: String,
+        key: &StorageString,
+        value: StorageString,
         quota: usize,
         writer: Option<&super::isolate::Charge>,
     ) -> Outcome {
@@ -367,6 +428,14 @@ impl StorageArea {
         result
     }
     pub fn set(&self, key: &str, value: String, quota: usize) -> Result<(), &'static str> {
+        self.set_utf16(&key.into(), value.as_str().into(), quota)
+    }
+    pub fn set_utf16(
+        &self,
+        key: &StorageString,
+        value: StorageString,
+        quota: usize,
+    ) -> Result<(), &'static str> {
         match self.insert(key, value, quota, None) {
             Outcome::Closed => Err("Storage is closed"),
             Outcome::Quota(_) => Err("The partition local storage quota was exceeded"),
@@ -374,6 +443,9 @@ impl StorageArea {
         }
     }
     pub fn delete(&self, key: &str) -> Result<bool, &'static str> {
+        self.delete_utf16(&key.into())
+    }
+    pub fn delete_utf16(&self, key: &StorageString) -> Result<bool, &'static str> {
         let mut a = self.area.lock().unwrap();
         if a.closed {
             return Err("Storage is closed");
@@ -382,8 +454,8 @@ impl StorageArea {
             return Ok(false);
         };
         a.order.remove(&id);
-        a.usage -= utf16_bytes(key) + utf16_bytes(&v);
-        a.held -= NODE_BYTES + key.len() + v.len();
+        a.usage -= key.bytes() + v.bytes();
+        a.held -= NODE_BYTES + key.bytes() + v.bytes();
         a.shrink();
         (self.changed)();
         Ok(true)
@@ -449,7 +521,7 @@ fn with_area<R>(local: bool, g: usize, f: impl FnOnce(&mut Area, usize) -> (R, b
         if !area.loaded {
             area.loaded = true;
             match host() {
-                Some(h) => area.entries = h.load(),
+                Some(h) => area.entries = h.load_utf16(),
                 None => advise_no_host(),
             }
         }
@@ -459,7 +531,7 @@ fn with_area<R>(local: bool, g: usize, f: impl FnOnce(&mut Area, usize) -> (R, b
         let (out, dirty) = f(&mut area, quota);
         if dirty {
             if let Some(h) = host() {
-                h.store(&area.entries);
+                h.store_utf16(&area.entries);
             }
         }
         out
@@ -629,14 +701,14 @@ unsafe fn storage_key(g: *mut c_void, cf: *mut c_void) -> u64 {
             .order
             .values()
             .nth(idx as usize)
-            .map(ToString::to_string)
+            .cloned()
     } else {
         with_area(local, ctx, |a, _| {
             (a.entries.get(idx as usize).map(|(k, _)| k.clone()), false)
         })
     };
     match found {
-        Some(k) => js_string(g, &k),
+        Some(k) => js_string16(g, k.units()),
         None => NULL,
     }
 }
@@ -644,18 +716,18 @@ unsafe fn storage_key(g: *mut c_void, cf: *mut c_void) -> u64 {
 #[crate::host_fn]
 unsafe fn storage_get_item(g: *mut c_void, cf: *mut c_void) -> u64 {
     let (local, ctx, c) = this_storage!(g, cf, "getItem");
-    let Some(key) = read_string(g, cf_arg(cf, 0)) else {
+    let Some(key) = dom_string(g, cf_arg(cf, 0)) else {
         return UNDEF;
     };
     let found = if let Some(b) = c.binding(local) {
-        b.area.get(&key)
+        b.area.get_utf16(&key)
     } else {
         with_area(local, ctx, |a, _| {
             (a.index_of(&key).map(|i| a.entries[i].1.clone()), false)
         })
     };
     match found {
-        Some(v) => js_string(g, &v),
+        Some(v) => js_string16(g, v.units()),
         None => NULL,
     }
 }
@@ -667,10 +739,10 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
     // behaviour every "I stored an object and got [object Object] back" bug
     // report depends on. A missing second argument really is the string
     // "undefined", not a removal.
-    let Some(key) = read_string(g, cf_arg(cf, 0)) else {
+    let Some(key) = dom_string(g, cf_arg(cf, 0)) else {
         return UNDEF;
     };
-    let Some(value) = read_string(g, cf_arg(cf, 1)) else {
+    let Some(value) = dom_string(g, cf_arg(cf, 1)) else {
         return UNDEF;
     };
 
@@ -688,8 +760,9 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
         Outcome::Quota(quota) => throw_quota_exceeded(
             g,
             &format!(
-                "Failed to execute 'setItem' on 'Storage': Setting the value of '{key}' exceeded \
+                "Failed to execute 'setItem' on 'Storage': Setting the value of '{}' exceeded \
                  the quota ({} KiB).",
+                key.to_string_lossy(),
                 quota / 1024
             ),
         ),
@@ -699,11 +772,11 @@ unsafe fn storage_set_item(g: *mut c_void, cf: *mut c_void) -> u64 {
 #[crate::host_fn]
 unsafe fn storage_remove_item(g: *mut c_void, cf: *mut c_void) -> u64 {
     let (local, ctx, c) = this_storage!(g, cf, "removeItem");
-    let Some(key) = read_string(g, cf_arg(cf, 0)) else {
+    let Some(key) = dom_string(g, cf_arg(cf, 0)) else {
         return UNDEF;
     };
     if let Some(b) = c.binding(local) {
-        if let Err(e) = b.area.delete(&key) {
+        if let Err(e) = b.area.delete_utf16(&key) {
             return throw_type_error(g, e);
         }
         return UNDEF;
@@ -950,8 +1023,8 @@ unsafe fn named_keys(g: *mut c_void, cf: *mut c_void) -> u64 {
     let c = classes(g);
     if let Some(data) = host_data::<StorageData>(g, c.storage_class, obj) {
         if let Some(b) = c.binding(data.local) {
-            for (i, key) in b.area.keys().iter().enumerate() {
-                set_i(g, out, i as u32, js_string(g, key));
+            for (i, key) in b.area.keys_utf16().iter().enumerate() {
+                set_i(g, out, i as u32, js_string16(g, key.units()));
             }
             return out;
         }
@@ -1172,10 +1245,24 @@ mod tests {
     fn the_quota_is_counted_in_utf16_bytes_like_a_browser() {
         // The number an app's "am I near the limit" check is written against.
         // ASCII is 2 bytes/char here, not 1 — a browser charges the same.
-        assert_eq!(utf16_bytes("abc"), 6);
+        assert_eq!(StorageString::from("abc").bytes(), 6);
         // Astral characters are surrogate PAIRS: 2 code units, 4 bytes.
-        assert_eq!(utf16_bytes("\u{1F600}"), 4);
-        assert_eq!(utf16_bytes(""), 0);
+        assert_eq!(StorageString::from("\u{1F600}").bytes(), 4);
+        assert_eq!(StorageString::from("").bytes(), 0);
+    }
+
+    #[test]
+    fn scoped_quota_counts_unpaired_units_across_snapshots() {
+        let a = StorageArea::default();
+        let k = StorageString::from(vec![0xd800]);
+        let v = StorageString::from(vec![0xdc00, 0xd800]);
+        a.set_utf16(&k, v.clone(), 6).unwrap();
+        let restored = StorageArea::from_utf16(a.snapshot_utf16(), || {}).unwrap();
+        assert_eq!(restored.get_utf16(&k), Some(v));
+        assert_eq!(restored.usage(), 6);
+        assert!(restored.set("x", String::new(), 6).is_err());
+        assert!(restored.delete_utf16(&k).unwrap());
+        assert_eq!(restored.usage(), 0);
     }
 
     #[test]
@@ -1194,11 +1281,11 @@ mod tests {
         for k in ["z", "a", "m"] {
             a.entries.push((k.into(), k.into()));
         }
-        assert_eq!(a.index_of("z"), Some(0));
-        assert_eq!(a.index_of("a"), Some(1));
-        assert_eq!(a.index_of("m"), Some(2));
-        assert_eq!(a.index_of("Z"), None, "keys are case-sensitive");
-        assert_eq!(a.index_of(""), None);
+        assert_eq!(a.index_of(&"z".into()), Some(0));
+        assert_eq!(a.index_of(&"a".into()), Some(1));
+        assert_eq!(a.index_of(&"m".into()), Some(2));
+        assert_eq!(a.index_of(&"Z".into()), None, "keys are case-sensitive");
+        assert_eq!(a.index_of(&"".into()), None);
     }
 
     /// A host that records what it was asked to persist — the shape every
@@ -1261,11 +1348,11 @@ mod tests {
             quota: 1024,
         };
         let mut area = Area {
-            entries: h.load(),
+            entries: h.load_utf16(),
             loaded: true,
         };
         area.entries.push(("b".into(), "2".into()));
-        h.store(&area.entries);
+        h.store_utf16(&area.entries);
         let writes = h.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(
@@ -1359,6 +1446,29 @@ mod jsc_tests {
         s(&c, "localStorage.removeItem('a')");
         s(&c, "localStorage.clear()");
         assert_eq!(s(&c, "localStorage.length"), "0");
+    }
+
+    #[test]
+    fn storage_keys_and_values_keep_every_code_unit() {
+        let (c, _guard) = fresh();
+        assert_eq!(
+            s(
+                &c,
+                r#"(() => {
+            const keys = ["\ud800", "\udc00", "\udc00\ud800", "\ud800\udc00", "\ufffd"];
+            return [localStorage, sessionStorage].every(area => {
+                keys.forEach(k => area.setItem(k, {toString: () => k}));
+                const names = Object.keys(area);
+                if (area.length !== keys.length || !keys.every((k, i) =>
+                    area.key(i) === k && names[i] === k && area[k] === k && area.getItem(k) === k
+                )) return false;
+                area.removeItem(keys[0]);
+                return area.getItem(keys[0]) === null && area[keys[4]] === keys[4];
+            });
+        })()"#
+            ),
+            "true"
+        );
     }
 
     #[test]
