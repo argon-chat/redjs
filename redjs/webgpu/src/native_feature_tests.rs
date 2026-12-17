@@ -1197,8 +1197,7 @@ fn webgpu_shader_sets_bind_acceleration_structures_and_texture_arrays_with_their
     );
 }
 
-/// `testdata/fill.dxil`: redslangc 0.2.0's shader model 6.0 DXIL of
-/// `output[id.x] = id.x * 7 + 3` over `@group(0) @binding(0) var<storage, read_write>`.
+/// `testdata/fill.dxil` is the raw shader model 6.0 blob for `testdata/fill.wgsl`.
 #[cfg(windows)]
 #[test]
 fn webgpu_a_forced_shader_model_without_a_dxc_runs_dxil_and_explains_wgsl() {
