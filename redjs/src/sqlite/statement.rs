@@ -34,19 +34,37 @@ pub struct Statement {
     db: Rc<Connection>,
 }
 impl Connection {
-    pub fn prepare(self: &Rc<Self>, sql: &str) -> Result<Statement, Error> {
-        let sql = cstring(sql)?;
+    /// Prepares the first statement and returns the unconsumed SQL, using SQLite's parser.
+    pub fn prepare_next<'a>(self: &Rc<Self>, sql: &'a str) -> Result<(Statement, &'a str), Error> {
+        if sql.is_empty() {
+            return Err(Error::new(1, "Provide a non-empty SQL statement"));
+        }
+        if sql.contains('\0') {
+            return Err(Error::new(21, "SQLite names and SQL cannot contain NUL"));
+        }
+        let n = i32::try_from(sql.len()).map_err(|_| Error::new(18, "SQL text is too long"))?;
         let mut raw = ptr::null_mut();
+        let mut tail = ptr::null();
         scope::take_refusal();
-        // SAFETY: prepare copies the terminated SQL. The returned statement retains its connection.
-        self.check(unsafe { rjs_sql_prepare(self.raw, sql.as_ptr(), -1, &mut raw) })?;
+        // SAFETY: SQLite reads at most n bytes and copies the statement before returning.
+        self.check(unsafe {
+            rjs_sql_prepare_tail(self.raw, sql.as_ptr().cast(), n, &mut raw, &mut tail)
+        })?;
         if raw.is_null() {
             return Err(Error::new(1, "Provide a non-empty SQL statement"));
         }
-        Ok(Statement {
+        let st = Statement {
             raw,
             db: self.clone(),
-        })
+        };
+        let consumed = (tail as usize).wrapping_sub(sql.as_ptr() as usize);
+        let rest = sql
+            .get(consumed..)
+            .ok_or_else(|| Error::new(1, "Invalid SQL statement boundary"))?;
+        Ok((st, rest))
+    }
+    pub fn prepare(self: &Rc<Self>, sql: &str) -> Result<Statement, Error> {
+        self.prepare_next(sql).map(|(st, _)| st)
     }
 }
 impl Statement {

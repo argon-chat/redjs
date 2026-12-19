@@ -343,3 +343,70 @@ fn general_build() {
         .unwrap();
     assert_eq!(one(&db,"select json_array(title, sqrt(4),date('2020-01-02')) from docs where docs match 'sqlite'"),Value::Text("[\"sqlite\",2.0,\"2020-01-02\"]".into()));
 }
+
+#[test]
+fn interrupt_is_safe_after_close() {
+    use std::sync::Barrier;
+    let t = Fixture::new();
+    let mut db = Connection::open(&t.scope, "", &Default::default()).unwrap();
+    let handle = db.interrupt_handle();
+    let ready = Arc::new(Barrier::new(2));
+    let progress = ready.clone();
+    let once = std::sync::Once::new();
+    db.progress_handler(None, move || {
+        once.call_once(|| {
+            progress.wait();
+            progress.wait();
+        });
+        false
+    });
+    let worker = std::thread::spawn(move || {
+        let result = db.exec(
+            "with recursive c(n) as (values(0) union all select n+1 from c) select sum(n) from c",
+        );
+        assert_eq!(result.unwrap_err().primary, 9);
+        db.exec("select 1").unwrap();
+        db.close().unwrap();
+    });
+    ready.wait();
+    handle.interrupt();
+    ready.wait();
+    worker.join().unwrap();
+    handle.interrupt();
+}
+
+#[test]
+fn prepare_next_follows_sqlite_boundaries() {
+    let t = Fixture::new();
+    let db = t.open("");
+    let (st, tail) = db.prepare_next("select 'λ;'; select 2").unwrap();
+    assert!(st.step().unwrap());
+    assert_eq!(st.column(0), Value::Text("λ;".into()));
+    assert_eq!(one(&db, tail), Value::Integer(2));
+    assert!(db.prepare_next("select 1;\0select 2").is_err());
+}
+
+#[test]
+fn busy_handler_observes_interrupt() {
+    let t = Fixture::new();
+    let writer = t.open("busy");
+    writer.exec("create table t(x);begin immediate").unwrap();
+    let mut db = Connection::open(&t.scope, "busy", &Default::default()).unwrap();
+    let interrupt = db.interrupt_handle();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    db.busy_handler(move |_| {
+        let n = seen.fetch_add(1, Ordering::Relaxed);
+        interrupt.interrupt();
+        n == 0
+    })
+    .unwrap();
+    assert!(db.exec("pragma busy_timeout=1000").is_err());
+    assert!(matches!(
+        db.exec("begin immediate").unwrap_err().primary,
+        5 | 9
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    writer.exec("commit").unwrap();
+    db.exec("begin immediate; commit").unwrap();
+}

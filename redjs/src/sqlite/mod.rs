@@ -12,7 +12,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub struct Error {
@@ -101,15 +101,36 @@ impl Default for OpenOptions {
     }
 }
 type Progress = Box<dyn Fn() -> bool + Send>;
+struct Busy {
+    db: Ptr,
+    retry: Box<dyn Fn(i32) -> bool + Send>,
+}
 struct Watch {
     db: Ptr,
     budget: Option<u64>,
     stop: Progress,
 }
+/// Interrupts a running operation, or does nothing after the connection closes.
+#[derive(Clone)]
+pub struct Interrupt(Arc<Mutex<Option<usize>>>);
+impl Interrupt {
+    pub fn interrupt(&self) {
+        let handle = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = *handle {
+            // SAFETY: sqlite3_interrupt permits concurrent use. The lock excludes close.
+            unsafe { rjs_sql_interrupt(raw as Ptr) }
+        }
+    }
+    fn detach(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
 pub struct Connection {
+    interrupt: Interrupt,
     raw: Ptr,
     _stack: Arc<scope::Stack>,
     progress: Option<Box<Watch>>,
+    busy: Option<Box<Busy>>,
     hook: Option<Box<functions::HookFn>>,
     readonly: bool,
     created: bool,
@@ -147,9 +168,11 @@ impl Connection {
                 return Err(Error::new(rc, "Could not allocate the SQLite connection"));
             }
             let db = Self {
+                interrupt: Interrupt(Arc::new(Mutex::new(Some(raw as usize)))),
                 raw,
                 _stack: stack,
                 progress: None,
+                busy: None,
                 hook: None,
                 readonly: flags == 1,
                 created: created != 0,
@@ -252,6 +275,33 @@ impl Connection {
         // SAFETY: client data on the live connection.
         unsafe { rjs_sql_lock_limits(self.raw) }
     }
+    /// Replaces the timeout with a retry decision for each lock conflict. Interrupt always stops retries.
+    pub fn busy_handler(
+        &mut self,
+        retry: impl Fn(i32) -> bool + Send + 'static,
+    ) -> Result<(), Error> {
+        unsafe extern "C" fn busy(data: Ptr, count: i32) -> i32 {
+            // SAFETY: the live connection owns the boxed callback and SQLite permits checking its interrupt flag.
+            let watch = unsafe { &*data.cast::<Busy>() };
+            // SAFETY: SQLite calls us synchronously while attempting to acquire the lock.
+            let interrupted = || unsafe { rjs_sql_is_interrupted(watch.db) != 0 };
+            catch_unwind(AssertUnwindSafe(|| {
+                !interrupted() && (watch.retry)(count) && !interrupted()
+            }))
+            .unwrap_or(false)
+            .into()
+        }
+        let mut state = Box::new(Busy {
+            db: self.raw,
+            retry: Box::new(retry),
+        });
+        // SAFETY: the allocation stays at the same address until replacement or close.
+        self.check(unsafe {
+            rjs_sql_busy_handler(self.raw, busy, ptr::from_mut(&mut *state).cast())
+        })?;
+        self.busy = Some(state);
+        Ok(())
+    }
     /// `stop` runs every ~10,000 VM steps; returning true interrupts the statement. With a
     /// `budget`, so does this connection's page caches, schemas and statements growing past it.
     pub fn progress_handler(
@@ -327,7 +377,11 @@ impl Connection {
         };
         result.and(restored)
     }
+    pub fn interrupt_handle(&self) -> Interrupt {
+        self.interrupt.clone()
+    }
     pub fn close(mut self) -> Result<(), Error> {
+        self.interrupt.detach();
         // SAFETY: unique ownership precludes a live statement or backup.
         let rc = unsafe { rjs_sql_close(self.raw) };
         if rc == 0 {
@@ -341,6 +395,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            self.interrupt.detach();
             // SAFETY: statements own a connection reference, so all have finalized.
             unsafe {
                 rjs_sql_close(self.raw);
