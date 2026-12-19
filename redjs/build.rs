@@ -18,7 +18,7 @@
 //!    links its own. It is a normal (bundled) static lib, so it lands INSIDE
 //!    the thin redjs.lib and a NativeAOT consumer gets it without listing it.
 //!
-//! 4. With `indexeddb-sqlite` only: compiles `cpp/idb_sqlite.c` — SQLite3
+//! 4. With `indexeddb-sqlite` or `sqlite`: compiles `cpp/sqlite.c` — SQLite3
 //!    Multiple Ciphers (the pinned amalgamation) as ONE
 //!    translation unit whose `sqlite3_*` API is `static`, trimmed to the
 //!    ChaCha20-Poly1305 cipher and size-optimised (-Os, /Gy /Gw so the final
@@ -405,39 +405,44 @@ fn main() {
         .define("MI_CMAKE_BUILD_TYPE", "release");
 
     // --- SQLite3 Multiple Ciphers (IndexedDB on disk) ----------------------
-    // ONE C translation unit, `cpp/idb_sqlite.c`, which #includes the pinned
+    // ONE C translation unit, `cpp/sqlite.c`, which #includes the pinned
     // amalgamation and exports only its
     // own `rjs_sql_*` wrappers: every sqlite3_* function is `static` there.
-    // Only with `indexeddb-sqlite`; without it nothing is checked or compiled.
+    // Both consumers link the same archive.
     //
     // Optimised for SIZE in every profile (/O1): the owner weighs the binary,
     // and the trimmed -O1 object adds ~0.76 MB to an exe where -O2 adds ~1.17
     // (research/reports/m25/indexeddb-p2-impl.md has the numbers, and the
     // benchmarks that say what it costs). /Gy + /Gw put every function and
     // global in its own COMDAT, so the linker drops what nothing reaches.
-    let sqlite = env::var_os("CARGO_FEATURE_INDEXEDDB_SQLITE")
-        .is_some()
-        .then(|| {
-            let mc = fetch::sqlite3mc(&manifest, &pins);
-            let mut sqlite = native_build(false, windows);
-            if windows {
-                sqlite
-                    .flag("/Gy")
-                    .flag("/Gw")
-                    .define("_CRT_SECURE_NO_WARNINGS", None);
-            } else {
-                sqlite.flag("-ffunction-sections").flag("-fdata-sections");
-            }
+    let general = env::var_os("CARGO_FEATURE_SQLITE").is_some();
+    let sqlite = (general || env::var_os("CARGO_FEATURE_INDEXEDDB_SQLITE").is_some()).then(|| {
+        let mc = fetch::sqlite3mc(&manifest, &pins);
+        let mut sqlite = native_build(false, windows);
+        if general {
             sqlite
-                .file("cpp/idb_sqlite.c")
-                .include(&mc)
-                .opt_level_str("s")
-                .flag("-w")
-                .define("NDEBUG", None);
-            println!("cargo:rerun-if-changed=cpp/idb_sqlite.c");
-            println!("cargo:rerun-if-changed={}", mc.join(".redjs-pin").display());
+                .define("RJS_SQL_GENERAL", None)
+                .include(gated_amalgamation(&mc, &out_dir));
+            println!("cargo:rerun-if-changed=cpp/scoped_vfs.h");
+        }
+        if windows {
             sqlite
-        });
+                .flag("/Gy")
+                .flag("/Gw")
+                .define("_CRT_SECURE_NO_WARNINGS", None);
+        } else {
+            sqlite.flag("-ffunction-sections").flag("-fdata-sections");
+        }
+        sqlite
+            .file("cpp/sqlite.c")
+            .include(&mc)
+            .opt_level_str("s")
+            .flag("-w")
+            .define("NDEBUG", None);
+        println!("cargo:rerun-if-changed=cpp/sqlite.c");
+        println!("cargo:rerun-if-changed={}", mc.join(".redjs-pin").display());
+        sqlite
+    });
 
     // The three compile at once; archiving stays in this order so the link
     // lines (GNU ld resolves left to right) come out as before.
@@ -614,6 +619,44 @@ const NO_JIT_LIB: &str = "JavaScriptCoreNoJIT";
 /// `no-jit`: the archive scripts/aot/no-jit.ts made for this engine. Its receipt names the engine,
 /// exactly what the Cargo features leave out and the symbols their
 /// references now point at, which aot_support.cpp defines.
+/// A copy of the amalgamation whose key PRAGMAs and `ATTACH … KEY` go through `cpp/sqlite.c`'s
+/// gates first, so SQL cannot change a general connection's keys behind its API.
+fn gated_amalgamation(mc: &Path, out_dir: &Path) -> PathBuf {
+    const GATES: [(&str, &str); 2] = [
+        (
+            "rc = sqlite3mcFileControlPragma(db, zDb, SQLITE_FCNTL_PRAGMA, (void*)aFcntl);",
+            "rc = rjs_sql_pragma(db, zDb, SQLITE_FCNTL_PRAGMA, (void*)aFcntl);",
+        ),
+        (
+            "rc = sqlite3mcHandleAttachKey(db, zName, zPath, argv[2], &zErrDyn);",
+            "rc = rjs_sql_attach_key(db, zName, zPath, argv[2], &zErrDyn);",
+        ),
+    ];
+    let mut source = fs::read(mc.join("sqlite3mc_amalgamation.c")).expect("sqlite3mc is fetched");
+    for (from, to) in GATES {
+        let from = from.as_bytes();
+        let sites: Vec<usize> = source
+            .windows(from.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == from).then_some(i))
+            .collect();
+        assert_eq!(
+            sites.len(),
+            1,
+            "the sqlite3mc amalgamation no longer has exactly one `{}`; update the gates in build.rs",
+            String::from_utf8_lossy(from)
+        );
+        source.splice(sites[0]..sites[0] + from.len(), to.bytes());
+    }
+    let dir = out_dir.join("sqlite3mc-gated");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sqlite3mc_amalgamation.c");
+    if fs::read(&path).ok().as_deref() != Some(&source[..]) {
+        fs::write(&path, &source).unwrap();
+    }
+    dir
+}
+
 fn no_jit_archive(platform: &str, pins: &[(String, String)]) -> PathBuf {
     println!("cargo:rerun-if-env-changed=REDJS_NO_JIT_DIR");
     assert!(

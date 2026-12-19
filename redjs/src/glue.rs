@@ -151,6 +151,21 @@ extern "C" {
     pub fn rjs_global(g: *mut c_void) -> u64;
     pub fn rjs_global_this(g: *mut c_void) -> u64;
     pub fn rjs_global_reset_prototype(g: *mut c_void, prototype: u64) -> i32;
+    pub fn rjs_plain_object(g: *mut c_void, value: u64) -> i32;
+    pub fn rjs_row_shape(
+        g: *mut c_void,
+        proto: u64,
+        names: *const *mut c_void,
+        n: u32,
+        offsets: *mut u32,
+    ) -> u64;
+    pub fn rjs_row_make(
+        g: *mut c_void,
+        witness: u64,
+        offsets: *const u32,
+        values: *const u64,
+        n: u32,
+    ) -> u64;
     pub fn rjs_lock(g: *mut c_void);
     pub fn rjs_unlock(g: *mut c_void);
     pub fn rjs_drain_microtasks(g: *mut c_void);

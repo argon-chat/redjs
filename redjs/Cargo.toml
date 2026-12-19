@@ -240,6 +240,7 @@ indexeddb = []
 # alone. OFF by default: it is a C compile and ~0.8 MB of code that a
 # consumer with no host to give it a folder would carry for nothing.
 indexeddb-sqlite = ["indexeddb"]
+sqlite = []
 
 # `fetch`'s POOLED transport (webapi/http/pool.rs): HTTP/2 over TLS through
 # ALPN, HTTP/1.1 keep-alive otherwise, per-origin pooling with a browser's
@@ -332,3 +333,7 @@ zip = { version = "9.6", default-features = false, features = ["deflate-flate2"]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[[test]]
+name = "sqlite"
+required-features = ["sqlite"]

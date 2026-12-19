@@ -219,7 +219,18 @@ pub(crate) struct Shared {
     /// The creator's end of the implicit channel.
     outside: Arc<PortCore>,
     running: Mutex<Option<(ContextId, TerminationHandle)>>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
+}
+
+/// Set as soon as the creator requests termination, including during native work.
+pub fn terminating(id: ContextId) -> Option<Arc<AtomicBool>> {
+    registry().lock().unwrap().live.values().find_map(|worker| {
+        let running = worker.running.lock().unwrap();
+        running
+            .as_ref()
+            .filter(|(context, _)| *context == id)
+            .map(|_| worker.stop.clone())
+    })
 }
 
 impl Shared {
@@ -595,7 +606,7 @@ unsafe fn worker_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         },
         outside: Arc::clone(&outside),
         running: Mutex::new(None),
-        stop: AtomicBool::new(false),
+        stop: Arc::new(AtomicBool::new(false)),
     });
     let proto = if is_cell(cf_new_target(cf)) {
         get(g, cf_new_target(cf), "prototype")
