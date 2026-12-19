@@ -680,6 +680,55 @@ fn with_area<R>(local: bool, g: usize, f: impl FnOnce(&mut Area, usize) -> (R, b
     }
 }
 
+pub enum StorageAction {
+    List,
+    Set(StorageString, StorageString),
+    Remove(StorageString),
+    Clear,
+}
+
+pub fn has_unscoped_storage(context: &crate::api::Context) -> bool {
+    classes_reg()
+        .lock()
+        .unwrap()
+        .get(&(context.raw() as usize))
+        .is_some_and(|c| !c.scoped)
+}
+
+/// Access the live, unscoped Web Storage area. Scoped contexts use their own bindings.
+pub fn inspect_area(
+    context: &crate::api::Context,
+    local: bool,
+    action: StorageAction,
+) -> Option<Result<Vec<StorageEntry>, &'static str>> {
+    let g = context.raw() as usize;
+    if !has_unscoped_storage(context) {
+        return None;
+    }
+    Some(with_area(local, g, |area, quota| {
+        let changed = match action {
+            StorageAction::List => return (Ok(area.entries.clone()), false),
+            StorageAction::Set(key, value) => {
+                let (outcome, changed) = put(area, quota, &key, value);
+                if matches!(outcome, Outcome::Quota(_)) {
+                    return (Err("storage quota exceeded"), false);
+                }
+                changed
+            }
+            StorageAction::Remove(key) => area.index_of(&key).is_some_and(|i| {
+                area.entries.remove(i);
+                true
+            }),
+            StorageAction::Clear => {
+                let changed = !area.entries.is_empty();
+                area.entries.clear();
+                changed
+            }
+        };
+        (Ok(Vec::new()), changed)
+    }))
+}
+
 /// Test-only reset of the process-global `localStorage` area, so one test's
 /// keys are not another's fixture. Not part of the web surface.
 #[cfg(test)]
@@ -1545,6 +1594,26 @@ mod jsc_tests {
         *WRITES.lock().unwrap() = 0;
         reset_local_for_tests();
         (ctx(), guard)
+    }
+
+    #[test]
+    fn native_access_and_js_share_the_same_areas() {
+        let (c, _guard) = fresh();
+        for (local, area) in [(true, "localStorage"), (false, "sessionStorage")] {
+            ok(&c, &format!("({area}.setItem('k','js'), true)"));
+            let entries = inspect_area(&c, local, StorageAction::List)
+                .unwrap()
+                .unwrap();
+            assert_eq!(entries, vec![("k".into(), "js".into())]);
+            inspect_area(&c, local, StorageAction::Set("k".into(), "host".into()))
+                .unwrap()
+                .unwrap();
+            ok(&c, &format!("{area}.getItem('k') === 'host'"));
+            inspect_area(&c, local, StorageAction::Remove("k".into()))
+                .unwrap()
+                .unwrap();
+            ok(&c, &format!("{area}.length === 0"));
+        }
     }
 
     #[test]
