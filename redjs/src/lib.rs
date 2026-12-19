@@ -39,6 +39,8 @@ pub mod icu;
 pub mod module_loader;
 pub mod profiling;
 pub mod realm;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod trampoline;
 pub mod unicode;
 pub mod web;

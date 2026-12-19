@@ -33,7 +33,7 @@ jobs:
             features: ''
           # GPU tests need hardware. All other stable APIs run.
           - name: web
-            features: audio,audio-codecs-extra,svg-images,canvas,indexeddb-sqlite,storages,clipboard,battery,net-h2,workers,webcrypto
+            features: audio,audio-codecs-extra,svg-images,canvas,indexeddb-sqlite,sqlite,storages,clipboard,battery,net-h2,workers,webcrypto
     defaults:
       run:
         shell: bash
@@ -84,6 +84,17 @@ jobs:
             skip=(-- --skip real_graph_ --skip processing_defaults_on_as_in_chrome --skip the_destination_node_is_a_track)
           fi
           cargo "${args[@]}" "${skip[@]}"
+      - name: Check SQLite symbol visibility
+        if: matrix.suite.name == 'web'
+        working-directory: redjs/redjs
+        run: |
+          set -eo pipefail
+          archive=$(find target -name libredjs_sqlite.a -print -quit)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            nm -gU "$archive" | awk 'NF == 3 { sub(/^_/, "", $3); print $3 }'
+          else
+            nm -g --defined-only "$archive" | awk 'NF == 3 { print $3 }'
+          fi | awk '/^rjs_sql_open_v2$/ { found=1 } !/^(rjs_|redjs_)/ { print; bad=1 } END { exit (bad || !found) }'
       - name: Check host callback ABI
         if: matrix.suite.name == 'core'
         working-directory: redjs/redjs

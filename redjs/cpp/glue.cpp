@@ -3562,6 +3562,57 @@ struct JsonBuilder {
 
 } // namespace
 
+extern "C" int32_t rjs_plain_object(void* g, uint64_t value)
+{
+    auto* go = G(g);
+    auto& vm = go->vm();
+    RjsLock lock(vm);
+    auto* object = dynamicDowncast<JSFinalObject>(JSValue::decode(value));
+    if (!object)
+        return 0;
+    auto proto = object->getPrototypeDirect();
+    return proto.isNull() || proto == go->objectPrototype();
+}
+
+extern "C" uint64_t rjs_row_shape(void* g, uint64_t proto, void* const* names, uint32_t n, uint32_t* offsets)
+{
+    auto* go = G(g);
+    auto& vm = go->vm();
+    RjsLock lock(vm);
+    if (!n || n > JSFinalObject::maxInlineCapacity)
+        return 0;
+    auto base = JSValue::decode(proto);
+    auto* prototype = base.isObject() ? asObject(base) : go->objectPrototype();
+    auto* initial = go->structureCache().emptyObjectStructureForPrototype(go, prototype, n);
+    auto* row = constructEmptyObject(vm, initial);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& id = *static_cast<Identifier*>(names[i]);
+        if (parseIndex(id))
+            return 0;
+        row->putDirect(vm, id, jsUndefined());
+    }
+    auto* structure = row->structure();
+    if (structure->isDictionary() || structure->outOfLineCapacity())
+        return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        auto offset = structure->get(vm, *static_cast<Identifier*>(names[i]));
+        if (!isValidOffset(offset))
+            return 0;
+        offsets[i] = offset;
+    }
+    return JSValue::encode(row);
+}
+
+extern "C" uint64_t rjs_row_make(void* g, uint64_t witness, const uint32_t* offsets, const uint64_t* values, uint32_t n)
+{
+    auto& vm = G(g)->vm();
+    RjsLock lock(vm);
+    auto* row = constructEmptyObject(vm, asObject(JSValue::decode(witness))->structure());
+    for (uint32_t i = 0; i < n; ++i)
+        row->putDirectOffset(vm, offsets[i], JSValue::decode(values[i]));
+    return JSValue::encode(row);
+}
+
 // A value from the flat encoding the Rust side writes (tags above; numbers,
 // lengths and counts little-endian; a field key the address and length of a
 // string that lives as long as the process). `blobs`: an array whose element
