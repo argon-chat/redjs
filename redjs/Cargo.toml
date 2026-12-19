@@ -1,6 +1,6 @@
 [package]
 name = "redjs"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 build = "build.rs"
@@ -40,7 +40,7 @@ name = "native_dispatch"
 harness = false
 
 [dependencies]
-redjs-macros = { path = "macros", version = "0.13.0" }
+redjs-macros = { path = "macros", version = "0.14.0" }
 # Image decoding for the web shim (HTMLImageElement / createImageBitmap).
 # Pure-Rust decoders only; matches the formats apps actually ship.
 url = "2"
