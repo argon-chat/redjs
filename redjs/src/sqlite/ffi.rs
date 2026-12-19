@@ -65,6 +65,20 @@ unsafe extern "C" {
     pub fn rjs_sql_changes64(db: Ptr) -> i64;
     pub fn rjs_sql_last_insert_rowid(db: Ptr) -> i64;
     pub fn rjs_sql_error_offset(db: Ptr) -> i32;
+    pub fn rjs_sql_interrupt(db: Ptr);
+    pub fn rjs_sql_prepare_tail(
+        db: Ptr,
+        sql: *const c_char,
+        n: i32,
+        out: *mut Ptr,
+        tail: *mut *const c_char,
+    ) -> i32;
+    pub fn rjs_sql_is_interrupted(db: Ptr) -> i32;
+    pub fn rjs_sql_busy_handler(
+        db: Ptr,
+        retry: unsafe extern "C" fn(Ptr, i32) -> i32,
+        data: Ptr,
+    ) -> i32;
     pub fn rjs_sql_busy_timeout(db: Ptr, ms: i32) -> i32;
     pub fn rjs_sql_limit(db: Ptr, n: i32) -> i32;
     pub fn rjs_sql_db_filename(db: Ptr) -> *const c_char;

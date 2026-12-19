@@ -19,6 +19,7 @@ pub struct FunctionOptions {
     pub arity: i32,
     pub deterministic: bool,
     pub direct_only: bool,
+    pub innocuous: bool,
 }
 pub(super) type HookFn = Box<dyn Fn(Operation, &str, &str, i64) + Send>;
 type Callback = Box<dyn Fn(Phase, &mut u64, &[Value]) -> Result<Value, String> + Send>;
@@ -88,8 +89,9 @@ impl Connection {
         f: Callback,
     ) -> Result<(), Error> {
         let name = cstring(name)?;
-        let flags =
-            if opts.deterministic { 0x800 } else { 0 } | if opts.direct_only { 0x80000 } else { 0 };
+        let flags = if opts.deterministic { 0x800 } else { 0 }
+            | if opts.direct_only { 0x80000 } else { 0 }
+            | if opts.innocuous { 0x200000 } else { 0 };
         let data = Box::into_raw(Box::new(f)).cast();
         // SAFETY: SQLite takes ownership of data and calls destroy on replacement or close.
         self.check(unsafe {

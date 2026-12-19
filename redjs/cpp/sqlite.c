@@ -290,6 +290,14 @@ void rjs_sql_free(void *p) { sqlite3_free(p); }
 rjs_i64 rjs_sql_changes64(sqlite3 *db) { return sqlite3_changes64(db); }
 rjs_i64 rjs_sql_last_insert_rowid(sqlite3 *db) { return sqlite3_last_insert_rowid(db); }
 int rjs_sql_error_offset(sqlite3 *db) { return sqlite3_error_offset(db); }
+int rjs_sql_prepare_tail(sqlite3 *db, const char *sql, int n, sqlite3_stmt **out, const char **tail) {
+  return sqlite3_prepare_v3(db, sql, n, SQLITE_PREPARE_PERSISTENT, out, tail);
+}
+int rjs_sql_busy_handler(sqlite3 *db, int (*retry)(void *, int), void *data) {
+  int rc = sqlite3_set_clientdata(db, "rjs-busy", (void *)1, 0);
+  return rc ? rc : sqlite3_busy_handler(db, retry, data);
+}
+int rjs_sql_is_interrupted(sqlite3 *db) { return sqlite3_is_interrupted(db); }
 int rjs_sql_busy_timeout(sqlite3 *db, int ms) { return sqlite3_busy_timeout(db, ms); }
 void rjs_sql_interrupt(sqlite3 *db) { sqlite3_interrupt(db); }
 void rjs_sql_progress_handler(sqlite3 *db, int (*stop)(void *), void *data) {
@@ -361,6 +369,8 @@ static int rjs_sql_pragma(sqlite3 *db, const char *zDb, int op, void *arg) {
     why = "PRAGMA %s is not available: set the key with the key option or rekey()";
   else if (a[2] && rjsNamed(a[1], process))
     why = "PRAGMA %s would change every connection in the process";
+  else if (a[2] && sqlite3StrICmp(a[1], "busy_timeout") == 0 && sqlite3_get_clientdata(db, "rjs-busy"))
+    why = "PRAGMA %s would replace the busy handler. Set busyTimeout when opening the connection";
   else if (a[2] && rjsNamed(a[1], limits) && sqlite3_get_clientdata(db, "rjs-limits"))
     why = "PRAGMA %s is set by the isolate's memory limit";
   if (!why) return sqlite3mcFileControlPragma(db, zDb, op, arg);
