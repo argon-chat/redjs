@@ -426,6 +426,33 @@ fn canvas_text_renders_real_font_outlines_and_strokes_independently() {
 }
 
 #[test]
+fn canvas_text_metrics_match_roboto_at_40px() {
+    let c = ctx();
+    text_canvas(&c, 200, 100);
+    for (text, width, left, right, ascent, descent) in [
+        ("Hg", 50.9961, -3.3008, 48.2617, 28.4375, 8.3398),
+        ("AV office", 158.8867, -0.5664, 157.4219, 30.4102, 0.3906),
+    ] {
+        s(&c, &format!("globalThis.m = cx.measureText('{text}'); 0"));
+        for (field, expected) in [
+            ("width", width),
+            ("actualBoundingBoxLeft", left),
+            ("actualBoundingBoxRight", right),
+            ("actualBoundingBoxAscent", ascent),
+            ("actualBoundingBoxDescent", descent),
+            ("fontBoundingBoxAscent", 37.1094),
+            ("fontBoundingBoxDescent", 9.7656),
+        ] {
+            let actual = s(&c, &format!("m.{field}")).parse::<f64>().unwrap();
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "{text} {field}: expected {expected}, got {actual}"
+            );
+        }
+    }
+}
+
+#[test]
 fn canvas_text_metrics_use_proportional_advances_ink_bounds_and_baselines() {
     let c = ctx();
     text_canvas(&c, 200, 100);
