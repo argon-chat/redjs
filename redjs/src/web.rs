@@ -899,6 +899,9 @@ pub fn pump_budget_us() -> u32 {
 /// usually lands sooner.
 const SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
+/// How much a small heap grows before the pump collects it fully.
+const GROWN: u64 = 8 << 20;
+
 /// Every source, within one budget. Cheap when nothing is in flight: one
 /// relaxed load per source.
 unsafe fn drain_sources(g: *mut c_void, flags: u32) {
@@ -1333,6 +1336,17 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     let _profile_context = crate::profiling::ContextScope::enter(g as usize);
     let _profile = crate::profiling::span("native", "JavaScript task pump");
     let now = now_ms();
+    #[cfg(feature = "debugger")]
+    if crate::debugger::blocks_pump(g) {
+        if !stats.is_null() {
+            *stats = RjsPumpStats {
+                now,
+                next_timer_deadline: -1.0,
+                ..Default::default()
+            };
+        }
+        return;
+    }
     let key = g as usize;
     let mut timers_fired = 0u32;
     let mut raf_fired = 0u32;
@@ -1561,6 +1575,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     if flags & PUMP_REALM == 0 && glue::rjs_in_js(g) == 0 {
         let started = Instant::now();
         glue::rjs_run_loop_cycle();
+        glue::rjs_collect_grown(g, GROWN);
         let us = started.elapsed().as_micros() as u64;
         RUN_LOOP_US.fetch_add(us, Ordering::Relaxed);
         RUN_LOOP_MAX_US.fetch_max(us, Ordering::Relaxed);
@@ -1792,6 +1807,29 @@ mod native_from_tests {
             1,
             "the task was dropped, not parked"
         );
+    }
+
+    /// The entries of a Map that replaces them outlive young collections.
+    #[test]
+    fn a_heap_that_has_grown_is_collected_fully() {
+        let c = crate::webapi::testing::ctx();
+        let g = c.raw();
+        crate::webapi::testing::s(
+            &c,
+            "globalThis.cache = new Map(); globalThis.n = 0;
+             globalThis.step = () => { for (let i = 0; i < 500; i++, n++) { cache.delete(n - 64); cache.set(n, new Array(32).fill(n)); } return 0; }; 0",
+        );
+        c.gc();
+        let before = c.gc_stats().full_collections;
+        // 20 MB of entries: JSC alone lets a small heap reach 32 MB.
+        for _ in 0..100 {
+            crate::webapi::testing::s(&c, "step()");
+            unsafe {
+                crate::ffi::redjs_gc(g, 1);
+                crate::ffi::redjs_pump(g, PUMP_TIMERS | PUMP_MICROTASKS, core::ptr::null_mut());
+            }
+        }
+        assert!(c.gc_stats().full_collections > before);
     }
 
     /// An embedder that stops pumping while idle is told when the next work is due, and woken for

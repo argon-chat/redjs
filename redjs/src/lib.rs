@@ -32,6 +32,8 @@ pub mod api;
 pub mod bytecode;
 pub mod capi;
 pub mod context;
+#[cfg(feature = "debugger")]
+pub mod debugger;
 pub mod errors;
 pub mod ffi;
 pub mod glue;
