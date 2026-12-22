@@ -151,7 +151,10 @@ pub(crate) use sock::Wait;
 pub mod pool;
 
 pub mod cache;
+pub(crate) mod conditions;
 pub mod tls;
+
+pub use conditions::{set_conditions, Conditions};
 
 /// Response heads larger than this are a malformed or hostile peer.
 pub(crate) const MAX_HEAD: usize = 64 * 1024;
@@ -1117,6 +1120,7 @@ impl<'a> Hops<'a> {
                 u.scheme()
             )));
         }
+        conditions::admit(u.as_str())?;
         // The jar, per hop: this hop's cookies on the way out, this hop's
         // Set-Cookie on the way back — before the redirect is followed, so the
         // next hop already sees what this one set.
@@ -1668,7 +1672,14 @@ fn round_trip(
     redirected: bool,
 ) -> Result<(Head, Vec<u8>, Option<std::net::SocketAddr>), HttpError> {
     let u = &hop.url;
-    let mut stream = connect(u, &hop.trust, req.connect_timeout, cancel, hop.address.clone())?;
+    conditions::open_blocking(cancel)?;
+    let mut stream = connect(
+        u,
+        &hop.trust,
+        req.connect_timeout,
+        cancel,
+        hop.address.clone(),
+    )?;
     stream.set_wait(Wait::Block {
         budget: req.io_timeout,
     });
@@ -1681,7 +1692,9 @@ fn round_trip(
         .write_all(head_part)
         .map_err(|e| map_io(cancel, e, "request write"))?;
     let mut sent = 0usize;
-    for piece in body_part.chunks(64 * 1024) {
+    let step = conditions::active().map_or(usize::MAX, |a| a.step(conditions::Way::Up));
+    for piece in body_part.chunks(step.min(64 * 1024)) {
+        conditions::pace_blocking(conditions::Way::Up, piece.len(), cancel)?;
         stream
             .write_all(piece)
             .map_err(|e| map_io(cancel, e, "request write"))?;
@@ -1694,6 +1707,7 @@ fn round_trip(
         .flush()
         .map_err(|e| map_io(cancel, e, "request write"))?;
 
+    let mut stream = conditions::Paced(&mut stream, cancel);
     let (head, rest) = read_head(&mut stream, cancel)?;
 
     // 1xx informational responses are not the answer — read past them.
