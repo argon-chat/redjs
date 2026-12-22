@@ -616,7 +616,7 @@ fn webgpu_rejected_native_presentation_falls_back_to_bounded_readback() {
 
 #[test]
 fn webgpu_native_presentation_resize_and_withdrawal_do_not_revive_old_frames() {
-    let host = HostGuard::new();
+    let _host = HostGuard::new();
     canvas::set_presenter(Some(Arc::new(TestPresenter {
         drops: Default::default(),
         source: Default::default(),
@@ -646,7 +646,6 @@ fn webgpu_native_presentation_resize_and_withdrawal_do_not_revive_old_frames() {
     unsafe { pump(&c) };
     assert!(canvas::present(9001012, 0).is_none());
     assert_eq!(canvas::presentation_stats().0, paused.0);
-    idle(&host.gpu);
     canvas::register_present(9001012);
     unsafe { pump(&c) };
     let (_, fresh) = canvas::present(9001012, 0).unwrap();
@@ -886,4 +885,44 @@ fn webgpu_native_frames_reach_the_host_finished_while_the_gpu_is_behind() {
     );
     canvas::unregister_present(key);
     ok(&c, "gpu.unconfigure();d.destroy();true");
+}
+
+#[test]
+fn webgpu_canvas_reset_every_frame_shows_its_frames_while_the_gpu_is_behind() {
+    let host = HostGuard::new();
+    canvas::set_presenter(Some(Arc::new(TestPresenter {
+        drops: Default::default(),
+        source: Default::default(),
+        fail: false,
+    })));
+    let _reset = PresenterReset;
+    let c = ctx();
+    for (key, reset) in [
+        (9_001_023, "__rjs_webgpu_resize(gpu,1+frames%2,1);"),
+        (9_001_024, "gpu.configure({device:d,format:'rgba8unorm'});"),
+    ] {
+        let page = LOOP.replace("frames++;", &format!("frames++;{reset}"));
+        assert_eq!(
+            run_canvas(
+                &c,
+                &format!("globalThis.gpu=__rjs_webgpu_context({{}},1,1,{key});{page}")
+            ),
+            "true"
+        );
+        pump_frame(&c);
+        let done = occupy(&host.gpu);
+        let start = number(&c, "frames");
+        for _ in 0..20 {
+            pump_frame(&c);
+            let (_, shown) = canvas::present(key, 0).unwrap();
+            assert!(shown.native.is_some(), "the canvas went blank: {reset}");
+        }
+        assert!(!done.load(Ordering::Acquire), "a pump waited for the GPU");
+        assert_eq!(number(&c, "frames") - start, 3);
+        assert_eq!(number(&c, "refused"), 0);
+        idle(&host.gpu);
+        canvas::unregister_present(key);
+        ok(&c, "gpu.unconfigure();d.destroy();true");
+        s(&c, "for(let i=0;i<1e4;i++)cancelAnimationFrame(i);0");
+    }
 }

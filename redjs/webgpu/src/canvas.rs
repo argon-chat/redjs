@@ -922,7 +922,9 @@ fn capture(s: &Arc<Surface>) {
                         NATIVE_FRAMES.fetch_add(1, Ordering::Relaxed);
                         st.drawn = false;
                         let finished = st.in_flight.add(&c.client);
-                        if late {
+                        // After a resize nothing is on screen: a frame that waited would leave the canvas blank,
+                        // and the next resize would drop it.
+                        if late && st.last.native.is_some() {
                             st.upcoming.push_back(Upcoming { frame, finished });
                         } else {
                             st.upcoming.clear();
