@@ -20,6 +20,7 @@
 #include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/FunctionExecutable.h>
 #include <JavaScriptCore/GetterSetter.h>
+#include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/Instruction.h>
 #include <JavaScriptCore/InstructionStream.h>
 #include <JavaScriptCore/Interpreter.h>
@@ -36,7 +37,9 @@
 #include <JavaScriptCore/JSLexicalEnvironment.h>
 #include <JavaScriptCore/JSLock.h>
 #include <JavaScriptCore/JSModuleEnvironment.h>
+#include <JavaScriptCore/JSModuleRecord.h>
 #include <JavaScriptCore/JSWithScope.h>
+#include <JavaScriptCore/MarkedSpaceInlines.h>
 #include <JavaScriptCore/ParserModes.h>
 #include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/SourceProvider.h>
@@ -304,6 +307,7 @@ public:
         if (global->debugger())
             return Status::Occupied;
         attach(global);
+        addModules(global);
         return Status::Ok;
     }
 
@@ -1123,6 +1127,29 @@ private:
     void leaveSteppingMode(void (JSC::Debugger::*set)(SteppingMode))
     {
         (static_cast<JSC::Debugger*>(this)->*set)(static_cast<SteppingMode>(0));
+    }
+
+    // `attach` finds scripts by their functions, and JSC makes those a module declares only when
+    // something reads them.
+    void addModules(JSGlobalObject* global)
+    {
+        Vector<Ref<SourceProvider>> found;
+        {
+            HeapIterationScope iteration(vm().heap);
+            vm().heap.objectSpace().forEachLiveCell(iteration, [&](HeapCell* cell, HeapCell::Kind kind) {
+                if (!isJSCellKind(kind))
+                    return IterationStatus::Continue;
+                auto* module = dynamicDowncast<JSModuleRecord>(static_cast<JSCell*>(cell));
+                if (!module || module->realm() != global)
+                    return IterationStatus::Continue;
+                auto* provider = module->sourceCode().provider();
+                if (provider && !m_scripts.contains(provider->asID()))
+                    found.append(*provider);
+                return IterationStatus::Continue;
+            });
+        }
+        for (auto& provider : found)
+            sourceParsed(global, provider.ptr(), -1, WTF::String());
     }
 
     BreakpointID breakpointHere()

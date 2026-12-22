@@ -218,6 +218,23 @@ fn a_breakpoint_reaches_code_that_was_compiled_before_it() {
 }
 
 #[test]
+fn a_breakpoint_reaches_a_module_whose_functions_nobody_has_read() {
+    let context = context();
+    let functions = "export function f() {\n  return 1;\n}";
+    let main = "import * as lib from 'lib.js';\nglobalThis.call = () => lib.f();";
+    context.provide_module("lib.js", functions).unwrap();
+    context.provide_module("main.js", main).unwrap();
+    context.load_module("main.js").unwrap();
+    pump(&context);
+    let session = attach(&context, go);
+    let breakpoint = Breakpoint::new(Scripts::Url("lib.js".into()), 1, 0);
+    let (_, places) = session.debugger.set_breakpoint(breakpoint).unwrap();
+    assert_eq!(places.len(), 1);
+    assert_eq!(session.number("call()"), 1.0);
+    assert_eq!(session.lines(), [1]);
+}
+
+#[test]
 fn a_breakpoint_by_rule_and_by_script() {
     let session = session(go);
     let rule = |script: &Script| script.url.starts_with("app.js?");
