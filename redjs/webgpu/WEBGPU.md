@@ -169,6 +169,13 @@ bitmap or GPU drawing-buffer allocation. Explicit pixel/image export can wait
 for a GPU snapshot and is capped at 256 MiB; normal presentation never waits
 for readback on the UI thread.
 
+At most three drawn frames of a canvas wait for the GPU. While they do, a pump leaves the
+context's `requestAnimationFrame` callbacks pending, in all of its windows, and runs everything else, so a page
+slows down to the GPU's rate without blocking its thread. `getCurrentTexture()` outside an
+animation frame waits for the GPU instead, for two seconds at most. A native frame drawn
+while an earlier one is unfinished reaches the host once the GPU has finished it, except the
+first after a resize or `configure()`: the canvas is blank until that one.
+
 Canvas formats currently support `rgba8unorm` and `bgra8unorm`, sRGB, standard
 tone mapping, and opaque/premultiplied alpha. Other presentation formats,
 wide-gamut/HDR and extended tone mapping fail explicitly. This bridge returns

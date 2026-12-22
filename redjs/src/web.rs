@@ -136,8 +136,9 @@ struct Scheduler {
 }
 
 /// Schedules a native task on this context's pump (spec-async operations of
-/// the native web API: Image.src loading etc). Runs on the pump thread.
-pub(crate) fn schedule_native(g: *mut c_void, delay_ms: f64, task: NativeTask) {
+/// the native web API: Image.src loading etc). Runs on the pump thread, and is called on it, during
+/// a pump: the embedder is not woken, and learns of the task from [`next_work_ms`].
+pub fn schedule_native(g: *mut c_void, delay_ms: f64, task: NativeTask) {
     let deadline = now_ms() + delay_ms.max(0.0);
     let mut reg = registry().lock().unwrap();
     reg.entry(g as usize)
@@ -1315,6 +1316,22 @@ pub fn idle_work_stats() -> IdleWorkStats {
     }
 }
 
+/// Whether `g`'s animation frame callbacks stay pending, because the GPU is behind on its canvases.
+unsafe fn raf_held(g: *mut c_void, flags: u32) -> bool {
+    if flags & PUMP_REALM != 0 {
+        return false;
+    }
+    let Some(ext) = crate::webapi::gpu_ext::get() else {
+        return false;
+    };
+    let waiting = registry()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .is_some_and(|s| !s.raf.is_empty());
+    waiting && ext.frames_behind(g)
+}
+
 pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     let _profile_context = crate::profiling::ContextScope::enter(g as usize);
     let _profile = crate::profiling::span("native", "JavaScript task pump");
@@ -1440,7 +1457,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     if flags & PUMP_RAF != 0 {
         // Swap the batch out; re-registrations during callbacks land in the
         // fresh vec (next frame).
-        let batch: Vec<(u32, u64)> = {
+        let batch: Vec<(u32, u64)> = if raf_held(g, flags) {
+            Vec::new()
+        } else {
             let mut reg = registry().lock().unwrap();
             core::mem::take(&mut reg.entry(key).or_default().raf)
         };

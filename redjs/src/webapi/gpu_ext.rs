@@ -13,6 +13,9 @@ pub trait GpuExtension: Send + Sync {
     fn forget(&self, gone: crate::context::Gone);
     /// End of a timer/rAF pump: present the canvases drawn this frame.
     unsafe fn pump(&self, g: *mut c_void);
+    /// The GPU still works on the last frames drawn to a canvas of `g`'s: its animation frame
+    /// callbacks wait for the next pump. Never blocks.
+    unsafe fn frames_behind(&self, g: *mut c_void) -> bool;
     /// A `GPUCanvasContext` for an OffscreenCanvas.
     unsafe fn create_context(&self, g: *mut c_void, owner: u64, w: u32, h: u32) -> u64;
     unsafe fn resize(&self, g: *mut c_void, ctx: u64, w: u32, h: u32);

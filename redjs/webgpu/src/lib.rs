@@ -51,6 +51,9 @@ impl redjs::webapi::gpu_ext::GpuExtension for Extension {
     unsafe fn pump(&self, g: *mut c_void) {
         canvas::pump(g);
     }
+    unsafe fn frames_behind(&self, g: *mut c_void) -> bool {
+        canvas::frames_behind(g)
+    }
     unsafe fn create_context(&self, g: *mut c_void, owner: u64, w: u32, h: u32) -> u64 {
         canvas::create(g, owner, w, h, None)
     }

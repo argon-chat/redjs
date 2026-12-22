@@ -662,3 +662,267 @@ fn webgpu_native_presentation_resize_and_withdrawal_do_not_revive_old_frames() {
     ok(&c, "gpu.unconfigure();d.destroy();true");
     canvas::unregister_present(9001012);
 }
+
+/// Keeps the GPU busy for about 400 ms. True once it is done with that.
+fn occupy(gpu: &Arc<crate::backend::Context>) -> Arc<std::sync::atomic::AtomicBool> {
+    let module = gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+                 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+                   var x = id.x;
+                   for (var i = 0u; i < 20000u; i++) { x = x * 1664525u + 1013904223u; }
+                   out[id.x] = x;
+                 }"
+                .into(),
+            ),
+        });
+    let pipeline = gpu
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+    let out = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4 * 64 * 256,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
+    });
+    let submit = |dispatches: u32| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        for _ in 0..dispatches {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(256, 1, 1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+    };
+    let mut dispatches = 1;
+    loop {
+        let started = Instant::now();
+        submit(dispatches);
+        idle(gpu);
+        let took = started.elapsed().as_secs_f64();
+        if took >= 0.05 {
+            dispatches = (f64::from(dispatches) * 0.4 / took).ceil() as u32;
+            break;
+        }
+        dispatches *= 2;
+    }
+    submit(dispatches);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    gpu.queue
+        .on_submitted_work_done(move || flag.store(true, Ordering::Release));
+    done
+}
+fn idle(gpu: &Arc<crate::backend::Context>) {
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+}
+fn number(c: &Context, expression: &str) -> u32 {
+    s(c, expression).parse().unwrap()
+}
+const LOOP: &str = r#"
+      gpu.configure({device:d,format:'rgba8unorm'});
+      globalThis.frames=0;globalThis.refused=0;
+      const frame=()=>{
+        frames++;requestAnimationFrame(frame);
+        try{paintCanvas(gpu,[0,1,0,1]);}catch{refused++;}
+      };
+      requestAnimationFrame(frame);return true;
+"#;
+
+#[test]
+fn webgpu_animation_frames_wait_while_the_gpu_is_behind_on_a_canvas() {
+    let host = HostGuard::new();
+    let c = ctx();
+    for (key, create) in [
+        (
+            Some(9_001_020),
+            "globalThis.gpu=__rjs_webgpu_context({},1,1,9001020);",
+        ),
+        (
+            None,
+            "globalThis.gpu=new OffscreenCanvas(1,1).getContext('webgpu');",
+        ),
+    ] {
+        assert_eq!(run_canvas(&c, &format!("{create}{LOOP}")), "true");
+        for expected in 1..=6 {
+            pump_frame(&c);
+            idle(&host.gpu);
+            assert_eq!(number(&c, "frames"), expected, "a finished frame held one");
+        }
+
+        let done = occupy(&host.gpu);
+        let start = number(&c, "frames");
+        for _ in 0..20 {
+            pump_frame(&c);
+        }
+        let ahead = number(&c, "frames") - start;
+        assert!(!done.load(Ordering::Acquire), "a pump waited for the GPU");
+        assert_eq!(ahead, 3);
+
+        idle(&host.gpu);
+        pump_frame(&c);
+        assert_eq!(number(&c, "frames"), start + ahead + 1);
+
+        // A canvas without a device to wait for holds nothing.
+        let done = occupy(&host.gpu);
+        for _ in 0..4 {
+            pump_frame(&c);
+        }
+        let start = number(&c, "frames");
+        ok(&c, "d.destroy();true");
+        for _ in 0..4 {
+            pump_frame(&c);
+        }
+        assert!(!done.load(Ordering::Acquire));
+        assert_eq!(number(&c, "frames"), start + 4);
+        idle(&host.gpu);
+        ok(&c, "gpu.unconfigure();true");
+        if let Some(key) = key {
+            canvas::unregister_present(key);
+        }
+        s(&c, "for(let i=0;i<1e4;i++)cancelAnimationFrame(i);0");
+    }
+}
+
+#[test]
+fn webgpu_canvas_drawn_by_a_timer_waits_for_the_gpu() {
+    let host = HostGuard::new();
+    let c = ctx();
+    let key = 9_001_021;
+    assert_eq!(
+        run_canvas(
+            &c,
+            r#"
+      globalThis.gpu=__rjs_webgpu_context({},1,1,9001021);
+      gpu.configure({device:d,format:'rgba8unorm'});return true;
+    "#
+        ),
+        "true"
+    );
+    let done = occupy(&host.gpu);
+    for _ in 0..3 {
+        ok(&c, "paintCanvas(gpu,[1,0,0,1]);true");
+        unsafe { pump(&c) };
+    }
+    assert!(!done.load(Ordering::Acquire));
+    ok(&c, "paintCanvas(gpu,[0,0,1,1]);true");
+    assert!(done.load(Ordering::Acquire));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut since = 0;
+    loop {
+        let (generation, image) = frame(&c, key, since, (1, 1));
+        if image.rgba == [0, 0, 255, 255] {
+            break;
+        }
+        since = generation;
+        assert!(Instant::now() < deadline, "the last frame never presented");
+    }
+    canvas::unregister_present(key);
+    ok(&c, "gpu.unconfigure();d.destroy();true");
+}
+
+#[test]
+fn webgpu_native_frames_reach_the_host_finished_while_the_gpu_is_behind() {
+    let host = HostGuard::new();
+    canvas::set_presenter(Some(Arc::new(TestPresenter {
+        drops: Default::default(),
+        source: Default::default(),
+        fail: false,
+    })));
+    let _reset = PresenterReset;
+    let c = ctx();
+    let key = 9_001_022;
+    assert_eq!(
+        run_canvas(
+            &c,
+            r#"
+      globalThis.gpu=__rjs_webgpu_context({},1,1,9001022);
+      gpu.configure({device:d,format:'rgba8unorm'});paintCanvas(gpu,[1,0,0,1]);return true;
+    "#
+        ),
+        "true"
+    );
+    unsafe { pump(&c) };
+    let (first, _) = canvas::present(key, 0).unwrap();
+    idle(&host.gpu);
+    let done = occupy(&host.gpu);
+    ok(&c, "paintCanvas(gpu,[0,1,0,1]);true");
+    unsafe { pump(&c) };
+    let (second, _) = canvas::present(key, first).expect("the GPU had no earlier frame to finish");
+    ok(&c, "paintCanvas(gpu,[0,0,1,1]);true");
+    for _ in 0..5 {
+        unsafe { pump(&c) };
+    }
+    assert!(!done.load(Ordering::Acquire));
+    assert!(canvas::present(key, second).is_none());
+    idle(&host.gpu);
+    unsafe { pump(&c) };
+    let (_, last) = canvas::present(key, second).unwrap();
+    assert_eq!(
+        last.native.as_ref().unwrap().snapshot().unwrap().rgba,
+        vec![0, 0, 255, 255]
+    );
+    canvas::unregister_present(key);
+    ok(&c, "gpu.unconfigure();d.destroy();true");
+}
+
+#[test]
+fn webgpu_canvas_reset_every_frame_shows_its_frames_while_the_gpu_is_behind() {
+    let host = HostGuard::new();
+    canvas::set_presenter(Some(Arc::new(TestPresenter {
+        drops: Default::default(),
+        source: Default::default(),
+        fail: false,
+    })));
+    let _reset = PresenterReset;
+    let c = ctx();
+    for (key, reset) in [
+        (9_001_023, "__rjs_webgpu_resize(gpu,1+frames%2,1);"),
+        (9_001_024, "gpu.configure({device:d,format:'rgba8unorm'});"),
+    ] {
+        let page = LOOP.replace("frames++;", &format!("frames++;{reset}"));
+        assert_eq!(
+            run_canvas(
+                &c,
+                &format!("globalThis.gpu=__rjs_webgpu_context({{}},1,1,{key});{page}")
+            ),
+            "true"
+        );
+        pump_frame(&c);
+        let done = occupy(&host.gpu);
+        let start = number(&c, "frames");
+        for _ in 0..20 {
+            pump_frame(&c);
+            let (_, shown) = canvas::present(key, 0).unwrap();
+            assert!(shown.native.is_some(), "the canvas went blank: {reset}");
+        }
+        assert!(!done.load(Ordering::Acquire), "a pump waited for the GPU");
+        assert_eq!(number(&c, "frames") - start, 3);
+        assert_eq!(number(&c, "refused"), 0);
+        idle(&host.gpu);
+        canvas::unregister_present(key);
+        ok(&c, "gpu.unconfigure();d.destroy();true");
+        s(&c, "for(let i=0;i<1e4;i++)cancelAnimationFrame(i);0");
+    }
+}
