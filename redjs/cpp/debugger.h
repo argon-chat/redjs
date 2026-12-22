@@ -20,3 +20,5 @@ void rjsDebuggerKeepAwaitSteps();
 void rjsDebuggerInterrupt(JSC::VM&);
 // The VM is about to be destroyed.
 void rjsDebuggerForgetVM(JSC::VM&);
+// After a host function: goes on ending an evaluation that was stopped.
+void rjsDebuggerStopAgain(JSC::VM&);

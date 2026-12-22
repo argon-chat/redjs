@@ -48,6 +48,7 @@
 #include <JavaScriptCore/SymbolTable.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMEntryScope.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/WeakInlines.h>
@@ -359,7 +360,7 @@ public:
 
     void requestPause()
     {
-        if (m_closed || isPaused())
+        if (m_closed || m_inPause)
             return;
         m_requested = true;
         settle();
@@ -384,16 +385,25 @@ public:
 
     void trapped()
     {
-        if (!isPaused()) {
+        // JSC counts as paused while it evaluates a condition or a logpoint, too.
+        if (!m_inPause)
             takeRequest();
+        bool stop = m_stop.exchange(false, std::memory_order_acq_rel);
+        if (!isPaused() || (m_inPause && !m_running))
             return;
-        }
         // The pause defers termination for everything run inside it, so what it evaluates is
         // stopped here. An agent's own termination still follows when the pause is over.
-        if (m_stop.exchange(false, std::memory_order_acq_rel) || vm().hasPendingTermination()) {
-            vm().ensureTerminationException();
-            vm().throwTerminationException();
+        if (stop || vm().hasPendingTermination()) {
+            m_stopping = m_running;
+            throwStop();
         }
+    }
+
+    // A host function may have dropped the exception of the script it called.
+    void stopAgain()
+    {
+        if (m_stopping && vm().isEntered())
+            throwStop();
     }
 
     void atRest()
@@ -633,6 +643,9 @@ public:
         auto chain = scopeChain(frame);
         if (index >= chain.size() || !held(handle, value))
             return Status::BadArg;
+        if (vm().executionForbidden() || vm().hasPendingTermination())
+            return Status::Stopped;
+        Run run(*this);
         JSScope* scope = chain[index];
         JSObject* target = scope;
         auto identifier = Identifier::fromString(vm(), name);
@@ -667,7 +680,10 @@ public:
         }
         PutPropertySlot slot(target, true);
         target->methodTable()->put(target, scope->realm(), identifier, value, slot);
-        return takeError(catchScope, error) ? Status::Threw : Status::Ok;
+        bool threw = takeError(catchScope, error);
+        if (m_stopping)
+            return Status::Stopped;
+        return threw ? Status::Threw : Status::Ok;
     }
 
     int32_t evaluate(uint32_t frame, const WTF::String& code, uint32_t* threw, void* out, void (*take)(void*, const Preview*))
@@ -677,12 +693,12 @@ public:
             return Status::BadArg;
         if (vm().executionForbidden() || vm().hasPendingTermination())
             return Status::Stopped;
-        m_stop.store(false, std::memory_order_release);
+        Run run(*this);
         NakedPtr<Exception> exception;
         JSValue result = at->evaluateWithScopeExtension(vm(), code, nullptr, exception);
         if (m_closed)
             return Status::Stale;
-        if (exception && vm().isTerminationException(exception.get()))
+        if (m_stopping || (exception && vm().isTerminationException(exception.get())))
             return Status::Stopped;
         *threw = !!exception;
         give(exception ? exception->value() : result, out, take);
@@ -775,6 +791,37 @@ private:
         ++m_inHook;
         auto leave = makeScopeExit([&] { --m_inHook; });
         return call();
+    }
+
+    // Script that runs for the paused program, which a stop is for.
+    class Run {
+    public:
+        explicit Run(RjsDebugger& debugger)
+            : m_debugger(debugger)
+        {
+            if (!m_debugger.m_running++)
+                m_debugger.m_stop.store(false, std::memory_order_release);
+        }
+        ~Run()
+        {
+            if (!--m_debugger.m_running)
+                m_debugger.m_stopping = false;
+        }
+
+    private:
+        RjsDebugger& m_debugger;
+    };
+
+    void throwStop()
+    {
+        Exception* termination = vm().ensureTerminationException();
+        // This also forbids an agent to run any script again.
+        if (vm().hasPendingTermination()) {
+            vm().throwTerminationException();
+            return;
+        }
+        auto scope = DECLARE_THROW_SCOPE(vm());
+        scope.throwException(vm().entryScope->globalObject(), termination);
     }
 
     struct Found {
@@ -1312,6 +1359,8 @@ private:
     HashMap<BreakpointID, RefPtr<Breakpoint>> m_bound;
     std::atomic<bool> m_wanted { false };
     std::atomic<bool> m_stop { false };
+    unsigned m_running { 0 };
+    bool m_stopping { false };
     uint32_t m_modes { 0 };
     unsigned m_inHook { 0 };
     bool m_closed { false };
@@ -1407,6 +1456,12 @@ void rjsDebuggerInterrupt(VM& vm)
 {
     if (trapInstalled && debuggerCount.load(std::memory_order_acquire))
         vm.notifyNeedShellTimeoutCheck();
+}
+
+void rjsDebuggerStopAgain(VM& vm)
+{
+    if (auto* debugger = RjsDebugger::of(vm))
+        debugger->stopAgain();
 }
 
 void rjsDebuggerForgetVM(VM& vm)

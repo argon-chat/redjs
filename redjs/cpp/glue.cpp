@@ -3102,6 +3102,9 @@ extern "C" void rjs_check_termination(void* g)
     VM& vm = G(g)->vm();
     if (vm.hasPendingTermination() && vm.isEntered()) [[unlikely]]
         vm.throwTerminationExceptionIfNeeded();
+#if REDJS_DEBUGGER
+    rjsDebuggerStopAgain(vm);
+#endif
 }
 
 // 1 once termination was requested or has run. The agent's thread.

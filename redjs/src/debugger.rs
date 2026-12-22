@@ -10,9 +10,11 @@
 //! stopped in the middle of a function. An embedder that calls into a context by itself (input
 //! events, IPC) asks [`is_paused`] first.
 //!
-//! Attached and with nothing to stop for, script runs as compiled as ever. A breakpoint, a pause on
-//! exceptions or on `debugger` statements, a pause request or a step makes the VM compile its code
-//! again with a hook at every statement, and much slower; the last of them gone, it goes back.
+//! Attached and with nothing to stop for, script runs as compiled as ever, but JSC does more for
+//! each promise job and each exception, caught ones too: code that is mostly `await` takes several
+//! times as long. Attach when someone debugs, not in advance. A breakpoint, a pause on exceptions or
+//! on `debugger` statements, a pause request or a step makes the VM compile its code again with a
+//! hook at every statement, and much slower; the last of them gone, it goes back.
 //!
 //! Lines and columns count from 0.
 
@@ -254,6 +256,7 @@ pub struct ScriptId(pub u32);
 pub struct BreakpointId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Place {
     pub script: ScriptId,
     pub line: u32,
@@ -261,6 +264,7 @@ pub struct Place {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Script {
     pub id: ScriptId,
     /// The address of the context that parsed it ([`Context::raw`]).
@@ -313,11 +317,14 @@ impl Breakpoint {
 pub enum Exceptions {
     #[default]
     None,
+    /// Those no script handles. One thrown inside a `new Promise` executor counts as handled, as the
+    /// promise takes it.
     Uncaught,
     All,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reason {
     Breakpoint(BreakpointId),
     /// [`Pause::exception`] has it.
@@ -352,12 +359,13 @@ pub trait Handler {
     fn logged(&self, _context: &Context, _id: BreakpointId, _value: Value) {}
     /// The condition of a breakpoint, or a logpoint's expression, threw this.
     fn breakpoint_failed(&self, _context: &Context, _id: BreakpointId, _error: Value) {}
-    /// Script is stopped until this returns. When [`Pause::is_ending`] turns true, return: any answer
-    /// ends the script.
+    /// Script is stopped until this returns. When [`Pause::is_ending`] turns true, return: whatever
+    /// the answer, the script then ends or runs on without the debugger.
     fn paused(&self, pause: &Pause) -> Resume;
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The VM or the context has a debugger already.
     AlreadyAttached,
@@ -459,6 +467,7 @@ struct State {
 struct Inner {
     /// Null once closed.
     raw: Cell<*mut c_void>,
+    vm: *mut c_void,
     remote: Arc<Mutex<usize>>,
     handler: Box<dyn Handler>,
     state: RefCell<State>,
@@ -519,6 +528,8 @@ impl Debugger {
     pub fn attach(context: &Context, handler: impl Handler + 'static) -> Result<Debugger> {
         let inner = Rc::new(Inner {
             raw: Cell::new(core::ptr::null_mut()),
+            // SAFETY: a live context of this thread.
+            vm: unsafe { crate::capi::JSContextGetGroup(context.raw()) },
             remote: Arc::new(Mutex::new(0)),
             handler: Box::new(handler),
             state: RefCell::default(),
@@ -969,8 +980,9 @@ impl Remote {
         self.post(1)
     }
 
-    /// Ends the evaluation, the condition or the logpoint a paused VM is running, which then answers
-    /// [`Error::Stopped`] or counts as false. The pause goes on.
+    /// Ends the script a paused VM is running for [`Pause::evaluate`] or [`Pause::set_variable`],
+    /// which then answers [`Error::Stopped`], or a condition or logpoint, which counts as false. The
+    /// pause goes on, and with nothing to end this does nothing.
     pub fn stop_evaluation(&self) -> bool {
         self.post(0)
     }
@@ -999,12 +1011,17 @@ pub(crate) unsafe fn blocks_pump(g: *mut c_void) -> bool {
 pub(crate) fn forget(g: *mut c_void) {
     let all: Vec<Rc<Inner>> =
         DEBUGGERS.with_borrow(|all| all.iter().filter_map(Weak::upgrade).collect());
+    // SAFETY: `g` is alive.
+    let vm = unsafe { crate::capi::JSContextGetGroup(g) };
     for inner in all {
         let mut state = inner.state.borrow_mut();
-        let Some(at) = state.contexts.iter().position(|&known| known == g as usize) else {
+        let known = state.contexts.iter().position(|&known| known == g as usize);
+        // Without contexts nothing else tells that its VM may go now.
+        let emptied = state.contexts.is_empty() && inner.vm == vm;
+        if known.is_none() && !emptied {
             continue;
-        };
-        state.contexts.remove(at);
+        }
+        known.map(|at| state.contexts.remove(at));
         let last = state.contexts.is_empty();
         drop(state);
         if last {
@@ -1228,6 +1245,7 @@ impl ValueId {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Frame {
     pub id: FrameId,
     /// Empty for a function without a name; `global code`, `module code` or `eval code` outside of
@@ -1240,6 +1258,7 @@ pub struct Frame {
 
 /// A function that is suspended at an `await` for the frame before it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AsyncFrame {
     pub function: String,
     pub url: String,
@@ -1249,6 +1268,7 @@ pub struct AsyncFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScopeKind {
     /// A function's variables, or its parameters.
     Closure,
@@ -1264,6 +1284,7 @@ pub enum ScopeKind {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Scope {
     pub id: ScopeId,
     pub kind: ScopeKind,
@@ -1278,6 +1299,7 @@ pub struct Scope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     Undefined,
     Null,
@@ -1292,6 +1314,7 @@ pub enum Kind {
 
 /// A short description of a value, made without running any script.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Preview {
     pub id: ValueId,
     pub kind: Kind,
@@ -1305,6 +1328,7 @@ pub struct Preview {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Variable {
     pub name: String,
     /// `None` before its declaration ran.
@@ -1314,12 +1338,14 @@ pub struct Variable {
 
 /// At most as many as asked for, and how many there are.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Page<T> {
     pub list: Vec<T>,
     pub total: u32,
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum PropertyValue {
     Data(Preview),
     /// Not called.
@@ -1332,6 +1358,7 @@ pub enum PropertyValue {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Property {
     pub name: String,
     pub value: PropertyValue,
@@ -1344,6 +1371,7 @@ pub struct Property {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Properties {
     pub list: Vec<Property>,
     pub total: u32,
@@ -1352,6 +1380,7 @@ pub struct Properties {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Evaluated {
     pub value: Preview,
     /// `value` is what the script threw.
@@ -1431,12 +1460,20 @@ impl Pause {
         self.context
     }
 
-    /// The VM is being terminated or the debugger was detached: [`Handler::paused`] should return.
-    /// A thread that waits is woken by whoever does either, as [`crate::agent::TerminationHandle`]
-    /// says.
+    /// The VM is being terminated, or the debugger was detached or lost the paused context:
+    /// [`Handler::paused`] should return. A thread that waits is woken by whoever does any of it, as
+    /// [`crate::agent::TerminationHandle`] says.
     pub fn is_ending(&self) -> bool {
         // SAFETY: script of this context is on the stack below while the pause is current.
-        self.raw().is_err() || unsafe { crate::agent::terminating(self.context as *mut c_void) }
+        self.raw().is_err()
+            || !self
+                .debugger
+                .inner
+                .state
+                .borrow()
+                .contexts
+                .contains(&self.context)
+            || unsafe { crate::agent::terminating(self.context as *mut c_void) }
     }
 
     fn raw(&self) -> Result<*mut c_void> {

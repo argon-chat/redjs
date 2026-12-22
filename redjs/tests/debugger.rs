@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use redjs::api::{Context, Value};
+use redjs::api::{Context, HostArgs, Value};
 use redjs::debugger::*;
 use redjs::{agent, glue, web};
 
@@ -827,6 +827,188 @@ fn an_endless_evaluation_is_stopped_and_the_pause_goes_on() {
     session.stop_at(1);
     assert_eq!(session.run("var a = 1;\na + 5").as_number(), Some(6.0));
     assert_eq!(session.stops().len(), 1);
+}
+
+/// Stops what a paused VM evaluates, a moment after it began.
+fn stop_soon(remote: Remote) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        remote.stop_evaluation()
+    })
+}
+
+#[test]
+fn a_worker_outlives_a_stopped_evaluation() {
+    agent::spawn("stopped".into(), || {
+        let context = context();
+        // SAFETY: made on this thread, which alone uses it.
+        unsafe { agent::prepare(context.raw()) };
+        let session = attach(&context, |pause| {
+            let stopper = stop_soon(pause.debugger().remote());
+            let endless = pause.evaluate(top(pause), "for (;;) {}");
+            assert_eq!(endless.unwrap_err(), Error::Stopped);
+            stopper.join().unwrap();
+            assert!(!pause.is_ending());
+            assert_eq!(evaluate(pause, "1 + 1"), "2");
+            Resume::Continue
+        });
+        session.stop_at(0);
+        assert_eq!(session.run("Math.abs(-6) * 7").as_number(), Some(42.0));
+        assert_eq!(session.number("6 * 7"), 42.0);
+        // SAFETY: no script runs, and nothing below uses the context.
+        unsafe { agent::destroy(context.raw(), None) }.unwrap();
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_stop_ends_a_condition_and_a_setter() {
+    let session = session(|pause| {
+        let scopes = pause.scopes(top(pause)).unwrap();
+        let value = pause.evaluate(top(pause), "1").unwrap().value.id;
+        let stopper = stop_soon(pause.debugger().remote());
+        let set = pause.set_variable(scopes.last().unwrap().id, "endless", value);
+        assert_eq!(set, Err(Error::Stopped));
+        stopper.join().unwrap();
+        assert_eq!(evaluate(pause, "1 + 1"), "2");
+        Resume::Continue
+    });
+    let breakpoint = Breakpoint {
+        condition: Some("(() => { for (;;) {} })()".into()),
+        ..Breakpoint::new(Scripts::Url("app.js".into()), 1, 0)
+    };
+    session.debugger.set_breakpoint(breakpoint).unwrap();
+    session.stop_at(2);
+    let stopper = stop_soon(session.debugger.remote());
+    session.run(
+        "Object.defineProperty(globalThis, 'endless', { set() { for (;;) {} } });
+Math.abs(1);
+Math.abs(2);",
+    );
+    stopper.join().unwrap();
+    assert_eq!(session.lines(), [2]);
+}
+
+#[test]
+fn a_late_stop_leaves_the_next_read_alone() {
+    let session = session(|pause| {
+        let remote = pause.debugger().remote();
+        let object = pause.evaluate(top(pause), "({ a: 1, b: 2 })").unwrap();
+        let scopes = pause.scopes(top(pause)).unwrap();
+        remote.stop_evaluation();
+        let found = pause.properties(object.value.id, 10).unwrap();
+        assert_eq!(found.list.len(), 2);
+        remote.stop_evaluation();
+        let global = scopes.last().unwrap().id;
+        assert_eq!(pause.set_variable(global, "kept", object.value.id), Ok(()));
+        remote.stop_evaluation();
+        assert_eq!(evaluate(pause, "kept.b"), "2");
+        Resume::Continue
+    });
+    session.stop_at(1);
+    session.run("globalThis.kept = 0;\nMath.abs(1);");
+    assert_eq!(session.stops().len(), 1);
+}
+
+#[test]
+fn a_host_function_cannot_swallow_the_stop() {
+    let session = session(|pause| {
+        let stopper = stop_soon(pause.debugger().remote());
+        let code = "swallow(() => { for (;;) {} }); went = 'on'";
+        let ended = pause.evaluate(top(pause), code);
+        assert_eq!(ended.unwrap_err(), Error::Stopped);
+        stopper.join().unwrap();
+        assert_eq!(evaluate(pause, "went"), "nowhere");
+        assert_eq!(evaluate(pause, "swallow(() => 1); 'fine'"), "fine");
+        Resume::Continue
+    });
+    let g = session.context.raw();
+    let swallow = session.context.function("swallow", 1, move |_, frame| {
+        // SAFETY: the call's own frame, and the context that made the function.
+        let (args, context) = unsafe { (HostArgs::new(frame), Context::from_raw(g)) };
+        let _ = context.call(args.arg(0), Value::undefined(), &[]);
+        Value::undefined().0
+    });
+    session
+        .context
+        .global_set("swallow", swallow.unwrap())
+        .unwrap();
+    session.stop_at(1);
+    session.run("globalThis.went = 'nowhere';\nMath.abs(1);");
+    assert_eq!(session.stops().len(), 1);
+}
+
+#[test]
+fn a_pause_request_gets_past_conditions_and_logpoints() {
+    let at = || Breakpoint::new(Scripts::Url("app.js".into()), 2, 0);
+    let condition = Breakpoint {
+        condition: Some("i === -1".into()),
+        ..at()
+    };
+    let log = Breakpoint {
+        log: Some("i".into()),
+        ..at()
+    };
+    for breakpoint in [condition, log] {
+        let session = session(|pause| {
+            evaluate(pause, "going = false");
+            Resume::Continue
+        });
+        session.debugger.set_breakpoint(breakpoint).unwrap();
+        for round in 1..=8 {
+            let remote = session.debugger.remote();
+            let asker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(remote.pause());
+            });
+            session.run(
+                "var going = true, i = 0, start = Date.now();
+while (going && Date.now() - start < 2000) {
+  i = Math.abs(i) + 1;
+}",
+            );
+            asker.join().unwrap();
+            assert_eq!(session.stops().len(), round);
+            assert_eq!(session.stops()[round - 1].0, Reason::Requested);
+        }
+    }
+}
+
+#[test]
+fn a_pause_ends_with_its_context() {
+    let session = session(|pause| {
+        // SAFETY: the paused context, on its thread.
+        let context = unsafe { Context::from_raw(pause.context() as *mut _) };
+        assert!(!pause.is_ending());
+        pause.debugger().remove_context(&context).unwrap();
+        assert!(pause.is_ending());
+        Resume::Over
+    });
+    session.stop_at(0);
+    session.run("Math.abs(1);\nglobalThis.done = 1;");
+    assert_eq!(session.stops().len(), 1);
+    assert_eq!(session.number("done"), 1.0);
+    assert!(session.debugger.is_attached());
+}
+
+#[test]
+fn a_debugger_without_contexts_ends_with_its_vm() {
+    agent::spawn("emptied".into(), || {
+        let context = context();
+        let session = attach(&context, go);
+        session.debugger.remove_context(&context).unwrap();
+        let remote = session.debugger.remote();
+        // SAFETY: no script runs, and nothing below uses the context.
+        unsafe { agent::destroy(context.raw(), None) }.unwrap();
+        assert!(!session.debugger.is_attached());
+        assert!(!remote.pause());
+        session.debugger.detach();
+    })
+    .unwrap()
+    .join()
+    .unwrap();
 }
 
 #[test]
