@@ -36,7 +36,12 @@ It does not open a window or access an application profile.
 - Validated WGSL modules and compilation diagnostics with UTF-16 locations;
   explicit/automatic pipeline layouts, bind group layouts/groups, constants,
   compute pipelines and passes, dispatch and indirect dispatch.
-- Textures/views/samplers, synchronous render pipelines, vertex/index buffers,
+- `createComputePipeline` and `createRenderPipeline` return before the pipeline is
+  made: a bounded pool of threads makes it, and its errors go to the error scopes
+  open at the call. Commands recorded with an unfinished pipeline are kept and
+  encoded at `submit()`, which waits for it, as `getBindGroupLayout`, a bundle's
+  `finish()` and an encoder's `finish()` inside an error scope do.
+- Textures/views/samplers, render pipelines, vertex/index buffers,
   blend/depth/stencil/MSAA state, draw/drawIndexed, viewport/scissor, render
   passes, texture uploads and buffer/texture copy commands.
 - Single-use command buffers, queue submission and asynchronous work completion.
@@ -163,6 +168,13 @@ An untouched opaque canvas publishes a constant-black marker, without a CPU
 bitmap or GPU drawing-buffer allocation. Explicit pixel/image export can wait
 for a GPU snapshot and is capped at 256 MiB; normal presentation never waits
 for readback on the UI thread.
+
+At most three drawn frames of a canvas wait for the GPU. While they do, a pump leaves the
+context's `requestAnimationFrame` callbacks pending, in all of its windows, and runs everything else, so a page
+slows down to the GPU's rate without blocking its thread. `getCurrentTexture()` outside an
+animation frame waits for the GPU instead, for two seconds at most. A native frame drawn
+while an earlier one is unfinished reaches the host once the GPU has finished it, except the
+first after a resize or `configure()`: the canvas is blank until that one.
 
 Canvas formats currently support `rgba8unorm` and `bgra8unorm`, sRGB, standard
 tone mapping, and opaque/premultiplied alpha. Other presentation formats,

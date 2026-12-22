@@ -163,6 +163,8 @@ no-interpreter = ["native-aot", "no-wasm"]
 # and Linux; the full package is written beside the binaries as icudt<NN>l.dat for the embedder to
 # ship and hand over with `icu::set_common_data`. No effect on macOS, which uses the system ICU.
 icu-root = []
+# The JavaScript debugger (`redjs::debugger`): breakpoints, stepping and inspection of paused script.
+debugger = []
 # Battery Status API / navigator.getBattery. Opt-in for generic embedders.
 # Native Windows, UPower (Linux), and IOPowerSources (macOS) notifications.
 # D-Bus dependencies compile only on Linux.
@@ -339,3 +341,11 @@ codegen-units = 1
 [[test]]
 name = "sqlite"
 required-features = ["sqlite"]
+
+[[test]]
+name = "debugger"
+required-features = ["debugger"]
+
+[[test]]
+name = "debugger_aot"
+required-features = ["debugger", "native-aot"]

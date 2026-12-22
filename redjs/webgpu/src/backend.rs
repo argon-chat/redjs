@@ -551,6 +551,35 @@ impl Adapter {
     }
 }
 
+impl Context {
+    /// Captures an operation's native errors in short-lived, thread-local scopes.
+    /// It cannot steal GPUI's errors or another JS client's scope. The native
+    /// wgpu-core backend's pop futures are already-ready (no GPU queue wait).
+    pub fn checked<T>(&self, operation: impl FnOnce() -> T) -> (T, Vec<GpuError>) {
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = operation();
+        let errors = [
+            pollster::block_on(validation.pop()),
+            pollster::block_on(oom.pop()),
+            pollster::block_on(internal.pop()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|error| GpuError {
+            kind: match &error {
+                wgpu::Error::Validation { .. } => "validation",
+                wgpu::Error::OutOfMemory { .. } => "out-of-memory",
+                wgpu::Error::Internal { .. } => "internal",
+            },
+            message: explain(error.to_string()),
+        })
+        .collect();
+        (result, errors)
+    }
+}
+
 /// Runs `operation` inside this thread's own error scopes and returns the
 /// first error it raised, instead of recording it on a client.
 pub fn scoped<T>(device: &wgpu::Device, operation: impl FnOnce() -> T) -> (T, Option<wgpu::Error>) {
@@ -754,32 +783,14 @@ impl Client {
         std::mem::take(&mut *self.errors.lock().unwrap())
     }
 
-    /// Captures an operation's native errors in short-lived, thread-local scopes.
-    /// It cannot steal GPUI's errors or another JS client's scope. The native
-    /// wgpu-core backend's pop futures are already-ready (no GPU queue wait).
+    /// Runs `operation` and records its native errors on this client.
     /// Logical JS error scopes are managed by the binding above this layer.
     pub fn checked<T>(&self, operation: impl FnOnce() -> T) -> T {
         #[cfg(test)]
         CHECKED_CALLS.set(CHECKED_CALLS.get() + 1);
-        let device = &self.context.device;
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = operation();
-        for error in [
-            pollster::block_on(validation.pop()),
-            pollster::block_on(oom.pop()),
-            pollster::block_on(internal.pop()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let kind = match &error {
-                wgpu::Error::Validation { .. } => "validation",
-                wgpu::Error::OutOfMemory { .. } => "out-of-memory",
-                wgpu::Error::Internal { .. } => "internal",
-            };
-            self.record_error(kind, explain(error.to_string()));
+        let (result, errors) = self.context.checked(operation);
+        for e in errors {
+            self.record_error(e.kind, e.message);
         }
         result
     }

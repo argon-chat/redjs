@@ -80,6 +80,60 @@ struct Turn {
     g: usize,
     vm: *mut c_void,
     deadline: Cell<*mut c_void>,
+    #[cfg(feature = "debugger")]
+    ends_at: Cell<f64>,
+}
+
+#[cfg(feature = "debugger")]
+impl Turn {
+    fn arm(&self, ms: f64) {
+        self.ends_at.set(crate::web::now_ms() + ms);
+        // SAFETY: a turn holds its context until all JS has returned.
+        self.deadline
+            .set(unsafe { glue::rjs_deadline_arm(self.g as *mut c_void, ms) });
+    }
+}
+
+/// Stops the clock of the task that runs in the VM of `g` until it is dropped: a person is reading
+/// the paused program.
+#[cfg(feature = "debugger")]
+pub(crate) unsafe fn hold_deadlines(g: *mut c_void) -> impl Drop {
+    struct Held(Vec<(usize, f64)>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            TURNS.with_borrow(|turns| {
+                for (g, left) in &self.0 {
+                    // One closed meanwhile has a deadline that passed.
+                    let turn = turns.iter().find(|turn| turn.g == *g);
+                    if let Some(turn) = turn.filter(|turn| turn.deadline.get().is_null()) {
+                        turn.arm(*left);
+                    }
+                }
+            });
+        }
+    }
+    if !any() {
+        return Held(Vec::new());
+    }
+    let vm = crate::capi::JSContextGetGroup(g);
+    let now = crate::web::now_ms();
+    Held(TURNS.with_borrow(|turns| {
+        turns
+            .iter()
+            .filter(|turn| turn.vm == vm && !turn.deadline.get().is_null())
+            .filter(|turn| glue::rjs_deadline_fired(turn.deadline.get()) == 0)
+            .map(|turn| {
+                let deadline = turn.deadline.replace(core::ptr::null_mut());
+                let passed = glue::rjs_deadline_disarm(turn.g as *mut c_void, deadline) != 0;
+                let left = if passed {
+                    0.0
+                } else {
+                    turn.ends_at.get() - now
+                };
+                (turn.g, left.max(0.0))
+            })
+            .collect()
+    }))
 }
 
 thread_local! {
@@ -319,6 +373,8 @@ pub unsafe fn turn<R>(g: *mut c_void, f: impl FnOnce() -> R) -> Option<R> {
             g: g as usize,
             vm: r.vm,
             deadline: Cell::new(deadline),
+            #[cfg(feature = "debugger")]
+            ends_at: Cell::new(crate::web::now_ms() + r.task_ms.unwrap_or(0.0)),
         })
     });
     let guard = TurnGuard(&r);
@@ -353,6 +409,8 @@ pub(crate) unsafe fn renew(g: *mut c_void) {
             return true;
         }
         turn.deadline.set(glue::rjs_deadline_arm(g, ms));
+        #[cfg(feature = "debugger")]
+        turn.ends_at.set(crate::web::now_ms() + ms);
         false
     });
     if expired {

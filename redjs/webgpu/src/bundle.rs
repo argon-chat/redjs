@@ -4,7 +4,7 @@ use super::*;
 use std::ops::Range;
 
 enum Command {
-    Pipeline(wgpu::RenderPipeline),
+    Pipeline(deferred::Pipeline<wgpu::RenderPipeline>),
     BindGroup(u32, Option<wgpu::BindGroup>, Vec<u32>),
     Vertex(u32, Option<(Arc<buffer::Buffer>, Range<u64>)>),
     Index(Arc<buffer::Buffer>, wgpu::IndexFormat, Range<u64>),
@@ -371,7 +371,7 @@ unsafe fn finish(g: *mut c_void, cf: *mut c_void) -> u64 {
             );
             for command in &commands {
                 match command {
-                    Command::Pipeline(p) => encoder.set_pipeline(p),
+                    Command::Pipeline(p) => encoder.set_pipeline(p.get()),
                     Command::BindGroup(index, group, offsets) => {
                         encoder.set_bind_group(*index, group.as_ref(), offsets)
                     }
@@ -450,7 +450,7 @@ unsafe fn execute_bundles(g: *mut c_void, cf: *mut c_void) -> u64 {
         }
         let retained: Vec<_> = bundles.iter().cloned().map(Resource::Bundle).collect();
         texture::retain_pass(g, &pass, &retained)?;
-        texture::with_pass(g, &c, &pass, |raw| {
+        texture::with_pass(g, &c, &pass, move |raw| {
             raw.execute_bundles(bundles.iter().filter_map(|b| b.raw.as_ref()))
         })?;
         Ok(UNDEF)
