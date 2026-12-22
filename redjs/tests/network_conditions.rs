@@ -156,29 +156,34 @@ fn a_blocked_url_and_an_offline_network_reach_no_server() {
     }
 }
 
+/// Answers the opening handshake; the request's head.
+fn upgrade(sock: &mut TcpStream) -> String {
+    let (mut got, mut byte) = (Vec::new(), [0u8; 1]);
+    while !got.ends_with(b"\r\n\r\n") {
+        sock.read_exact(&mut byte).unwrap();
+        got.push(byte[0]);
+    }
+    let head = String::from_utf8(got).unwrap();
+    let key = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+        .unwrap();
+    let _ = write!(
+        sock,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(key)
+    );
+    head
+}
+
 /// Answers every message with `echo`, and says `hello` first.
 fn socket() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut sock in listener.incoming().flatten() {
-            let mut got = Vec::new();
-            let mut byte = [0u8; 1];
-            while !got.ends_with(b"\r\n\r\n") {
-                sock.read_exact(&mut byte).unwrap();
-                got.push(byte[0]);
-            }
-            let head = String::from_utf8(got).unwrap();
-            let key = head
-                .lines()
-                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
-                .unwrap();
-            let _ = write!(
-                sock,
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
-                 Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-                accept_key(key)
-            );
+            upgrade(&mut sock);
             let _ = sock.write_all(b"\x81\x05hello");
             // A masked frame of a message under 126 bytes.
             let mut frame = [0u8; 6];
@@ -193,6 +198,75 @@ fn socket() -> u16 {
     });
     port
 }
+
+/// A client frame's opcode and length, its payload read off.
+fn client_frame(sock: &mut TcpStream) -> Option<(u8, usize)> {
+    let mut head = [0u8; 2];
+    sock.read_exact(&mut head).ok()?;
+    let mut length = [0u8; 8];
+    let size = match head[1] & 0x7f {
+        126 => 2,
+        127 => 8,
+        n => {
+            length[7] = n;
+            0
+        }
+    };
+    sock.read_exact(&mut length[8 - size..]).ok()?;
+    let n = u64::from_be_bytes(length) as usize;
+    sock.read_exact(&mut vec![0; n + 4]).ok()?;
+    Some((head[0] & 0x0f, n))
+}
+
+const FLOOD: usize = 60;
+const PIECE: usize = 4000;
+
+/// Sends `FLOOD` messages of `PIECE` bytes at once on `/flood`, answers a message of any size with
+/// its length, and closes when asked to.
+fn flooding_socket() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(AtomicUsize::new(0));
+    let counter = received.clone();
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let received = counter.clone();
+            std::thread::spawn(move || {
+                let head = upgrade(&mut sock);
+                if head.starts_with("GET /flood ") {
+                    let mut out = sock.try_clone().unwrap();
+                    let mut frame = vec![0x82, 126];
+                    frame.extend((PIECE as u16).to_be_bytes());
+                    frame.resize(4 + PIECE, b'x');
+                    out.write_all(&frame.repeat(FLOOD)).unwrap();
+                }
+                while let Some((opcode, n)) = client_frame(&mut sock) {
+                    if opcode == 8 {
+                        let _ = sock.write_all(b"\x88\x02\x03\xe8");
+                        break;
+                    }
+                    received.fetch_add(n, Ordering::SeqCst);
+                    let text = n.to_string();
+                    let _ = sock.write_all(&[0x81, text.len() as u8]);
+                    let _ = sock.write_all(text.as_bytes());
+                }
+            });
+        }
+    });
+    (port, received)
+}
+
+fn web_context() -> Context {
+    let c = Context::new();
+    unsafe {
+        ffi::redjs_web_install(c.raw());
+        ffi::redjs_webshim_install(c.raw(), core::ptr::null(), 0, core::ptr::null(), 0);
+    }
+    c
+}
+
+const NEXT: &str = "globalThis.next = (t, name) => \
+                    new Promise(r => t.addEventListener(name, r, { once: true }));";
 
 fn run(c: &Context, body: &str) -> String {
     let read = |code: &str| {
@@ -225,16 +299,11 @@ fn a_websocket_is_slowed_down_cut_and_blocked() {
         latency: Duration::from_millis(200),
         ..Conditions::default()
     });
-    let c = Context::new();
-    unsafe {
-        ffi::redjs_web_install(c.raw());
-        ffi::redjs_webshim_install(c.raw(), core::ptr::null(), 0, core::ptr::null(), 0);
-    }
+    let c = web_context();
     let times = run(
         &c,
         &format!(
-            "const next = (t, name) => new Promise(r => t.addEventListener(name, r, {{ once: true }}));
-             globalThis.next = next;
+            "{NEXT}
              const start = Date.now();
              globalThis.ws = new WebSocket('ws://127.0.0.1:{port}/');
              const hello = next(ws, 'message');
@@ -277,4 +346,91 @@ fn a_websocket_is_slowed_down_cut_and_blocked() {
          return e.type + ' ' + navigator.onLine"
     );
     assert_eq!(run(&c, &blocked), "error true");
+}
+
+#[test]
+fn a_backlog_leaves_room_for_http_and_goes_with_the_conditions() {
+    let (port, received) = flooding_socket();
+    let (base, _) = serve();
+    let _c = simulate(Conditions {
+        download: Some(10_000),
+        upload: Some(10_000),
+        ..Conditions::default()
+    });
+    let c = web_context();
+    // 24 s of the simulated line in each direction.
+    run(
+        &c,
+        &format!(
+            "{NEXT}
+             globalThis.ws = new WebSocket('ws://127.0.0.1:{port}/flood');
+             ws.binaryType = 'arraybuffer';
+             globalThis.pieces = 0;
+             globalThis.answers = 0;
+             globalThis.all = new Promise(done => {{
+                 ws.onmessage = e => {{
+                     typeof e.data === 'string' ? answers++ : pieces++;
+                     if (pieces === {FLOOD} && answers === 11) done();
+                 }};
+             }});
+             await next(ws, 'open');
+             ws.send(new Uint8Array(200000));
+             for (let i = 0; i < 10; i++) ws.send(new Uint8Array(4000));
+             await next(ws, 'message');
+             return 1"
+        ),
+    );
+    let (small, took) = request(format!("{base}/small"), None);
+    small.unwrap();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    let upload = std::thread::spawn({
+        let url = format!("{base}/small");
+        move || request(url, Some(vec![0; 200_000]))
+    });
+    let download = std::thread::spawn({
+        let url = format!("{base}/big");
+        move || request(url, None)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(received.load(Ordering::SeqCst), 0);
+    assert!(!upload.is_finished() && !download.is_finished());
+
+    set_conditions(None);
+    let cleared = Instant::now();
+    let left = run(&c, "await all; return ws.bufferedAmount");
+    assert_eq!(left, "0");
+    assert_eq!(received.load(Ordering::SeqCst), 240_000);
+    upload.join().unwrap().0.unwrap();
+    download.join().unwrap().0.unwrap();
+    let took = cleared.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+/// Both sides of the closing handshake wait behind more data than its timeout allows for.
+#[test]
+fn a_slow_websocket_closes_cleanly_after_its_data() {
+    let (port, received) = flooding_socket();
+    let _c = simulate(Conditions {
+        latency: Duration::from_millis(100),
+        download: Some(40_000),
+        upload: Some(40_000),
+        ..Conditions::default()
+    });
+    let c = web_context();
+    let closed = run(
+        &c,
+        &format!(
+            "{NEXT}
+             const down = new WebSocket('ws://127.0.0.1:{port}/flood');
+             const up = new WebSocket('ws://127.0.0.1:{port}/');
+             await Promise.all([next(down, 'open'), next(up, 'open')]);
+             up.send(new Uint8Array(240000));
+             up.close(1000);
+             down.close(1000);
+             const all = await Promise.all([next(up, 'close'), next(down, 'close')]);
+             return all.map(e => e.code + ' ' + e.wasClean).join()"
+        ),
+    );
+    assert_eq!(closed, "1000 true,1000 true");
+    assert_eq!(received.load(Ordering::SeqCst), 240_000);
 }

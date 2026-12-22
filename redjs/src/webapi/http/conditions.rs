@@ -29,7 +29,7 @@ static ACTIVE: RwLock<Option<Arc<Active>>> = RwLock::new(None);
 #[cfg(feature = "net-h2")]
 static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Applies to requests, chunks and messages from now on; `None` or the default ends it.
+/// Applies from now on; `None` or the default ends it. What earlier conditions hold back goes on.
 pub fn set_conditions(conditions: Option<Conditions>) {
     let conditions = conditions.filter(|c| *c != Conditions::default());
     super::super::navigator::set_emulated_offline(conditions.as_ref().is_some_and(|c| c.offline));
@@ -141,9 +141,25 @@ impl Active {
     pub(crate) fn book(&self, way: Way, bytes: usize) -> Instant {
         self.link(way).book(bytes)
     }
-    /// When a WebSocket message of `bytes` arrives at the other end.
-    pub(crate) fn message(&self, way: Way, bytes: usize) -> Instant {
-        self.book(way, bytes) + self.conditions.latency / 2
+    pub(crate) fn latency(&self) -> Duration {
+        self.conditions.latency
+    }
+    /// Whether these are still the conditions.
+    fn current(&self) -> bool {
+        active().is_some_and(|a| std::ptr::eq(&*a, self))
+    }
+    /// Until `due`, or until the conditions change.
+    #[cfg(feature = "net-h2")]
+    pub(crate) async fn until(self: Arc<Self>, due: Instant) {
+        let changed = CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if self.current() {
+            tokio::select! {
+                _ = tokio::time::sleep_until(due.into()) => {}
+                _ = changed => {}
+            }
+        }
     }
 }
 
@@ -153,14 +169,15 @@ impl Active {
 
 const SLICE: Duration = Duration::from_millis(20);
 
-fn sleep_until(due: Instant, cancel: &Cancel) -> Result<(), HttpError> {
+/// Until `due`, or until the conditions are no longer `a`.
+fn sleep_until(a: &Active, due: Instant, cancel: &Cancel) -> Result<(), HttpError> {
     loop {
         cancel.check()?;
         if offline() {
             return Err(cut_off());
         }
         let left = due.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || !a.current() {
             return Ok(());
         }
         std::thread::sleep(left.min(SLICE));
@@ -170,7 +187,7 @@ fn sleep_until(due: Instant, cancel: &Cancel) -> Result<(), HttpError> {
 /// What comes before a connection: failing offline, else the latency.
 pub(crate) fn open_blocking(cancel: &Cancel) -> Result<(), HttpError> {
     match active() {
-        Some(a) => sleep_until(Instant::now() + a.conditions.latency, cancel),
+        Some(a) => sleep_until(&a, Instant::now() + a.latency(), cancel),
         None => Ok(()),
     }
 }
@@ -178,7 +195,7 @@ pub(crate) fn open_blocking(cancel: &Cancel) -> Result<(), HttpError> {
 /// Holds a blocking transport back for the time `bytes` take.
 pub(crate) fn pace_blocking(way: Way, bytes: usize, cancel: &Cancel) -> Result<(), HttpError> {
     match active() {
-        Some(a) => sleep_until(a.book(way, bytes), cancel),
+        Some(a) => sleep_until(&a, a.book(way, bytes), cancel),
         None => Ok(()),
     }
 }
@@ -214,11 +231,16 @@ pub(crate) async fn cut() -> HttpError {
 }
 
 #[cfg(feature = "net-h2")]
-pub(crate) async fn wait_until(due: Instant, cancel: &Cancel) -> Result<(), HttpError> {
+pub(crate) async fn wait_until(
+    a: Arc<Active>,
+    due: Instant,
+    cancel: &Cancel,
+) -> Result<(), HttpError> {
     tokio::select! {
-        _ = tokio::time::sleep_until(due.into()) => Ok(()),
+        biased;
         _ = cancel.aborted() => cancel.check(),
         e = cut() => Err(e),
+        _ = a.until(due) => Ok(()),
     }
 }
 
@@ -227,7 +249,10 @@ pub(crate) async fn wait_until(due: Instant, cancel: &Cancel) -> Result<(), Http
 pub(crate) async fn open(cancel: &Cancel) -> Result<(), HttpError> {
     match active() {
         Some(a) if a.conditions.offline => Err(cut_off()),
-        Some(a) => wait_until(Instant::now() + a.conditions.latency, cancel).await,
+        Some(a) => {
+            let due = Instant::now() + a.latency();
+            wait_until(a, due, cancel).await
+        }
         None => Ok(()),
     }
 }

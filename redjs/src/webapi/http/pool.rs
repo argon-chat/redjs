@@ -914,7 +914,7 @@ pub(super) struct ReqBody {
     sent: u64,
     total: u64,
     /// Under simulated conditions: the next frame's size and when it may go.
-    held: Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
+    held: Option<(usize, Pin<Box<dyn Future<Output = ()> + Send>>)>,
 }
 
 impl Body for ReqBody {
@@ -933,7 +933,7 @@ impl Body for ReqBody {
             if let Some(a) = conditions::active() {
                 let size = n.min(a.step(Way::Up));
                 let due = a.book(Way::Up, size);
-                self.held = Some((size, Box::pin(tokio::time::sleep_until(due.into()))));
+                self.held = Some((size, Box::pin(a.until(due))));
             }
         }
         if let Some((size, due)) = &mut self.held {
@@ -1684,7 +1684,8 @@ async fn attempt(
                     let d = match conditions::active() {
                         Some(a) => {
                             let d = data.split_to(data.len().min(a.step(Way::Down)));
-                            conditions::wait_until(a.book(Way::Down, d.len()), cancel)
+                            let due = a.book(Way::Down, d.len());
+                            conditions::wait_until(a, due, cancel)
                                 .await
                                 .map_err(|error| Failure {
                                     error,
