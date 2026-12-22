@@ -36,10 +36,19 @@
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/ExceptionScope.h>
 #include <JavaScriptCore/JSCast.h>
+#include <JavaScriptCore/AOTObject.h>
 #include <JavaScriptCore/Heap.h>
+#include <JavaScriptCore/HeapProfiler.h>
+#include <JavaScriptCore/HeapSnapshot.h>
+#include <JavaScriptCore/HeapSnapshotBuilder.h>
+#include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/Identifier.h>
 #include <JavaScriptCore/InitializeThreading.h>
 #include <JavaScriptCore/JSArray.h>
+#include <JavaScriptCore/JSCellButterfly.h>
+#include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSSetInlines.h>
+#include <JavaScriptCore/MarkedSpaceInlines.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -422,6 +431,217 @@ extern "C" void rjs_heap_stats(void* g, RjsHeapStats* out)
     out->objectCount = vm.heap.objectCount();
     out->protectedObjectCount = vm.heap.protectedObjectCount();
     out->globalObjectCount = vm.heap.globalObjectCount();
+}
+
+struct RjsHeapMark {
+    uint32_t node;
+    uint32_t labelLength;
+    double value;
+};
+
+struct RjsHeapSnapshot {
+    void* owner;
+    const void* json;
+    size_t jsonLength;
+    const RjsHeapMark* marks;
+    size_t markCount;
+    const uint8_t* labels;
+    size_t labelsLength;
+    int32_t is8Bit;
+};
+
+namespace {
+
+struct SnapshotOwner {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SnapshotOwner);
+public:
+    String json;
+    Vector<RjsHeapMark> marks;
+    Vector<uint8_t> labels;
+};
+
+// Finds the plain objects with an own number under `key`. It only looks at data properties, so no JS
+// runs and nothing is allocated while the snapshot is being written.
+class MarkedObjects final : public HeapSnapshotBuilder::Client {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(MarkedObjects);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(MarkedObjects);
+public:
+    struct Found {
+        JSCell* cell;
+        double value;
+        String label;
+    };
+
+    MarkedObjects(VM& vm, const Identifier& key, const Identifier& label)
+        : m_vm(vm)
+        , m_key(key)
+        , m_label(label)
+    {
+    }
+
+    bool heapSnapshotBuilderIsElement(const HeapSnapshotBuilder&, JSCell* cell) final
+    {
+        JSValue value = read(cell, m_key);
+        if (!value || !value.isNumber())
+            return false;
+        JSValue label = read(cell, m_label);
+        String text;
+        if (label && label.isString() && !asString(label)->isRope())
+            text = asString(label)->tryGetValue(false).data;
+        found.append({ cell, value.asNumber(), WTF::move(text) });
+        return true;
+    }
+
+    Vector<Found> found;
+
+private:
+    JSValue read(JSCell* cell, const Identifier& name)
+    {
+        if (cell->type() == FinalObjectType) {
+            unsigned attributes = 0;
+            PropertyOffset offset = cell->structure()->getConcurrently(name.impl(), attributes);
+            if (offset == invalidOffset || attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue)
+                return { };
+            return asObject(cell)->getDirect(offset);
+        }
+        if (!cell->inherits<AOT::Object>())
+            return { };
+        JSObject* object = asObject(cell);
+        PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &m_vm);
+        if (!AOT::Object::getOwnPropertySlot(object, object->globalObject(), name, slot) || !slot.isValue())
+            return { };
+        return slot.getValue(object->globalObject(), name);
+    }
+
+    VM& m_vm;
+    const Identifier& m_key;
+    const Identifier& m_label;
+};
+
+constexpr unsigned maxKeyLength = 256;
+
+template<typename Table>
+void addEntries(HeapSnapshotBuilder& builder, VM& vm, Table* table)
+{
+    JSCell* storage = table->storage();
+    if (!storage)
+        return;
+    for (uint32_t entry = 0;; ++entry) {
+        auto next = Table::Helper::transitAndNext(vm, *storage, entry);
+        if (!next.storage)
+            return;
+        entry = next.entry;
+        if (next.key.isCell())
+            builder.analyzeEdge(table, next.key.asCell(), RootMarkReason::None);
+        if (!next.value || !next.value.isCell())
+            continue;
+        JSCell* value = next.value.asCell();
+        if (next.key.isString() && !asString(next.key)->isRope() && asString(next.key)->length() <= maxKeyLength) {
+            Identifier name = Identifier::fromString(vm, String { asString(next.key)->tryGetValue(false).data });
+            builder.analyzePropertyNameEdge(table, value, name.impl());
+        } else if (next.key.isUInt32())
+            builder.analyzeIndexEdge(table, value, next.key.asUInt32());
+        else
+            builder.analyzeEdge(table, value, RootMarkReason::None);
+    }
+}
+
+// JSC marks the contents of a JSCellButterfly, which holds the entries of a Map or Set and bound
+// arguments, without reporting who refers to them.
+void addHiddenEdges(HeapSnapshotBuilder& builder, VM& vm)
+{
+    Vector<JSCellButterfly*> lists;
+    HashSet<JSCell*> tables;
+    HeapIterationScope scope(vm.heap);
+    vm.heap.objectSpace().forEachLiveCell(scope, [&](HeapCell* heapCell, HeapCell::Kind kind) -> IterationStatus {
+        if (!isJSCellKind(kind))
+            return IterationStatus::Continue;
+        JSCell* cell = static_cast<JSCell*>(heapCell);
+        if (cell->type() == JSCellButterflyType)
+            lists.append(uncheckedDowncast<JSCellButterfly>(cell));
+        else if (cell->type() == JSMapType) {
+            auto* map = uncheckedDowncast<JSMap>(cell);
+            tables.add(map->storage());
+            addEntries(builder, vm, map);
+        } else if (cell->type() == JSSetType) {
+            auto* set = uncheckedDowncast<JSSet>(cell);
+            tables.add(set->storage());
+            addEntries(builder, vm, set);
+        }
+        return IterationStatus::Continue;
+    });
+    for (auto* list : lists) {
+        if (!hasContiguous(list->indexingType()) || tables.contains(list))
+            continue;
+        for (unsigned i = 0; i < list->publicLength(); ++i) {
+            JSValue value = list->toButterfly()->contiguous().atUnsafe(i).get();
+            if (value && value.isCell())
+                builder.analyzeIndexEdge(list, value.asCell(), i);
+        }
+    }
+}
+
+} // namespace
+
+// Collects garbage and writes every live cell and reference of `g`'s VM as JSC's heap snapshot JSON.
+// Objects with an own number under `key` are listed in `marks`, with their own string under `label`.
+// 0: done, free with rjs_heap_snapshot_free on any thread. 1: the heap does not fit in a snapshot.
+// The VM keeps the cells of each snapshot, so that a cell has the same number in the next one, until
+// rjs_heap_snapshots_clear.
+extern "C" int32_t rjs_heap_snapshot(void* g, const uint8_t* key, size_t keyLength, const uint8_t* label, size_t labelLength, RjsHeapSnapshot* out)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    Identifier keyName = Identifier::fromString(vm, String::fromUTF8(std::span { key, keyLength }));
+    Identifier labelName = Identifier::fromString(vm, String::fromUTF8(std::span { label, labelLength }));
+    MarkedObjects marked(vm, keyName, labelName);
+    HeapProfiler& profiler = vm.ensureHeapProfiler();
+    auto owner = makeUnique<SnapshotOwner>();
+    {
+        HeapSnapshotBuilder builder(profiler);
+        builder.buildSnapshot();
+        DeferGCForAWhile deferGC(vm);
+        addHiddenEdges(builder, vm);
+        if (keyLength)
+            builder.setClient(&marked);
+        owner->json = builder.json();
+        builder.setClient(nullptr);
+        if (owner->json.isNull() || builder.hasOverflowed())
+            return 1;
+        for (auto& found : marked.found) {
+            for (HeapSnapshot* snapshot = profiler.mostRecentSnapshot(); snapshot; snapshot = snapshot->previous()) {
+                auto node = snapshot->nodeForCell(found.cell);
+                if (!node)
+                    continue;
+                auto text = makeUTF8CString(found.label);
+                owner->marks.append({ node->identifier, static_cast<uint32_t>(text.length()), found.value });
+                owner->labels.append(byteCast<uint8_t>(text.span()));
+                break;
+            }
+        }
+    }
+    out->is8Bit = owner->json.is8Bit() ? 1 : 0;
+    out->json = owner->json.is8Bit() ? static_cast<const void*>(owner->json.span8().data()) : static_cast<const void*>(owner->json.span16().data());
+    out->jsonLength = owner->json.length();
+    out->marks = owner->marks.span().data();
+    out->markCount = owner->marks.size();
+    out->labels = owner->labels.span().data();
+    out->labelsLength = owner->labels.size();
+    out->owner = owner.release();
+    return 0;
+}
+
+extern "C" void rjs_heap_snapshot_free(void* owner)
+{
+    delete static_cast<SnapshotOwner*>(owner);
+}
+
+extern "C" void rjs_heap_snapshots_clear(void* g)
+{
+    VM& vm = G(g)->vm();
+    RjsLock lock(vm);
+    if (HeapProfiler* profiler = vm.heapProfiler())
+        profiler->clearSnapshots();
 }
 
 #include <wtf/RAMSize.h>

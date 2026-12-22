@@ -35,6 +35,7 @@ pub mod context;
 pub mod errors;
 pub mod ffi;
 pub mod glue;
+pub mod heap_snapshot;
 pub mod icu;
 pub mod module_loader;
 pub mod profiling;
