@@ -4,7 +4,8 @@
 //! frame owner without retaining CPU pixels. Readback completions are fenced
 //! by context/resize epochs, and no JSC value crosses onto a GPU worker.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, Weak};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,51 @@ struct Configuration {
     view_names: Vec<String>,
     opaque: bool,
 }
+/// How soon a frame that waits for the GPU is looked at again.
+const RETRY_MS: f64 = 4.0;
+/// The longest a page that draws outside animation frames waits for the GPU at once.
+const MAX_WAIT: Duration = Duration::from_secs(2);
+/// Frames of one canvas the GPU may have ahead of it. With two, a frame that nearly fills the
+/// display's interval misses refreshes whenever one runs late.
+const MAX_FRAMES_IN_FLIGHT: usize = 3;
+
+/// The drawn frames of one canvas, on one device, that the GPU has not finished.
+#[derive(Clone, Default)]
+struct InFlight(Arc<AtomicUsize>);
+impl InFlight {
+    /// Counts what `client` has submitted so far as a frame. The flag returned turns true when the
+    /// GPU has finished it, or when the device drops the callback unrun.
+    fn add(&self, client: &Client) -> Arc<AtomicBool> {
+        struct Frame(InFlight, Arc<AtomicBool>);
+        impl Drop for Frame {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::Release);
+                self.0 .0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.0.fetch_add(1, Ordering::AcqRel);
+        let finished = Arc::new(AtomicBool::new(false));
+        let frame = Frame(self.clone(), finished.clone());
+        client
+            .context
+            .queue
+            .on_submitted_work_done(move || drop(frame));
+        finished
+    }
+
+    /// Runs the callbacks of finished work, so call it with no lock held.
+    fn at_least(&self, frames: usize, client: &Client) -> bool {
+        let reached = || self.0.load(Ordering::Acquire) >= frames;
+        reached() && {
+            let _ = client.context.device.poll(wgpu::PollType::Poll);
+            reached()
+        }
+    }
+}
+struct Upcoming {
+    frame: Arc<PresentedFrame>,
+    finished: Arc<AtomicBool>,
+}
 struct State {
     width: u32,
     height: u32,
@@ -149,6 +195,14 @@ struct State {
     generation: u64,
     last: Arc<PresentedFrame>,
     enabled: bool,
+    in_flight: InFlight,
+    /// The page took the canvas texture since the last counted frame.
+    drawn: bool,
+    /// Frames drawn while the GPU was behind, oldest first. The host gets one when it is finished:
+    /// before that, whatever the host draws with it would wait for the GPU too.
+    upcoming: VecDeque<Upcoming>,
+    /// A pump is scheduled for a frame that waits for the GPU.
+    retrying: bool,
 }
 pub(super) struct Surface {
     key: Option<u64>,
@@ -219,7 +273,12 @@ fn reset(s: &Surface, config: Option<Configuration>, dimensions: Option<(u32, u3
     st.pending.clear();
     let (w, h) = dimensions.unwrap_or((st.width, st.height));
     let opaque = config.as_ref().is_some_and(|c| c.opaque) && w > 0 && h > 0;
+    let device = |c: &Option<Configuration>| c.as_ref().map(|c| Arc::as_ptr(&c.client.context));
+    if config.is_some() && device(&config) != device(&st.config) {
+        st.in_flight = InFlight::default();
+    }
     st.config = config;
+    st.upcoming.clear();
     st.reader = None;
     st.last_error = None;
     st.last = clear(opaque);
@@ -288,6 +347,10 @@ pub(crate) unsafe fn create(g: *mut c_void, owner: u64, w: u32, h: u32, key: Opt
             generation: generation(),
             last: clear(false),
             enabled: key.is_some(),
+            in_flight: InFlight::default(),
+            drawn: false,
+            upcoming: VecDeque::new(),
+            retrying: false,
         }),
         changed: Condvar::new(),
     });
@@ -500,8 +563,9 @@ unsafe fn configuration(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn current_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let s = this_surface(g, cf)?;
+        wait_for_gpu(&s);
         let (c, w, h, existing, epoch) = {
-            let st = s.state.lock().unwrap();
+            let mut st = s.state.lock().unwrap();
             let Some(c) = st.config.clone() else {
                 return Ok(redjs::webapi::domexception::throw(
                     g,
@@ -509,6 +573,7 @@ unsafe fn current_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
                     "GPUCanvasContext is not configured",
                 ));
             };
+            st.drawn = true;
             (c, st.width, st.height, st.current.clone(), st.epoch)
         };
         if let Err(e) = c.client.check() {
@@ -648,8 +713,8 @@ fn snapshot(s: &Surface) -> Result<Arc<PresentedFrame>, String> {
             return Err("Canvas snapshot timed out".into());
         }
     }
-    if st.last.width > 0 && st.last.height > 0 {
-        let last = st.last.clone();
+    let last = st.upcoming.back().map_or(&st.last, |u| &u.frame).clone();
+    if last.width > 0 && last.height > 0 {
         drop(st);
         return if let Some(native) = &last.native {
             native.snapshot()
@@ -690,8 +755,93 @@ pub(crate) unsafe fn premul_pixels(
     let s = surface(g, v)?;
     Some(snapshot(&s).map(|f| (f.rgba.clone(), f.width, f.height)))
 }
+/// Hands the host the newest frame the GPU has finished.
+fn publish_finished(s: &Surface) {
+    let client = {
+        let st = s.state.lock().unwrap();
+        match &st.config {
+            Some(c) if !st.upcoming.is_empty() => c.client.clone(),
+            _ => return,
+        }
+    };
+    let _ = client.context.device.poll(wgpu::PollType::Poll);
+    let mut st = s.state.lock().unwrap();
+    if client.check().is_err() {
+        st.upcoming.clear();
+        return;
+    }
+    let mut newest = None;
+    while let Some(next) = st
+        .upcoming
+        .pop_front_if(|u| u.finished.load(Ordering::Acquire))
+    {
+        newest = Some(next.frame);
+    }
+    if let Some(frame) = newest {
+        st.last = frame;
+        st.generation = generation();
+        notify(s, &st);
+    }
+}
+/// Whether the GPU has as many frames of the canvas ahead of it as it may.
+fn behind(s: &Surface) -> bool {
+    let (client, in_flight) = {
+        let st = s.state.lock().unwrap();
+        let Some(c) = st.config.as_ref() else {
+            return false;
+        };
+        (c.client.clone(), st.in_flight.clone())
+    };
+    in_flight.at_least(MAX_FRAMES_IN_FLIGHT, &client) && client.check().is_ok()
+}
+/// Animation frames never wait here, since none runs while the GPU is behind. A page that draws
+/// from timers or events has nothing else to slow it down to the GPU's rate.
+fn wait_for_gpu(s: &Surface) {
+    let started = Instant::now();
+    let mut pause = Duration::from_micros(50);
+    while behind(s) && started.elapsed() < MAX_WAIT {
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(1));
+    }
+}
+/// Counts what the page drew to the canvas since the last counted frame, if anything.
+fn count_frame(s: &Surface) {
+    let (client, in_flight) = {
+        let mut st = s.state.lock().unwrap();
+        if !std::mem::take(&mut st.drawn) {
+            return;
+        }
+        let Some(c) = st.config.as_ref() else {
+            return;
+        };
+        (c.client.clone(), st.in_flight.clone())
+    };
+    if client.check().is_ok() {
+        in_flight.add(&client);
+    }
+}
+/// Schedules a pump while a frame waits for the GPU: the page may have nothing else to do.
+unsafe fn retry(g: *mut c_void, s: &Arc<Surface>) {
+    {
+        let mut st = s.state.lock().unwrap();
+        if !st.enabled || st.upcoming.is_empty() || std::mem::replace(&mut st.retrying, true) {
+            return;
+        }
+    }
+    let weak = Arc::downgrade(s);
+    redjs::web::schedule_for(
+        g,
+        s.context,
+        RETRY_MS,
+        Box::new(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.state.lock().unwrap().retrying = false;
+            }
+        }),
+    );
+}
 fn capture(s: &Arc<Surface>) {
-    let (t, serial, epoch, c, w, h) = {
+    let (t, serial, epoch, c, w, h, in_flight) = {
         let mut st = s.state.lock().unwrap();
         if !st.enabled {
             return;
@@ -712,9 +862,18 @@ fn capture(s: &Arc<Surface>) {
             discard(Some(t));
             return;
         }
-        (t, serial, st.epoch, c, st.width, st.height)
+        (
+            t,
+            serial,
+            st.epoch,
+            c,
+            st.width,
+            st.height,
+            st.in_flight.clone(),
+        )
     };
     if s.key.is_some() {
+        let late = in_flight.at_least(1, &c.client);
         let presenter = presenter_slot().read().unwrap().clone();
         if let Some(presenter) = presenter {
             let result = c.client.checked(|| {
@@ -746,16 +905,24 @@ fn capture(s: &Arc<Surface>) {
                         st.pending.clear();
                         st.last_serial = serial;
                         st.last_error = None;
-                        st.last = Arc::new(PresentedFrame {
+                        let frame = Arc::new(PresentedFrame {
                             width: w,
                             height: h,
                             rgba: Vec::new(),
                             opaque_blank: false,
                             native: Some(native),
                         });
-                        st.generation = generation();
                         NATIVE_FRAMES.fetch_add(1, Ordering::Relaxed);
-                        notify(s, &st);
+                        st.drawn = false;
+                        let finished = st.in_flight.add(&c.client);
+                        if late {
+                            st.upcoming.push_back(Upcoming { frame, finished });
+                        } else {
+                            st.upcoming.clear();
+                            st.last = frame;
+                            st.generation = generation();
+                            notify(s, &st);
+                        }
                     }
                     return;
                 }
@@ -777,6 +944,7 @@ fn capture(s: &Arc<Surface>) {
             discard(Some(t));
             return;
         }
+        st.upcoming.clear();
         st.pending.insert(serial);
         st.reader
             .get_or_insert_with(|| readback::Reader::new(&c.client))
@@ -847,23 +1015,31 @@ fn capture(s: &Arc<Surface>) {
         }
     }
 }
+fn of_context(g: *mut c_void) -> Vec<Arc<Surface>> {
+    let mut a = all().lock().unwrap();
+    a.retain(|r| r.surface.strong_count() > 0);
+    a.iter()
+        .filter(|r| r.global == g as usize)
+        .filter_map(|r| r.surface.upgrade())
+        .collect()
+}
 /// Present only at the end of the host pump, after the whole rAF batch and its
 /// microtasks. No canvas texture expires between two callbacks in one frame.
 pub(crate) unsafe fn pump(g: *mut c_void) {
     if glue::rjs_in_js(g) != 0 {
         return;
     }
-    let surfaces: Vec<_> = {
-        let mut a = all().lock().unwrap();
-        a.retain(|r| r.surface.strong_count() > 0);
-        a.iter()
-            .filter(|r| r.global == g as usize)
-            .filter_map(|r| r.surface.upgrade())
-            .collect()
-    };
-    for s in surfaces {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture(&s)));
+    for s in of_context(g) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_finished(&s);
+            capture(&s);
+            count_frame(&s);
+            retry(g, &s);
+        }));
     }
+}
+pub(crate) fn frames_behind(g: *mut c_void) -> bool {
+    of_context(g).iter().any(|s| behind(s))
 }
 // Staging buffers belong to the shared native reader, not to a JS device.
 // Release this canvas's reader lease promptly when its logical client is lost.
@@ -879,6 +1055,7 @@ pub(super) fn device_destroyed(id: u64) {
         if st.config.as_ref().is_some_and(|c| c.client.id == id) {
             discard(st.current.take());
             discard(st.deferred.take().map(|(_, t)| t));
+            st.upcoming.clear();
             st.reader = None;
             st.epoch = st.epoch.wrapping_add(1);
             st.pending.clear();

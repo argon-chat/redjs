@@ -1312,6 +1312,22 @@ pub fn idle_work_stats() -> IdleWorkStats {
     }
 }
 
+/// Whether `g`'s animation frame callbacks stay pending, because the GPU is behind on its canvases.
+unsafe fn raf_held(g: *mut c_void, flags: u32) -> bool {
+    if flags & PUMP_REALM != 0 {
+        return false;
+    }
+    let Some(ext) = crate::webapi::gpu_ext::get() else {
+        return false;
+    };
+    let waiting = registry()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .is_some_and(|s| !s.raf.is_empty());
+    waiting && ext.frames_behind(g)
+}
+
 pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     let _profile_context = crate::profiling::ContextScope::enter(g as usize);
     let _profile = crate::profiling::span("native", "JavaScript task pump");
@@ -1426,7 +1442,9 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     if flags & PUMP_RAF != 0 {
         // Swap the batch out; re-registrations during callbacks land in the
         // fresh vec (next frame).
-        let batch: Vec<(u32, u64)> = {
+        let batch: Vec<(u32, u64)> = if raf_held(g, flags) {
+            Vec::new()
+        } else {
             let mut reg = registry().lock().unwrap();
             core::mem::take(&mut reg.entry(key).or_default().raf)
         };
