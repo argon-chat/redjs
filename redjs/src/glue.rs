@@ -15,6 +15,36 @@ pub const OK: i32 = 0;
 pub const EXCEPTION: i32 = 1;
 pub const BAD_ARG: i32 = 2;
 
+/// `rjs_heap_snapshot` output, owned by `owner`. Internal, like [`RjsBrandInfo`].
+#[repr(C)]
+pub struct RjsHeapSnapshot {
+    pub owner: *mut c_void,
+    /// Latin-1 when `is_8bit`, else UTF-16.
+    pub json: *const c_void,
+    pub json_len: usize,
+    pub marks: *const RjsHeapMark,
+    pub mark_count: usize,
+    /// The marks' labels one after the other, in UTF-8.
+    pub labels: *const u8,
+    pub labels_len: usize,
+    pub is_8bit: i32,
+}
+
+impl Default for RjsHeapSnapshot {
+    fn default() -> Self {
+        // SAFETY: pointers and integers, for which zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RjsHeapMark {
+    pub node: u32,
+    pub label_len: u32,
+    pub value: f64,
+}
+
 /// `rjs_brand` output. Internal (not part of the C ABI): only the serializer
 /// reads it. Field meanings per brand are in glue.cpp.
 #[repr(C)]
@@ -280,6 +310,18 @@ extern "C" {
     pub fn rjs_heap_stats(g: *mut c_void, out: *mut RjsHeapStats);
     /// rjs_heap_stats without the global object count; cheap enough to poll.
     pub fn rjs_heap_usage(g: *mut c_void, out: *mut RjsHeapUsage);
+    /// Writes a heap snapshot; 0 when `out` was filled. See [`crate::api::Context::heap_snapshot`].
+    pub fn rjs_heap_snapshot(
+        g: *mut c_void,
+        key: *const u8,
+        key_len: usize,
+        label: *const u8,
+        label_len: usize,
+        out: *mut RjsHeapSnapshot,
+    ) -> i32;
+    /// Frees `RjsHeapSnapshot::owner`, on any thread.
+    pub fn rjs_heap_snapshot_free(owner: *mut c_void);
+    pub fn rjs_heap_snapshots_clear(g: *mut c_void);
     pub fn rjs_release_field_atoms(g: *mut c_void);
     /// Starts (`on` = 1) or stops counting the collections of `g`'s VM.
     pub fn rjs_gc_observe(g: *mut c_void, on: i32);
