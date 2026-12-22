@@ -304,6 +304,7 @@ const ONLINE: u8 = 2;
 /// Written only under [`online_queues`]' lock, so a change and a context's
 /// first queue cannot interleave.
 static ON_LINE: AtomicU8 = AtomicU8::new(NO_PROVIDER);
+static EMULATED_OFFLINE: AtomicBool = AtomicBool::new(false);
 
 /// Events not yet delivered, summed over every context: with none anywhere,
 /// the pump source costs one atomic load.
@@ -337,12 +338,22 @@ pub fn set_on_line(state: Option<bool>) {
         Some(false) => OFFLINE,
         Some(true) => ONLINE,
     };
+    change_on_line(|| ON_LINE.store(new, Ordering::Release));
+}
+
+/// Overrides the provider while a host's developer tools simulate a lost network.
+pub(crate) fn set_emulated_offline(on: bool) {
+    change_on_line(|| EMULATED_OFFLINE.store(on, Ordering::Release));
+}
+
+fn change_on_line(apply: impl FnOnce()) {
     let mut woken = Vec::new();
     {
         let mut queues = online_queues().lock().unwrap();
-        let old = ON_LINE.swap(new, Ordering::AcqRel);
-        let now = effective(new);
-        if effective(old) == now {
+        let old = on_line();
+        apply();
+        let now = on_line();
+        if old == now {
             return;
         }
         for (&id, q) in queues.iter_mut() {
@@ -372,7 +383,7 @@ pub fn on_line_state() -> Option<bool> {
 
 /// The value `navigator.onLine` reports right now.
 pub fn on_line() -> bool {
-    effective(ON_LINE.load(Ordering::Acquire))
+    !EMULATED_OFFLINE.load(Ordering::Acquire) && effective(ON_LINE.load(Ordering::Acquire))
 }
 
 fn advise_no_provider() {
@@ -863,11 +874,10 @@ unsafe fn get_on_line(g: *mut c_void, cf: *mut c_void) -> u64 {
     if !is_navigator(g, cf_this(cf)) {
         return throw_type_error(g, "Illegal invocation");
     }
-    let state = ON_LINE.load(Ordering::Acquire);
-    if state == NO_PROVIDER {
+    if ON_LINE.load(Ordering::Acquire) == NO_PROVIDER {
         advise_no_provider();
     }
-    enc_bool(effective(state))
+    enc_bool(on_line())
 }
 
 pub unsafe fn install(g: *mut c_void) {

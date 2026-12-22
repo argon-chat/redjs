@@ -248,6 +248,8 @@ extern "C" {
     pub fn rjs_atom_wellknown(g: *mut c_void, which: u32) -> *mut c_void;
     /// The engine's own type of `v` (`BRAND_*`), plus what the serializer needs.
     pub fn rjs_brand(g: *mut c_void, v: u64, out: *mut RjsBrandInfo) -> u32;
+    /// What a Proxy wraps, no trap run; undefined for a revoked one and for anything else.
+    pub fn rjs_proxy_target(g: *mut c_void, v: u64) -> u64;
     pub fn rjs_wrapper_value(g: *mut c_void, v: u64, out: *mut u64) -> i32;
     pub fn rjs_regexp_parts(g: *mut c_void, v: u64, pattern: *mut u64, flags: *mut u64) -> i32;
     pub fn rjs_get_v(g: *mut c_void, obj: u64, key: u64, out: *mut u64) -> i32;
@@ -493,6 +495,14 @@ extern "C" {
     pub fn rjs_array_length(g: *mut c_void, v: u64, out: *mut u32) -> i32;
     /// Own enumerable string keys as a JS array of strings.
     pub fn rjs_own_keys(g: *mut c_void, obj: u64, out: *mut u64) -> i32;
+    /// The first `max` of [`rjs_own_keys`], and how many there are.
+    pub fn rjs_first_own_keys(
+        g: *mut c_void,
+        obj: u64,
+        max: u32,
+        total: *mut u32,
+        out: *mut u64,
+    ) -> i32;
     #[cfg(feature = "audio")]
     pub fn rjs_enumerable_keys(g: *mut c_void, obj: u64, out: *mut u64) -> i32;
     pub fn rjs_function_create(

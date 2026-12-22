@@ -99,6 +99,7 @@ use std::time::{Duration, Instant};
 
 use sha1::Digest;
 
+use super::http::conditions::{self, Way};
 use super::util::*;
 use super::{blob, cookies, events, http};
 use crate::capi;
@@ -723,6 +724,14 @@ impl Shared {
         }
     }
 
+    /// Only now are the bytes really gone: `bufferedAmount` drops here, not when send() returned.
+    fn sent(&self, billed: u64) {
+        if billed > 0 {
+            self.buffered.fetch_sub(billed, Ordering::SeqCst);
+            self.free(billed as usize);
+        }
+    }
+
     /// After the connection ended: only what still waits for delivery stays charged.
     fn settle_charge(&self) {
         let Some(c) = &self.charge else { return };
@@ -840,6 +849,17 @@ struct LoopEnd {
     failure: Option<String>,
 }
 
+impl LoopEnd {
+    fn failed(why: String) -> Self {
+        LoopEnd {
+            code: 1006,
+            reason: String::new(),
+            clean: false,
+            failure: Some(why),
+        }
+    }
+}
+
 fn io_thread(ctx: Ctx, id: u64, sh: Arc<Shared>, ws_url: url::Url, protocols: Vec<String>) {
     let end = match connect_and_run(&sh, ws_url, protocols) {
         Ok(end) => end,
@@ -874,9 +894,17 @@ fn connect_and_run(
     protocols: Vec<String>,
 ) -> Result<LoopEnd, String> {
     let http_url = to_http_url(&ws_url)?;
+    conditions::admit(ws_url.as_str()).map_err(|e| e.message)?;
+    conditions::open_blocking(&sh.cancel).map_err(|e| e.message)?;
     let trust = http::tls::Trust::select(&ws_url, sh.cancel.policy.as_deref());
-    let mut stream = http::connect(&ws_url, &trust, CONNECT_TIMEOUT, &sh.cancel, sh.address.clone())
-        .map_err(|e| e.message)?;
+    let mut stream = http::connect(
+        &ws_url,
+        &trust,
+        CONNECT_TIMEOUT,
+        &sh.cancel,
+        sh.address.clone(),
+    )
+    .map_err(|e| e.message)?;
 
     let mut key = [0u8; 16];
     let _ = getrandom::fill(&mut key);
@@ -928,6 +956,107 @@ fn connect_and_run(
     Ok(run_loop(sh, &mut stream, rest))
 }
 
+/// Bytes read ahead at most while simulated conditions hold them back.
+const READ_AHEAD: usize = 4 << 20;
+
+/// A frame that simulated conditions hold back.
+struct Outgoing {
+    wire: Vec<u8>,
+    billed: u64,
+    close: bool,
+    /// How much of it has a place on the simulated line, and when that much is through.
+    booked: usize,
+    at: Instant,
+}
+
+/// What simulated conditions keep from the app and from the peer. Each direction books one step of
+/// the shared line at a time, so that other sockets and HTTP get their turn.
+#[derive(Default)]
+struct Shaped {
+    conditions: Option<Arc<conditions::Active>>,
+    /// Read, and handed to the parser when due.
+    arriving: VecDeque<(Instant, Vec<u8>)>,
+    /// When the last of `arriving` is through the line; the latency comes on top.
+    through: Option<Instant>,
+    /// How the connection ended while bytes were still arriving.
+    ended: Option<String>,
+    sending: Option<Outgoing>,
+    /// Through the line, and written when due.
+    leaving: VecDeque<Outgoing>,
+}
+
+impl Shaped {
+    /// Takes up the current conditions and lets go of what earlier ones held back.
+    fn refresh(&mut self) {
+        let active = conditions::active();
+        if active.as_ref().map(Arc::as_ptr) == self.conditions.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        self.conditions = active;
+        self.through = None;
+        let now = Instant::now();
+        self.arriving.iter_mut().for_each(|(at, _)| *at = now);
+        self.leaving.iter_mut().for_each(|f| f.at = now);
+        if let Some(f) = &mut self.sending {
+            f.at = now;
+        }
+    }
+
+    fn latency(&self) -> Duration {
+        self.conditions
+            .as_ref()
+            .map_or(Duration::ZERO, |a| a.latency())
+    }
+
+    /// How much to read now; 0 while enough is on its way.
+    fn room(&self, most: usize) -> usize {
+        let Some(a) = &self.conditions else {
+            return most;
+        };
+        let waiting: usize = self.arriving.iter().map(|(_, bytes)| bytes.len()).sum();
+        if waiting >= READ_AHEAD || self.through.is_some_and(|at| at > Instant::now() + WS_POLL) {
+            return 0;
+        }
+        most.min(a.step(Way::Down))
+    }
+
+    fn arrive(&mut self, a: &conditions::Active, bytes: &[u8]) {
+        let through = a.book(Way::Down, bytes.len());
+        self.through = Some(through);
+        self.arriving
+            .push_back((through + a.latency() / 2, bytes.to_vec()));
+    }
+
+    fn arrived(&mut self) -> Option<Vec<u8>> {
+        self.arriving
+            .pop_front_if(|(at, _)| *at <= Instant::now())
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Moves the frame on the line along; `false` while it is still there.
+    fn advance(&mut self) -> bool {
+        while let Some(mut f) = self.sending.take() {
+            if f.at > Instant::now() + WS_POLL {
+                self.sending = Some(f);
+                return false;
+            }
+            if f.booked == f.wire.len() {
+                f.at += self.latency() / 2;
+                self.leaving.push_back(f);
+                break;
+            }
+            let mut n = f.wire.len() - f.booked;
+            if let Some(a) = &self.conditions {
+                n = n.min(a.step(Way::Up));
+                f.at = a.book(Way::Up, n);
+            }
+            f.booked += n;
+            self.sending = Some(f);
+        }
+        true
+    }
+}
+
 fn over_budget() -> ProtoError {
     ProtoError {
         code: 1009,
@@ -947,13 +1076,15 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
     let mut acc = prefix;
     let mut asm = Assembler::default();
     let mut close_sent = false;
+    // Set once our close frame is written, which simulated conditions delay.
     let mut closing_deadline: Option<Instant> = None;
     let mut buf = [0u8; 16 * 1024];
+    let mut shaped = Shaped::default();
 
     macro_rules! fail {
         ($pe:expr) => {{
             let pe: ProtoError = $pe;
-            if !close_sent {
+            if closing_deadline.is_none() {
                 let f =
                     encode_client_frame(true, OP_CLOSE, &close_payload(pe.code, ""), random_mask());
                 let _ = write_all_polling(stream, &f, sh);
@@ -974,6 +1105,14 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
     // further byte ever arrives to trigger a parse. Reading before parsing
     // deadlocked exactly that case until the socket timed out.
     loop {
+        if conditions::offline() {
+            let _ = stream.tcp().shutdown(Shutdown::Both);
+            return LoopEnd::failed("the network is offline (simulated)".into());
+        }
+        shaped.refresh();
+        while let Some(bytes) = shaped.arrived() {
+            acc.extend(bytes);
+        }
         // -- 1. everything already buffered ---------------------------------
         loop {
             let parsed = match parse_frame(&acc, MAX_MESSAGE) {
@@ -1001,7 +1140,7 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                         Err(pe) => fail!(pe),
                     };
                     sh.set_state(CLOSING);
-                    if !close_sent {
+                    if closing_deadline.is_none() {
                         // Echo the peer's code (1005 means "no body", which we
                         // must not put on the wire — echo an empty body).
                         let body = if code == 1005 {
@@ -1030,7 +1169,26 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
         }
 
         // -- 2. flush whatever JS queued -----------------------------------
-        loop {
+        while shaped.ended.is_none() {
+            let free = shaped.advance();
+            if let Some(f) = shaped.leaving.pop_front_if(|f| f.at <= Instant::now()) {
+                if let Err(e) = write_all_polling(stream, &f.wire, sh) {
+                    if !shaped.arriving.is_empty() {
+                        shaped.ended = Some(e);
+                        break;
+                    }
+                    let _ = stream.tcp().shutdown(Shutdown::Both);
+                    return LoopEnd::failed(e);
+                }
+                sh.sent(f.billed);
+                if f.close {
+                    closing_deadline = Some(Instant::now() + CLOSE_TIMEOUT + shaped.latency());
+                }
+                continue;
+            }
+            if !free {
+                break;
+            }
             let next = {
                 let mut q = sh.out.lock().unwrap();
                 // Control frames (pong, and our own close-echo) jump the queue.
@@ -1041,6 +1199,7 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                 }
             };
             let Some(item) = next else { break };
+            let close = matches!(item, Out::Close { .. });
             let (wire, billed) = match item {
                 Out::Data {
                     opcode,
@@ -1059,7 +1218,6 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                         continue;
                     }
                     close_sent = true;
-                    closing_deadline = Some(Instant::now() + CLOSE_TIMEOUT);
                     (
                         encode_client_frame(
                             true,
@@ -1071,20 +1229,23 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                     )
                 }
             };
+            if shaped.conditions.is_some() {
+                shaped.sending = Some(Outgoing {
+                    wire,
+                    billed,
+                    close,
+                    booked: 0,
+                    at: Instant::now(),
+                });
+                continue;
+            }
             if let Err(e) = write_all_polling(stream, &wire, sh) {
                 let _ = stream.tcp().shutdown(Shutdown::Both);
-                return LoopEnd {
-                    code: 1006,
-                    reason: String::new(),
-                    clean: false,
-                    failure: Some(e),
-                };
+                return LoopEnd::failed(e);
             }
-            // Only now are the bytes really gone: `bufferedAmount` drops here,
-            // not when send() returned.
-            if billed > 0 {
-                sh.buffered.fetch_sub(billed, Ordering::SeqCst);
-                sh.free(billed as usize);
+            sh.sent(billed);
+            if close {
+                closing_deadline = Some(Instant::now() + CLOSE_TIMEOUT);
             }
         }
 
@@ -1103,7 +1264,24 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
         }
 
         // -- 4. read; the next pass parses whatever it brought -------------
-        match stream.read(&mut buf) {
+        if let Some(why) = shaped.ended.take_if(|_| shaped.arriving.is_empty()) {
+            let _ = stream.tcp().shutdown(Shutdown::Both);
+            return LoopEnd::failed(why);
+        }
+        let room = shaped.room(buf.len());
+        if shaped.ended.is_some() || room == 0 {
+            let paused = Instant::now();
+            std::thread::sleep(WS_POLL);
+            // The peer's answer may be behind what has not been read.
+            if let Some(d) = &mut closing_deadline {
+                *d += paused.elapsed();
+            }
+            continue;
+        }
+        match stream.read(&mut buf[..room]) {
+            Ok(0) if !shaped.arriving.is_empty() => {
+                shaped.ended = Some("the connection closed without a closing handshake".into());
+            }
             Ok(0) => {
                 // EOF. Clean only if both close frames crossed the wire.
                 let _ = stream.tcp().shutdown(Shutdown::Both);
@@ -1118,7 +1296,10 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                 if !sh.hold(n) {
                     fail!(over_budget());
                 }
-                acc.extend_from_slice(&buf[..n]);
+                match shaped.conditions.clone() {
+                    Some(a) => shaped.arrive(&a, &buf[..n]),
+                    None => acc.extend_from_slice(&buf[..n]),
+                }
             }
             Err(e)
                 if matches!(
@@ -1127,7 +1308,7 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                 ) =>
             {
                 if let Some(d) = closing_deadline {
-                    if Instant::now() >= d {
+                    if Instant::now() >= d && shaped.arriving.is_empty() {
                         let _ = stream.tcp().shutdown(Shutdown::Both);
                         return LoopEnd {
                             code: 1006,
@@ -1140,6 +1321,9 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if !shaped.arriving.is_empty() => {
+                shaped.ended = Some(format!("read failed: {e}"));
+            }
             Err(e) => {
                 let _ = stream.tcp().shutdown(Shutdown::Both);
                 return LoopEnd {
