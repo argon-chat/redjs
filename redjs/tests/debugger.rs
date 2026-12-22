@@ -311,15 +311,19 @@ fn conditions_and_logpoints() {
         ..at(4)
     });
     set(Breakpoint {
+        log: Some(String::new()),
+        ..at(6)
+    });
+    set(Breakpoint {
         log: Some("(() => { throw new TypeError('no') })()".into()),
         ..at(5)
     });
     session.run(
-        "for (let i = 0; i < 5; i++) {\n  Math.abs(1);\n  Math.abs(2);\n}\nMath.abs(3);\nMath.abs(4);",
+        "for (let i = 0; i < 5; i++) {\n  Math.abs(1);\n  Math.abs(2);\n}\nMath.abs(3);\nMath.abs(4);\nMath.abs(5);",
     );
     let log = session.log.borrow();
     assert_eq!(log.stops.len(), 1);
-    assert_eq!(log.logged, ["i is 1", "i is 3"]);
+    assert_eq!(log.logged, ["i is 1", "i is 3", "undefined"]);
     assert_eq!(log.failed.len(), 2);
     assert!(log.failed[0].contains("missing"), "{:?}", log.failed);
     assert_eq!(log.failed[1], "no");
@@ -1038,6 +1042,83 @@ outer();",
 }
 
 // -- attach, detach, threads ---------------------------------------------------------------------------------
+
+#[test]
+fn an_array_with_holes_shows_the_elements_it_has() {
+    let session = session(|pause| {
+        let names = |code: &str| {
+            let array = pause.evaluate(top(pause), code).unwrap().value;
+            let found = pause.properties(array.id, 10).unwrap();
+            let names: Vec<String> = found.list.into_iter().map(|at| at.name).collect();
+            (names.join(","), found.total)
+        };
+        let late = "Object.assign(new Array(20), { 19: 42 })";
+        assert_eq!(names(late), ("19,length".into(), 2));
+        let far = "Object.assign([1], { 4000000000: 2, 3000000000: 3 })";
+        assert_eq!(names(far), ("0,3000000000,4000000000,length".into(), 4));
+        let accessor = "Object.defineProperty([,, 1], 1, { get() {} })";
+        assert_eq!(names(accessor), ("1,2,length".into(), 3));
+        let many = "Array.from({ length: 50 }, (_, i) => i)";
+        assert_eq!(names(many), ("0,1,2,3,4,5,6,7,8,9".into(), 51));
+        Resume::Continue
+    });
+    session.stop_at(1);
+    session.run("var a = 1;\nMath.abs(a);");
+    assert_eq!(session.stops().len(), 1);
+}
+
+#[test]
+fn a_stop_ends_the_lookup_of_a_variable() {
+    let session = session(|pause| {
+        let scopes = pause.scopes(top(pause)).unwrap();
+        let with = scopes.iter().find(|at| at.kind == ScopeKind::With).unwrap();
+        let new = pause.evaluate(top(pause), "7").unwrap().value;
+        pause.evaluate(top(pause), "state.armed = true").unwrap();
+        let stopper = stop_soon(pause.debugger().remote());
+        let set = pause.set_variable(with.id, "endless", new.id);
+        assert_eq!(set, Err(Error::Stopped));
+        stopper.join().unwrap();
+        let threw = pause.set_variable(with.id, "broken", new.id);
+        assert!(matches!(threw, Err(Error::Threw(_))), "{threw:?}");
+        Resume::Continue
+    });
+    session.stop_at(7);
+    session.run(
+        "var state = { armed: false };
+var trap = new Proxy({}, { has(_, name) {
+  if (state.armed && name === 'endless') for (;;) {}
+  if (state.armed && name === 'broken') throw new Error('no');
+  return false;
+} });
+with (trap) {
+  Math.abs(1);
+}",
+    );
+    assert_eq!(session.stops().len(), 1);
+}
+
+#[test]
+fn a_pause_inside_the_pause_of_another_vm_leaves_that_one_as_it_was() {
+    let outer: Rc<RefCell<Option<Debugger>>> = Rc::default();
+    let paused = outer.clone();
+    let inner = session(move |_| {
+        let pause = paused.borrow().as_ref().unwrap().current_pause().unwrap();
+        assert!(matches!(pause.reason(), Reason::Breakpoint(_)));
+        assert!(!pause.is_ending());
+        Resume::Continue
+    });
+    inner.debugger.set_pause_on_debugger_statements(true);
+    let stops = inner.log.clone();
+    let session = session(move |_| {
+        inner.run("debugger;");
+        Resume::Continue
+    });
+    *outer.borrow_mut() = Some(session.debugger.clone());
+    session.stop_at(0);
+    session.run("Math.abs(1);");
+    assert_eq!(session.stops().len(), 1);
+    assert_eq!(stops.borrow().stops.len(), 1);
+}
 
 #[test]
 fn one_debugger_a_vm_and_another_after_it() {

@@ -40,6 +40,7 @@
 #include <JavaScriptCore/ParserModes.h>
 #include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/SourceProvider.h>
+#include <JavaScriptCore/SparseArrayValueMap.h>
 #include <JavaScriptCore/StackFrame.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/Strong.h>
@@ -76,11 +77,11 @@ struct Reveal {
     }; \
     template struct Reveal<tag, &member>;
 
-RJS_REVEAL(PauseOnFrame, Debugger::m_pauseOnCallFrame)
-RJS_REVEAL(CurrentFrame, Debugger::m_currentCallFrame)
-RJS_REVEAL(AwaitTimer, Debugger::m_abandonPauseInAwaitTimer)
-RJS_REVEAL(Attached, Debugger::m_globalObjects)
-RJS_REVEAL(SetSteppingMode, Debugger::setSteppingMode)
+RJS_REVEAL(PauseOnFrame, JSC::Debugger::m_pauseOnCallFrame)
+RJS_REVEAL(CurrentFrame, JSC::Debugger::m_currentCallFrame)
+RJS_REVEAL(AwaitTimer, JSC::Debugger::m_abandonPauseInAwaitTimer)
+RJS_REVEAL(Attached, JSC::Debugger::m_globalObjects)
+RJS_REVEAL(SetSteppingMode, JSC::Debugger::setSteppingMode)
 RJS_REVEAL(MachineFrame, DebuggerCallFrame::m_validMachineFrame)
 RJS_REVEAL(ScopeOf, DebuggerScope::m_scope)
 #undef RJS_REVEAL
@@ -258,10 +259,10 @@ JSValue variableOf(VM& vm, JSScope* scope, ScopeOffset offset)
     return { };
 }
 
-class RjsDebugger final : public Debugger, public Debugger::Observer, public Debugger::Client {
+class RjsDebugger final : public JSC::Debugger, public JSC::Debugger::Observer, public JSC::Debugger::Client {
 public:
     RjsDebugger(VM& vm, void* data, const Hooks& hooks)
-        : Debugger(vm)
+        : JSC::Debugger(vm)
         , m_data(data)
         , m_hooks(hooks)
         , m_next(debuggersOfThread)
@@ -293,7 +294,7 @@ public:
         return nullptr;
     }
 
-    VM& vm() const { return const_cast<RjsDebugger*>(this)->Debugger::vm(); }
+    VM& vm() const { return const_cast<RjsDebugger*>(this)->JSC::Debugger::vm(); }
     RjsDebugger* next() const { return m_next; }
     bool isClosed() const { return m_closed; }
     bool isIdle() const { return !isPaused() && !m_inHook; }
@@ -673,7 +674,10 @@ public:
         } else {
             target = JSScope::objectAtScope(scope);
             bool exists = target->hasProperty(m_pausedIn, identifier);
-            if (takeError(catchScope, error))
+            bool threw = takeError(catchScope, error);
+            if (m_stopping)
+                return Status::Stopped;
+            if (threw)
                 return Status::Threw;
             if (!exists)
                 return Status::Unknown;
@@ -745,16 +749,32 @@ public:
             elements = array->length();
         else if (auto* view = dynamicDowncast<JSArrayBufferView>(object); view && view->type() != DataViewType)
             elements = std::min<size_t>(view->length(), UINT32_MAX);
-        uint32_t holes = 0;
-        for (uint32_t i = 0; i < elements && given < limit && holes < limit; ++i) {
-            auto found = inquireSlot(object, Identifier::from(vm(), i));
-            if (!found) {
-                ++holes;
-                continue;
+        auto sendElement = [&](uint32_t i) {
+            if (auto found = inquireSlot(object, Identifier::from(vm(), i)))
+                send(WTF::String::number(i), found->flags, found->value, found->getter, found->setter);
+        };
+        if (auto* array = dynamicDowncast<JSArray>(object)) {
+            uint32_t present = 0;
+            for (uint32_t i = 0, end = std::min(elements, array->getVectorLength()); i < end; ++i) {
+                if (!array->canGetIndexQuickly(i))
+                    continue;
+                ++present;
+                if (given < limit)
+                    sendElement(i);
             }
-            send(WTF::String::number(i), found->flags, found->value, found->getter, found->setter);
+            Vector<uint32_t> sparse = sparseIndices(array);
+            present += sparse.size();
+            for (uint32_t i : sparse) {
+                if (given == limit)
+                    break;
+                sendElement(i);
+            }
+            *total = present;
+        } else {
+            for (uint32_t i = 0; i < elements && given < limit; ++i)
+                sendElement(i);
+            *total = elements;
         }
-        *total = elements;
 
         PropertyNameArrayBuilder names(vm(), PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
         {
@@ -895,17 +915,17 @@ private:
 
     // -- Debugger::Client ---------------------------------------------------------------------------
 
-    void debuggerWillEvaluate(Debugger&, JSGlobalObject*, const Breakpoint::Action& action) final
+    void debuggerWillEvaluate(JSC::Debugger&, JSGlobalObject*, const Breakpoint::Action& action) final
     {
         m_logging = action.id;
         m_logThrew = false;
     }
 
-    void debuggerDidEvaluate(Debugger&, JSGlobalObject*, const Breakpoint::Action&) final { m_logging = noBreakpointID; }
+    void debuggerDidEvaluate(JSC::Debugger&, JSGlobalObject*, const Breakpoint::Action&) final { m_logging = noBreakpointID; }
 
     // -- Debugger::Observer ---------------------------------------------------------------------------
 
-    void didParseSource(JSGlobalObject* global, SourceID id, const Debugger::Script& script) final
+    void didParseSource(JSGlobalObject* global, SourceID id, const JSC::Debugger::Script& script) final
     {
         if (m_closed || script.sourceProvider->sourceType() == SourceProviderSourceType::WebAssembly)
             return;
@@ -1100,9 +1120,9 @@ private:
     }
 
     template<typename SteppingMode>
-    void leaveSteppingMode(void (Debugger::*set)(SteppingMode))
+    void leaveSteppingMode(void (JSC::Debugger::*set)(SteppingMode))
     {
-        (static_cast<Debugger*>(this)->*set)(static_cast<SteppingMode>(0));
+        (static_cast<JSC::Debugger*>(this)->*set)(static_cast<SteppingMode>(0));
     }
 
     BreakpointID breakpointHere()
@@ -1257,6 +1277,20 @@ private:
         } else
             found.flags |= Flag::Native;
         return found;
+    }
+
+    // The elements an array keeps outside its vector, in order.
+    static Vector<uint32_t> sparseIndices(JSArray* array)
+    {
+        Vector<uint32_t> indices;
+        if (!hasAnyArrayStorage(array->indexingType()))
+            return indices;
+        if (SparseArrayValueMap* map = array->butterfly()->arrayStorage()->m_sparseMap.get()) {
+            for (auto it = map->begin(), end = map->end(); it != end; ++it)
+                indices.append(it->index());
+        }
+        std::sort(indices.begin(), indices.end());
+        return indices;
     }
 
     JSValue inquire(JSObject* object, const Identifier& name)
@@ -1447,7 +1481,7 @@ bool rjsDebuggerHoldsThread()
 void rjsDebuggerKeepAwaitSteps()
 {
     for (auto* debugger = debuggersOfThread; debugger; debugger = debugger->next()) {
-        if (auto& timer = static_cast<Debugger*>(debugger)->*reveal(AwaitTimer {}); timer && timer->isScheduled())
+        if (auto& timer = static_cast<JSC::Debugger*>(debugger)->*reveal(AwaitTimer {}); timer && timer->isScheduled())
             timer->cancelTimer();
     }
 }

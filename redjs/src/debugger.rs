@@ -471,6 +471,8 @@ struct Inner {
     remote: Arc<Mutex<usize>>,
     handler: Box<dyn Handler>,
     state: RefCell<State>,
+    /// The context and the reason of the pause under way.
+    pause: Cell<(usize, Reason)>,
     exceptions: Cell<Exceptions>,
     statements: Cell<bool>,
     keep_active: Cell<bool>,
@@ -533,6 +535,7 @@ impl Debugger {
             remote: Arc::new(Mutex::new(0)),
             handler: Box::new(handler),
             state: RefCell::default(),
+            pause: Cell::new((0, Reason::Step)),
             exceptions: Cell::default(),
             statements: Cell::default(),
             keep_active: Cell::default(),
@@ -623,11 +626,12 @@ impl Debugger {
         let raw = self.inner.raw().ok()?;
         // SAFETY: a live debugger of this thread.
         let number = unsafe { rjs_debugger_pause_number(raw) };
+        let (context, reason) = self.inner.pause.get();
         (number != 0).then(|| Pause {
             debugger: self.clone(),
             number,
-            reason: PAUSE.get().1,
-            context: PAUSE.get().0,
+            reason,
+            context,
         })
     }
 
@@ -935,8 +939,8 @@ fn matches(breakpoint: &Breakpoint, script: &Script) -> bool {
 
 fn bind(raw: *mut c_void, id: u32, details: &Breakpoint, place: &mut Place) -> i32 {
     fn parts(text: &Option<String>) -> (*const u8, usize) {
-        let text = text.as_deref().filter(|text| !text.is_empty());
-        text.map_or((core::ptr::null(), 0), |text| (text.as_ptr(), text.len()))
+        text.as_ref()
+            .map_or((core::ptr::null(), 0), |text| (text.as_ptr(), text.len()))
     }
     let (condition, condition_len) = parts(&details.condition);
     let (log, log_len) = parts(&details.log);
@@ -1034,11 +1038,6 @@ pub(crate) fn forget(g: *mut c_void) {
 }
 
 // -- the engine's calls -----------------------------------------------------------------------------
-
-thread_local! {
-    /// The pause of the hook that runs, for [`Debugger::current_pause`].
-    static PAUSE: Cell<(usize, Reason)> = const { Cell::new((0, Reason::Step)) };
-}
 
 /// The debugger a hook is for, held through the call: the embedder may let go of its own.
 ///
@@ -1144,7 +1143,7 @@ unsafe extern "C" fn paused(
         _ => Reason::Step,
     };
     let _clock = crate::realm::hold_deadlines(g);
-    let outer = PAUSE.replace((g as usize, reason));
+    debugger.inner.pause.set((g as usize, reason));
     let pause = Pause {
         debugger: debugger.clone(),
         number,
@@ -1152,7 +1151,6 @@ unsafe extern "C" fn paused(
         context: g as usize,
     };
     let resume = guarded(|| debugger.inner.handler.paused(&pause));
-    PAUSE.set(outer);
     match resume {
         Resume::Continue => 0,
         Resume::Into => 1,
