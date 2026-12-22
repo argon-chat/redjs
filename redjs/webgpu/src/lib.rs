@@ -548,6 +548,9 @@ where
 {
     async_settle(g, roots, work, move |g, value| Ok(convert(g, value)))
 }
+/// What a host gives the JS thread: WGSL compilers recurse over nested expressions.
+const COMPILER_STACK: usize = 8 << 20;
+
 unsafe fn async_settle<T, F, C>(g: *mut c_void, roots: Vec<u64>, work: F, convert: C) -> u64
 where
     T: Send + 'static,
@@ -583,6 +586,7 @@ where
         );
     let worker = std::thread::Builder::new()
         .name("redjs-webgpu".into())
+        .stack_size(COMPILER_STACK)
         .spawn(move || {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pollster::block_on(work)))

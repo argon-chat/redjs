@@ -235,6 +235,7 @@ pub(super) mod pool {
         if pool.threads < most() {
             let spawned = std::thread::Builder::new()
                 .name("redjs-webgpu-pipeline".into())
+                .stack_size(super::COMPILER_STACK)
                 .spawn(work);
             pool.threads += usize::from(spawned.is_ok());
         }

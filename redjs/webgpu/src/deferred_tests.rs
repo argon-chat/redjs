@@ -162,3 +162,31 @@ fn webgpu_a_pass_left_open_behind_an_unfinished_pipeline_releases_its_encoder() 
     });
     assert!(released, "the encoder stayed locked");
 }
+
+/// Compilers recurse over an expression, and need the stack a host gives the JS thread.
+#[test]
+fn webgpu_a_deeply_nested_shader_compiles_off_the_js_thread() {
+    let work = || {
+        let _host = HostGuard::new();
+        let c = ctx();
+        run_gpu(
+            &c,
+            r#"
+          let e = "v[0]"; for (let i = 0; i < 110; i++) e = `(${e} * 3u + v[${i % 4}])`;
+          globalThis.nested = {layout: "auto", compute: {module: d.createShaderModule({code: `
+            @group(0) @binding(0) var<storage, read_write> v: array<u32>;
+            @compute @workgroup_size(1) fn main() { v[0] = ${e}; }`})}};
+          d.pushErrorScope("validation"); d.pushErrorScope("internal");
+          globalThis.deep = d.createComputePipeline(nested); return true;
+        "#,
+        );
+        while unfinished(&c, "deep") {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let made = "await d.createComputePipelineAsync(nested);
+            return await d.popErrorScope() === null && await d.popErrorScope() === null;";
+        assert_eq!(run(&c, made), "true");
+    };
+    let js = std::thread::Builder::new().stack_size(8 << 20);
+    js.spawn(work).unwrap().join().unwrap();
+}
