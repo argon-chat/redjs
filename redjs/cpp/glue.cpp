@@ -2428,6 +2428,7 @@ extern "C" int32_t rjs_enumerable_keys(void* g, uint64_t obj, uint64_t* out)
 #include <JavaScriptCore/BooleanObject.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/NumberObject.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/StringObject.h>
 #include <JavaScriptCore/SymbolObject.h>
@@ -2549,6 +2550,14 @@ bool hasRedjsSlot(JSGlobalObject* go, JSObject* o)
 }
 
 } // namespace
+
+// What a Proxy wraps, no trap run; undefined for a revoked one and for anything else.
+extern "C" uint64_t rjs_proxy_target(void* g, uint64_t v)
+{
+    RjsLock lock(G(g)->vm());
+    auto* proxy = dynamicDowncast<ProxyObject>(JSValue::decode(v));
+    return JSValue::encode(proxy && !proxy->isRevoked() ? JSValue(proxy->target()) : jsUndefined());
+}
 
 extern "C" uint32_t rjs_brand(void* g, uint64_t v, RjsBrandInfo* out)
 {

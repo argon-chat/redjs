@@ -48,6 +48,7 @@ fn conformance() {
     sec("heap_snapshot");
     heap_snapshot(&ctx);
     sec("host_function_throw");
+    proxy_target_runs_no_trap(&ctx);
     host_function_throw(&ctx);
     sec("engine_surface");
     engine_surface(&ctx);
@@ -1937,6 +1938,25 @@ fn small_structure_heap_boots() {
         out.status,
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+fn proxy_target_runs_no_trap(ctx: &Context) {
+    let list = ctx
+        .eval(
+            "globalThis.wrapped = { a: 1 }; globalThis.revoked = Proxy.revocable({}, {}); \
+             revoked.revoke(); \
+             [new Proxy(wrapped, { get() { throw 1 }, getPrototypeOf() { throw 2 } }), \
+              revoked.proxy, {}, 5]",
+        )
+        .unwrap();
+    let target = |i| unsafe {
+        let v = ctx.get_index(list, i).unwrap();
+        redjs::glue::rjs_proxy_target(ctx.raw(), v.0)
+    };
+    assert_eq!(target(0), ctx.eval("wrapped").unwrap().0);
+    for i in 1..4 {
+        assert_eq!(target(i), redjs::api::Value::undefined().0);
+    }
 }
 
 fn host_function_throw(ctx: &Context) {

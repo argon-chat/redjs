@@ -248,6 +248,8 @@ extern "C" {
     pub fn rjs_atom_wellknown(g: *mut c_void, which: u32) -> *mut c_void;
     /// The engine's own type of `v` (`BRAND_*`), plus what the serializer needs.
     pub fn rjs_brand(g: *mut c_void, v: u64, out: *mut RjsBrandInfo) -> u32;
+    /// What a Proxy wraps, no trap run; undefined for a revoked one and for anything else.
+    pub fn rjs_proxy_target(g: *mut c_void, v: u64) -> u64;
     pub fn rjs_wrapper_value(g: *mut c_void, v: u64, out: *mut u64) -> i32;
     pub fn rjs_regexp_parts(g: *mut c_void, v: u64, pattern: *mut u64, flags: *mut u64) -> i32;
     pub fn rjs_get_v(g: *mut c_void, obj: u64, key: u64, out: *mut u64) -> i32;
