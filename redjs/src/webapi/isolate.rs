@@ -28,6 +28,10 @@ pub trait ByteBudget: Send + Sync {
     fn held_bytes(&self) -> usize {
         0
     }
+    /// How many more bytes fit.
+    fn free_bytes(&self) -> usize {
+        usize::MAX
+    }
     /// A recoverable reservation for optional buffering or a fallible storage write.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reserve(bytes)
@@ -37,6 +41,9 @@ pub trait ByteBudget: Send + Sync {
         true
     }
 }
+
+/// What responses leave free: a message that does not fit ends the isolate.
+const SPARE: usize = 256 << 10;
 
 /// Bytes held against a budget, given back when dropped.
 pub(crate) struct Charge {
@@ -75,11 +82,34 @@ impl Charge {
             self.shrink(held - size);
             return true;
         }
-        if !self.budget.try_reserve(size - held) {
+        self.try_add(size - held)
+    }
+
+    /// [`Self::try_resize`] by a difference, for a charge other threads shrink meanwhile.
+    pub(crate) fn try_add(&self, bytes: usize) -> bool {
+        let spared =
+            self.response.is_none() || self.budget.free_bytes() >= bytes.saturating_add(SPARE);
+        if !spared || !self.budget.try_reserve(bytes) {
             return false;
         }
-        self.bytes.fetch_add(size - held, Ordering::AcqRel);
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
         true
+    }
+
+    /// [`Self::resize`] by a difference.
+    pub(crate) fn add(&self, bytes: usize) -> std::io::Result<()> {
+        let held = self.bytes.load(Ordering::Acquire);
+        if self.try_add(bytes)
+            || self
+                .response
+                .is_some_and(|owner| self.retry(owner, held, held + bytes))
+        {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            OVER_BUDGET,
+        ))
     }
 
     pub(crate) fn limit(&self, max: usize) {
@@ -247,6 +277,28 @@ pub(crate) fn charged(g: *mut c_void, bytes: usize) -> Result<Option<Arc<Charge>
         Some(c) if !c.grow(bytes) => Err(()),
         other => Ok(other),
     }
+}
+
+/// Collects the context's garbage and tries again what failed with `error`. A collection that did not
+/// help is not repeated for a second.
+pub(crate) fn collected<T, E>(
+    g: *mut c_void,
+    error: E,
+    retry: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    use std::time::{Duration, Instant};
+    thread_local! { static VAIN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
+    if VAIN
+        .get()
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+    {
+        return Err(error);
+    }
+    // SAFETY: called by a host function of `g`.
+    unsafe { crate::glue::rjs_gc(g, 0) };
+    let result = retry();
+    VAIN.set(result.is_err().then(Instant::now));
+    result
 }
 
 pub(crate) unsafe fn report(g: *mut c_void, error: u64) -> bool {
@@ -625,6 +677,145 @@ mod tests {
         };
         unsafe { install_with_grants(context.raw(), &spec(false), &io).unwrap() };
         context
+    }
+
+    /// Pumps `context` until the async `body` settles.
+    fn settle(context: &Context, body: &str) -> String {
+        s(
+            context,
+            &format!("globalThis.out = undefined; (async () => {{ {body} }})().then(v => {{ globalThis.out = String(v); }}, e => {{ globalThis.out = e.name + ': ' + e.message; }}); 0"),
+        );
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while s(context, "typeof out") == "undefined" {
+            assert!(std::time::Instant::now() < limit, "timed out: {body}");
+            unsafe {
+                glue::rjs_lock(context.raw());
+                crate::web::pump(
+                    context.raw(),
+                    crate::web::PUMP_MICROTASKS | crate::web::PUMP_TIMERS,
+                    std::ptr::null_mut(),
+                );
+                glue::rjs_unlock(context.raw());
+            };
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        s(context, "out")
+    }
+
+    /// `/big` is 40 MiB, `/cached` 200 KiB for an hour, `/cut` the same but short. Counts requests.
+    fn body_server() -> (u16, Arc<AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let (mut sock, count) = (sock.unwrap(), count.clone());
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !got.ends_with(b"\r\n\r\n") {
+                        if !matches!(sock.read(&mut byte), Ok(1)) {
+                            return;
+                        }
+                        got.push(byte[0]);
+                    }
+                    count.fetch_add(1, Ordering::AcqRel);
+                    let (len, sent) = if got.starts_with(b"GET /big") {
+                        (40 << 20, 40 << 20)
+                    } else if got.starts_with(b"GET /cut") {
+                        (200 << 10, 100 << 10)
+                    } else {
+                        (200 << 10, 200 << 10)
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n");
+                    let _ = sock.write_all(head.as_bytes());
+                    let _ = sock.write_all(&vec![b'x'; sent]);
+                });
+            }
+        });
+        (port, served)
+    }
+
+    #[test]
+    fn a_body_counts_against_the_budget_only_while_it_is_unread() {
+        let (port, served) = body_server();
+        let policy =
+            NetworkPolicy::new(Some(&[format!("http://127.0.0.1:{port}/*")]), None).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("redjs-isolate-body-{}-{port}", std::process::id()));
+        let cache = crate::webapi::http::cache::Cache::open(crate::webapi::http::cache::Config {
+            dir: dir.clone(),
+            max_bytes: 4 << 20,
+            sealer: None,
+        })
+        .unwrap();
+        policy.bind_cache(&cache).unwrap();
+        let budget = Arc::new(Counted {
+            limit: 3 << 20,
+            ..Default::default()
+        });
+        let c = Context::new();
+        let io = Io {
+            network: Some(&policy),
+            streams: true,
+            budget: budget.clone(),
+        };
+        unsafe { install_with_grants(c.raw(), &spec(false), &io).unwrap() };
+        let run = |body: &str| {
+            settle(
+                &c,
+                &body.replace("URL", &format!("http://127.0.0.1:{port}")),
+            )
+        };
+
+        assert_eq!(
+            run("let n = 0; for await (const c of (await fetch('URL/big')).body) n += c.length; return n;"),
+            (40 << 20).to_string()
+        );
+        assert!(
+            run("const r = await fetch('URL/big'); return await r.arrayBuffer();")
+                .starts_with("QuotaExceededError")
+        );
+        let read =
+            "const r = await fetch('URL/PATH'); return (await r.text().catch(e => e.name)).length;";
+        let hits = |path: &str, body: &str| {
+            let before = served.load(Ordering::Acquire);
+            for _ in 0..2 {
+                run(&body.replace("PATH", path));
+                cache.usage();
+            }
+            served.load(Ordering::Acquire) - before
+        };
+        assert_eq!(
+            hits("cached?a", read),
+            1,
+            "a body that was read whole is stored"
+        );
+        assert_eq!(
+            hits("cached?b", "let n = 0; for await (const c of (await fetch('URL/PATH')).body) n += c.length; return n;"),
+            1,
+            "and so is one that was read in pieces"
+        );
+        assert_eq!(hits("cut", read), 2, "an incomplete body is not");
+        // More than the isolate may have open, each dropped unread.
+        assert_eq!(
+            run("for (let i = 0; i < 30; i++) await fetch('URL/big'); return 'ok';"),
+            "ok"
+        );
+
+        unsafe { crate::agent::destroy(c.raw(), None).unwrap() };
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while budget.held.load(Ordering::Acquire) != 0 {
+            assert!(
+                std::time::Instant::now() < limit,
+                "bytes outlived the isolate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(cache);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "storages")]

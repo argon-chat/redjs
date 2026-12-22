@@ -152,6 +152,8 @@ pub mod pool;
 
 pub mod cache;
 pub(crate) mod conditions;
+mod decode;
+pub(crate) mod stream;
 pub mod tls;
 
 pub use conditions::{set_conditions, Conditions};
@@ -218,6 +220,9 @@ impl HttpError {
             kind,
             message: message.into(),
         }
+    }
+    pub(crate) fn aborted() -> Self {
+        Self::new(ErrorKind::Aborted, "the request was aborted")
     }
     fn refused(m: impl Into<String>) -> Self {
         Self::new(ErrorKind::Refused, m)
@@ -292,7 +297,10 @@ impl Cancel {
             charge,
         });
         if let Some(policy) = &cancel.policy {
-            policy.start(&cancel)?;
+            // Responses script dropped unread keep their connections until they are collected.
+            policy
+                .start(&cancel)
+                .or_else(|e| super::isolate::collected(g, e, || policy.start(&cancel)))?;
         }
         Ok(cancel)
     }
@@ -301,18 +309,6 @@ impl Cancel {
         if let Some(policy) = &self.policy {
             policy.finish(self);
         }
-    }
-
-    pub(crate) fn abort_handle(self: &Arc<Self>) -> Arc<Self> {
-        if self.policy.is_none() {
-            return self.clone();
-        }
-        Arc::new(Self {
-            state: self.state.clone(),
-            diagnose_certificate: false,
-            policy: None,
-            charge: None,
-        })
     }
 
     /// Idempotent. Safe to call before the socket exists (the flag is checked
@@ -334,10 +330,7 @@ impl Cancel {
 
     fn check(&self) -> Result<(), HttpError> {
         if self.is_aborted() {
-            return Err(HttpError::new(
-                ErrorKind::Aborted,
-                "the request was aborted",
-            ));
+            return Err(HttpError::aborted());
         }
         Ok(())
     }
@@ -497,6 +490,25 @@ pub struct Response {
     pub cache: cache::Outcome,
 }
 
+impl Response {
+    #[cfg(test)]
+    pub(crate) fn head_only(status: u16) -> Self {
+        Self {
+            status,
+            status_text: String::new(),
+            headers: Vec::new(),
+            url: String::new(),
+            redirected: false,
+            body: Vec::new(),
+            protocol: PROTO_H1,
+            reused: false,
+            connection_id: 0,
+            remote_addr: None,
+            cache: cache::Outcome::Off,
+        }
+    }
+}
+
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
 /// A process-unique connection number, for diagnostics.
@@ -636,6 +648,20 @@ pub fn framing_of(
     status: u16,
     headers: &[(String, String)],
 ) -> Result<Framing, HttpError> {
+    let framing = framing_unbounded(method, status, headers)?;
+    match framing {
+        Framing::Length(n) if n > MAX_BODY => Err(HttpError::refused(format!(
+            "response body of {n} bytes exceeds the {MAX_BODY}-byte limit"
+        ))),
+        _ => Ok(framing),
+    }
+}
+
+fn framing_unbounded(
+    method: &str,
+    status: u16,
+    headers: &[(String, String)],
+) -> Result<Framing, HttpError> {
     if method.eq_ignore_ascii_case("HEAD")
         || status == 204
         || status == 304
@@ -671,11 +697,6 @@ pub fn framing_of(
             seen = Some(n);
         }
         let n = seen.ok_or_else(|| HttpError::protocol("empty Content-Length"))?;
-        if n > MAX_BODY {
-            return Err(HttpError::refused(format!(
-                "response body of {n} bytes exceeds the {MAX_BODY}-byte limit"
-            )));
-        }
         return Ok(Framing::Length(n));
     }
     Ok(Framing::UntilClose)
@@ -1254,6 +1275,24 @@ pub fn set_exchange_hook(hook: fn(&Exchange<'_>)) {
     let _ = EXCHANGE_HOOK.set(hook);
 }
 
+/// Tells the exchange hook how a streamed exchange went, once it is over.
+pub(crate) fn exchange_over(api: &'static str, req: &Request) -> impl FnOnce(u16) + Send + 'static {
+    let told = EXCHANGE_HOOK
+        .get()
+        .map(|&hook| (hook, req.method.clone(), req.url.clone(), Instant::now()));
+    move |status| {
+        if let Some((hook, method, url, started)) = told {
+            hook(&Exchange {
+                api,
+                method: &method,
+                url: &url,
+                status,
+                duration: started.elapsed(),
+            });
+        }
+    }
+}
+
 /// `done`, with the exchange hook told first.
 pub(crate) fn observed(api: &'static str, req: &Request, done: Done) -> Done {
     let Some(&hook) = EXCHANGE_HOOK.get() else {
@@ -1272,9 +1311,9 @@ pub(crate) fn observed(api: &'static str, req: &Request, done: Done) -> Done {
     })
 }
 
-/// Starts `req` off the calling thread; `done` receives the outcome. This is
-/// `fetch`'s entry point: with `net-h2` the request is a task on the network
-/// runtime (no thread of its own), otherwise a worker thread runs [`send`].
+/// Starts `req` off the calling thread; `done` receives the outcome, body and
+/// all. With `net-h2` the request is a task on the network runtime (no thread
+/// of its own), otherwise a worker thread runs [`send`].
 ///
 /// `Err` only when the request could not be started at all (no thread); then
 /// `done` has been dropped uncalled.
@@ -1293,8 +1332,26 @@ pub fn start(req: Request, cancel: Cancel, done: Done) -> Result<(), HttpError> 
     }
 }
 
+/// [`start`] for a body that is read as it arrives (see [`stream`]). Every outcome, a request that
+/// could not be started included, goes to `sink`.
+pub(crate) fn start_streaming(req: Request, cancel: Cancel, sink: stream::Sink) {
+    #[cfg(feature = "net-h2")]
+    pool::start_streaming(req, cancel, sink);
+    #[cfg(not(feature = "net-h2"))]
+    {
+        // The sink fails its body when the thread cannot be made and the closure is dropped.
+        let _ = std::thread::Builder::new()
+            .name("redjs-fetch".into())
+            .spawn(move || {
+                let mut sink = sink;
+                let result = exchange_blocking(&req, &cancel, Some(&mut sink)).map(|_| ());
+                sink.finish(result);
+            });
+    }
+}
+
 /// Performs `req`, following redirects per its policy. Blocking: call from a
-/// worker thread (tests and tools; `fetch` uses [`start`]).
+/// worker thread (tests and tools; `fetch` uses [`start_streaming`]).
 pub fn send(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
     #[cfg(feature = "net-h2")]
     {
@@ -1670,7 +1727,8 @@ fn round_trip(
     cancel: &Cancel,
     url_now: &str,
     redirected: bool,
-) -> Result<(Head, Vec<u8>, Option<std::net::SocketAddr>), HttpError> {
+    streaming: Option<Streaming<'_>>,
+) -> Result<(Head, Received, Option<std::net::SocketAddr>), HttpError> {
     let u = &hop.url;
     conditions::open_blocking(cancel)?;
     let mut stream = connect(
@@ -1732,6 +1790,46 @@ fn round_trip(
         });
     }
 
+    if let Some(mut s) = streaming.filter(|s| s.takes(head.status, &head.headers)) {
+        let framing = framing_unbounded(method, head.status, &head.headers)?;
+        let declared = match framing {
+            Framing::Length(n) => Some(n as u64),
+            _ => None,
+        };
+        (s.on_final)(&head.headers);
+        // Each request has a connection of its own here.
+        let _ = s.sink.body().origin.set(0);
+        s.begin(
+            Response {
+                status: head.status,
+                status_text: head.reason.clone(),
+                headers: head.headers.clone(),
+                url: url_now.to_string(),
+                redirected,
+                body: Vec::new(),
+                protocol: PROTO_H1,
+                reused: false,
+                connection_id: next_connection_id(),
+                remote_addr: remote,
+                cache: cache::Outcome::Off,
+            },
+            declared,
+        );
+        if declared.is_none() {
+            stream.0.set_wait(Wait::Block {
+                budget: Duration::from_secs(24 * 60 * 60),
+            });
+        }
+        let sink = std::cell::RefCell::new(s.sink);
+        let mut reader = Announcing(&mut stream, &sink);
+        stream_body(&mut reader, framing, &rest, &mut |piece| {
+            sink.borrow_mut().write_blocking(piece)
+        })
+        .map_err(|e| reclassify(e, cancel))?;
+        let sink = sink.into_inner();
+        sink.complete()?;
+        return Ok((head, Received::Streamed(sink.recorded()), remote));
+    }
     let framing = framing_of(method, head.status, &head.headers)?;
     if let Some(o) = observed.filter(|o| o.0.streams()) {
         let mut received = 0u64;
@@ -1741,7 +1839,7 @@ fn round_trip(
             Ok(())
         };
         stream_body(&mut stream, framing, &rest, &mut sink).map_err(|e| reclassify(e, cancel))?;
-        return Ok((head, Vec::new(), remote));
+        return Ok((head, Received::Whole(Vec::new()), remote));
     }
     let raw = if let Some(charge) = &cancel.charge {
         let mut bytes = Vec::new();
@@ -1786,7 +1884,47 @@ fn round_trip(
         raw,
         cancel.charge.as_deref(),
     )?;
-    Ok((head, decoded, remote))
+    Ok((head, Received::Whole(decoded), remote))
+}
+
+/// What became of a hop's body.
+pub(crate) enum Received {
+    Whole(Vec<u8>),
+    /// It went to the [`stream::Sink`]; the raw bytes, when they were kept for the cache.
+    Streamed(Option<Vec<u8>>),
+}
+
+/// Where the request's answer goes piece by piece.
+pub(crate) struct Streaming<'a> {
+    pub(crate) sink: &'a mut stream::Sink,
+    pub(crate) cache: Option<&'a cache::Ctx>,
+    /// The request was made conditional by the cache, so a 304 is not the answer.
+    pub(crate) asked: bool,
+    /// Told of the answer's headers before anything else is.
+    pub(crate) on_final: &'a (dyn Fn(&[(String, String)]) + Sync),
+}
+
+impl Streaming<'_> {
+    pub(crate) fn takes(&self, status: u16, headers: &[(String, String)]) -> bool {
+        is_final(status, headers) && !(self.asked && status == 304)
+    }
+
+    pub(crate) fn begin(&mut self, mut head: Response, declared: Option<u64>) {
+        cache::answered(self.cache, head.status, &head.headers);
+        let record = cache::wants_body(self.cache, head.status, &head.headers, declared);
+        head.cache = cache::expected(self.cache, record.is_some());
+        self.sink.begin(head, declared, record);
+    }
+}
+
+/// Hands the head over before the first wait for the connection.
+struct Announcing<'a, 's, R>(&'a mut R, &'a std::cell::RefCell<&'s mut stream::Sink>);
+
+impl<R: Read> Read for Announcing<'_, '_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.1.borrow_mut().announce();
+        self.0.read(buf)
+    }
 }
 
 /// After a 1xx, the real head follows immediately.
@@ -1838,6 +1976,16 @@ fn reclassify(e: HttpError, cancel: &Cancel) -> HttpError {
 /// connection per hop, the HTTP cache per hop ([`cache`]).
 #[cfg_attr(feature = "net-h2", allow(dead_code))]
 pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
+    exchange_blocking(req, cancel, None)
+}
+
+/// With a `sink`, the answer goes there and the result has no body.
+#[cfg_attr(feature = "net-h2", allow(dead_code))]
+fn exchange_blocking(
+    req: &Request,
+    cancel: &Cancel,
+    mut sink: Option<&mut stream::Sink>,
+) -> Result<Response, HttpError> {
     use cache::{Action, Outcome, Settled};
     let mut hops = Hops::new(req, cancel);
     loop {
@@ -1856,7 +2004,15 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
                 if hops.follow(entry.status, &entry.headers)? {
                     continue;
                 }
-                return blocking_from_cache(cancel, req, &hops, entry, Outcome::Hit, ("", 0, None));
+                return blocking_from_cache(
+                    cancel,
+                    req,
+                    &hops,
+                    entry,
+                    Outcome::Hit,
+                    ("", 0, None),
+                    sink,
+                );
             }
             Action::Validate { entry, conditional } => (Some(entry), conditional),
             Action::Network => (None, Vec::new()),
@@ -1875,6 +2031,7 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
         } else {
             (req, std::borrow::Cow::Borrowed(&hop.headers[..]))
         };
+        let on_final = |headers: &[(String, String)]| hops.store_cookies(&hop, headers);
         let result = round_trip(
             &hop,
             &hops.method,
@@ -1884,9 +2041,22 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
             cancel,
             &hops.current,
             hops.redirected,
+            sink.as_deref_mut().map(|sink| Streaming {
+                sink,
+                cache: ctx.as_ref(),
+                asked,
+                on_final: &on_final,
+            }),
         );
         cancel.disarm();
-        let (head, bytes, remote) = result?;
+        let (head, received, remote) = result?;
+        let (bytes, streamed) = match received {
+            Received::Whole(b) => (Some(b), false),
+            Received::Streamed(b) => (b, true),
+        };
+        if !streamed {
+            cache::answered(ctx.as_ref(), head.status, &head.headers);
+        }
         let id = next_connection_id();
         match cache::settle(
             ctx,
@@ -1894,8 +2064,8 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
             head.status,
             &head.reason,
             &head.headers,
-            &bytes,
-            false,
+            bytes.as_deref(),
+            streamed,
         ) {
             Settled::Refreshed(entry) => {
                 hops.store_cookies(&hop, &head.headers);
@@ -1909,12 +2079,16 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
                     entry,
                     Outcome::Revalidated,
                     (PROTO_H1, id, remote),
+                    sink,
                 );
             }
             Settled::Network(outcome) => {
-                if hops.after(&hop, head.status, &head.headers)? {
+                if let Some(sink) = sink.as_ref().filter(|_| streamed) {
+                    sink.settle(outcome);
+                } else if hops.after(&hop, head.status, &head.headers)? {
                     continue;
                 }
+                let bytes = bytes.unwrap_or_default();
                 if asked {
                     let (url, r) = (&hops.current, hops.redirected);
                     cache::observe(
@@ -1946,6 +2120,34 @@ pub(crate) fn send_blocking(req: &Request, cancel: &Cancel) -> Result<Response, 
     }
 }
 
+/// A cached answer for a [`stream::Sink`]: its head, and the body apart.
+pub(crate) fn cached_head(
+    entry: cache::Entry,
+    url: String,
+    redirected: bool,
+    outcome: cache::Outcome,
+) -> (Response, Vec<u8>) {
+    let mut headers = entry.headers;
+    if !entry.coded {
+        // Stored decoded; the coding its headers name is gone.
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+    }
+    let head = Response {
+        status: entry.status,
+        status_text: entry.reason,
+        headers,
+        url,
+        redirected,
+        body: Vec::new(),
+        protocol: "",
+        reused: false,
+        connection_id: 0,
+        remote_addr: None,
+        cache: outcome,
+    };
+    (head, entry.body)
+}
+
 /// An answer the cache served (or a 304 refreshed) on the blocking transport.
 /// `net`: the connection that carried the 304, if one did.
 #[cfg_attr(feature = "net-h2", allow(dead_code))]
@@ -1956,8 +2158,18 @@ fn blocking_from_cache(
     entry: cache::Entry,
     outcome: cache::Outcome,
     net: (&'static str, u64, Option<std::net::SocketAddr>),
+    sink: Option<&mut stream::Sink>,
 ) -> Result<Response, HttpError> {
     let (url, redirected) = (hops.current.clone(), hops.redirected);
+    if let Some(sink) = sink {
+        let (mut head, body) = cached_head(entry, url, redirected, outcome);
+        (head.protocol, head.connection_id, head.remote_addr) = net;
+        sink.begin(head.clone(), Some(body.len() as u64), None);
+        sink.settle(outcome);
+        sink.write_blocking(&body)?;
+        sink.complete()?;
+        return Ok(head);
+    }
     cache::observe(
         req,
         &url,

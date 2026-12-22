@@ -131,6 +131,8 @@ struct Scheduler {
     idle_next_id: u32,
     /// Native one-shot tasks (async semantics for native APIs: image loads…).
     native: Vec<(f64, NativeTask)>,
+    /// Those of [`deliver`], in order.
+    prompt: Vec<NativeTask>,
     /// A worker that called `close()`: no task of it starts any more.
     closed: bool,
 }
@@ -187,6 +189,76 @@ pub(crate) fn schedule_native_from(
         Some(id) => wake(id),
         None => notify_embedder(),
     }
+}
+
+/// [`schedule_native_from`] for a result script is waiting for, which a visible window should not
+/// leave to its next frame: see [`set_prompt_hook`]. A checkpoint follows each.
+pub(crate) fn deliver(g: *mut c_void, id: Option<crate::context::ContextId>, task: NativeTask) {
+    let mut reg = registry().lock().unwrap();
+    if id.is_some() && crate::context::id_of(g) != id {
+        drop(reg);
+        drop(task);
+        return;
+    }
+    let s = reg.entry(g as usize).or_default();
+    let first = s.prompt.is_empty();
+    s.prompt.push(task);
+    drop(reg);
+    match id {
+        Some(id) => {
+            if wake_pump(id) && first {
+                if let Some(hook) = PROMPT_HOOK.get() {
+                    hook();
+                }
+            }
+        }
+        None => notify_embedder(),
+    }
+}
+
+static PROMPT_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Called, from any thread and after the [wake hook](set_wake_hook), when a context the embedder
+/// pumps got a result that should reach script before the next frame. Set once.
+pub fn set_prompt_hook(hook: fn()) {
+    let _ = PROMPT_HOOK.set(hook);
+}
+
+/// Whether a result that called the [prompt hook](set_prompt_hook) still waits for `g`'s pump.
+pub fn is_prompted(g: *mut c_void) -> bool {
+    let reg = registry().lock().unwrap();
+    reg.get(&(g as usize)).is_some_and(|s| !s.prompt.is_empty())
+}
+
+/// The [`PumpSource`] of [`deliver`]. `inflight`: whether `g` expects another result right away.
+pub(crate) fn register_delivery(inflight: unsafe fn(*mut c_void) -> bool) {
+    unsafe fn ready(g: *mut c_void) -> bool {
+        is_prompted(g)
+    }
+    unsafe fn drain(g: *mut c_void) -> usize {
+        let tasks = match registry().lock().unwrap().get_mut(&(g as usize)) {
+            Some(s) => core::mem::take(&mut s.prompt),
+            None => return 0,
+        };
+        let mut ran = 0;
+        for task in tasks {
+            if closed(g) {
+                break;
+            }
+            {
+                let _profile = crate::profiling::span("native", "Async native task");
+                task(g);
+            }
+            checkpoint(g);
+            ran += 1;
+        }
+        ran
+    }
+    register_pump_source(PumpSource {
+        inflight,
+        ready,
+        drain,
+    });
 }
 
 static WAKE_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -246,8 +318,8 @@ fn next_scheduled_ms(g: *mut c_void) -> Option<f64> {
     let s = reg.get(&(g as usize))?;
     let timers = s.timers.values().map(|t| t.next_fire);
     let native = s.native.iter().map(|(at, _)| *at);
-    let idle = (!s.idle.is_empty()).then(now_ms);
-    timers.chain(native).chain(idle).reduce(f64::min)
+    let now = (!s.idle.is_empty() || !s.prompt.is_empty()).then(now_ms);
+    timers.chain(native).chain(now).reduce(f64::min)
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, Scheduler>> {
@@ -298,7 +370,10 @@ pub(crate) unsafe fn cancel_scheduled(g: *mut c_void) {
             core::mem::take(&mut s.timers),
             core::mem::take(&mut s.raf),
             core::mem::take(&mut s.idle),
-            core::mem::take(&mut s.native),
+            (
+                core::mem::take(&mut s.native),
+                core::mem::take(&mut s.prompt),
+            ),
         )
     };
     let (timers, raf, idle, native) = taken;
@@ -808,13 +883,20 @@ pub fn waker(id: crate::context::ContextId) -> std::sync::Arc<Waker> {
 /// Wakes context `id` from any thread. A no-op for an id that never asked
 /// for a waker (nobody can be waiting on it).
 pub fn wake(id: crate::context::ContextId) {
+    wake_pump(id);
+}
+
+/// [`wake`]. True when the embedder pumps the context.
+fn wake_pump(id: crate::context::ContextId) -> bool {
     let w = wakers().lock().unwrap().get(&id.0).cloned();
     if let Some(w) = &w {
         w.wake();
     }
-    if !w.is_some_and(|w| w.own_loop.load(Ordering::Relaxed)) {
+    let embedded = !w.is_some_and(|w| w.own_loop.load(Ordering::Relaxed));
+    if embedded {
         notify_embedder();
     }
+    embedded
 }
 
 /// Context `id` waits on its own waker, and nothing the embedder pumps needs waking for it.

@@ -57,7 +57,7 @@ pub(crate) fn offline() -> bool {
     active().is_some_and(|a| a.conditions.offline)
 }
 
-fn cut_off() -> HttpError {
+pub(super) fn cut_off() -> HttpError {
     HttpError::new(
         ErrorKind::Network,
         "the network is offline (simulated by the developer tools)",

@@ -154,7 +154,7 @@
 //! to refill than to migrate. An entry that fails to open is deleted and
 //! counted in [`Stats::errors`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -453,6 +453,8 @@ pub(crate) struct Ctx {
     store_ok: bool,
     /// The method may change state on the server (POST, PUT, DELETE, …).
     unsafe_method: bool,
+    /// [`Invalidated::count`] when the request was planned.
+    seen: u64,
     /// Digests of the request headers, by lower-case name, for `Vary`.
     request_headers: Vec<(String, String)>,
     request_time: i64,
@@ -544,11 +546,12 @@ pub(crate) fn plan(
         url: url.to_string(),
         store_ok,
         unsafe_method,
+        seen: store.invalidated.lock().unwrap().count,
         request_headers: headers.to_vec(),
         request_time: now_secs(),
     };
     if unsafe_method {
-        // Not cacheable here, but its answer may invalidate (settle).
+        // Not cacheable here, but its answer may invalidate ([`answered`]).
         return Planned {
             action: Action::Network,
             ctx: Some(ctx(false)),
@@ -627,15 +630,95 @@ pub(crate) fn plan(
     }
 }
 
-/// A hop's network answer. `validating` is the entry a [`Action::Validate`]
-/// asked about. `coded`: `body` is as received (see [`Entry::coded`]).
+fn entry_of(
+    ctx: &Ctx,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    coded: bool,
+) -> Entry {
+    Entry {
+        key: ctx.key.clone(),
+        status,
+        reason: reason.to_string(),
+        request_time: ctx.request_time,
+        response_time: now_secs(),
+        vary: Vec::new(),
+        headers: storable_headers(headers),
+        coded,
+        body: Vec::new(),
+    }
+}
+
+/// How many raw bytes of a body to keep for [`settle`], judged by its head: `None` for an answer
+/// that will not be stored.
+pub(crate) fn wants_body(
+    ctx: Option<&Ctx>,
+    status: u16,
+    headers: &[(String, String)],
+    declared: Option<u64>,
+) -> Option<usize> {
+    let ctx = ctx?;
+    let store = &ctx.store;
+    if ctx.unsafe_method
+        || !ctx.store_ok
+        || !store.writable
+        || status == 304
+        || store.generation.load(Ordering::Acquire) != ctx.generation
+    {
+        return None;
+    }
+    let entry = entry_of(ctx, status, "", headers, true);
+    worth_storing(&entry, headers, declared.unwrap_or(0), store.max_bytes)?;
+    Some((store.max_bytes / 8) as usize)
+}
+
+/// What the cache will report for an answer whose body is still on its way.
+pub(crate) fn expected(ctx: Option<&Ctx>, wants_body: bool) -> Outcome {
+    match ctx {
+        Some(c) if !c.unsafe_method => {
+            if wants_body {
+                Outcome::Stored
+            } else {
+                Outcome::Miss
+            }
+        }
+        _ => Outcome::Off,
+    }
+}
+
+/// The head of a hop's answer is here: drops what an unsafe request made stale. Before script sees
+/// the answer, which it may follow with a GET of the same URL.
+pub(crate) fn answered(ctx: Option<&Ctx>, status: u16, headers: &[(String, String)]) {
+    let Some(ctx) = ctx.filter(|c| c.unsafe_method && (200..400).contains(&status)) else {
+        return;
+    };
+    ctx.store.invalidate(&ctx.key);
+    for name in ["location", "content-location"] {
+        let Some(v) = header(headers, name) else {
+            continue;
+        };
+        let Ok(other) = super::resolve_location(&ctx.url, v) else {
+            continue;
+        };
+        if super::same_origin(&ctx.url, &other) {
+            if let Some(k) = key_of(&other) {
+                ctx.store.invalidate(&k);
+            }
+        }
+    }
+}
+
+/// A hop's complete network answer. `validating` is the entry a [`Action::Validate`]
+/// asked about. `coded`: `body` is as received (see [`Entry::coded`]). `body`: `None` when it was
+/// not kept, and so cannot be stored.
 pub(crate) fn settle(
     ctx: Option<Ctx>,
     validating: Option<Entry>,
     status: u16,
     reason: &str,
     headers: &[(String, String)],
-    body: &[u8],
+    body: Option<&[u8]>,
     coded: bool,
 ) -> Settled {
     let Some(ctx) = ctx else {
@@ -644,22 +727,6 @@ pub(crate) fn settle(
     let store = &ctx.store;
     let current = store.generation.load(Ordering::Acquire) == ctx.generation;
     if ctx.unsafe_method {
-        if (200..400).contains(&status) {
-            store.invalidate(&ctx.key);
-            for name in ["location", "content-location"] {
-                let Some(v) = header(headers, name) else {
-                    continue;
-                };
-                let Ok(other) = super::resolve_location(&ctx.url, v) else {
-                    continue;
-                };
-                if super::same_origin(&ctx.url, &other) {
-                    if let Some(k) = key_of(&other) {
-                        store.invalidate(&k);
-                    }
-                }
-            }
-        }
         return Settled::Network(Outcome::Off);
     }
     if let Some(mut entry) = validating {
@@ -679,19 +746,13 @@ pub(crate) fn settle(
         store.c.misses.fetch_add(1, Ordering::Relaxed);
         return Settled::Network(Outcome::Miss);
     }
-    let entry = Entry {
-        key: ctx.key.clone(),
-        status,
-        reason: reason.to_string(),
-        request_time: ctx.request_time,
-        response_time: now_secs(),
-        vary: Vec::new(),
-        headers: storable_headers(headers),
-        coded,
-        body: Vec::new(),
-    };
-    match worth_storing(&entry, headers, body.len() as u64, store.max_bytes) {
-        Some(vary) => {
+    let entry = entry_of(&ctx, status, reason, headers, coded);
+    let stored = body.and_then(|body| {
+        let vary = worth_storing(&entry, headers, body.len() as u64, store.max_bytes)?;
+        Some((body, vary))
+    });
+    match stored {
+        Some((body, vary)) => {
             let entry = Entry {
                 vary: vary_digests(&vary, &ctx.request_headers),
                 ..entry
@@ -1511,8 +1572,33 @@ enum Job {
     Stop,
 }
 
+/// The last URLs unsafe requests made stale. An answer asked for before that can be complete only
+/// after it, and must not be stored then.
+#[derive(Default)]
+struct Invalidated {
+    count: u64,
+    recent: VecDeque<Hash>,
+}
+
+impl Invalidated {
+    const KEPT: usize = 256;
+
+    fn add(&mut self, h: Hash) {
+        self.count += 1;
+        self.recent.truncate(Self::KEPT - 1);
+        self.recent.push_front(h);
+    }
+
+    /// Whether `h` was among those after the first `seen`. Also true when too many followed to tell.
+    fn since(&self, seen: u64, h: &Hash) -> bool {
+        let later = usize::try_from(self.count - seen).unwrap_or(usize::MAX);
+        later > self.recent.len() || self.recent.iter().take(later).any(|r| r == h)
+    }
+}
+
 pub(crate) struct Store {
     generation: AtomicU64,
+    invalidated: Mutex<Invalidated>,
     private: bool,
     dir: PathBuf,
     max_bytes: u64,
@@ -1617,6 +1703,7 @@ impl Store {
         index.dirty = false;
         let store = Arc::new(Store {
             generation: AtomicU64::default(),
+            invalidated: Mutex::default(),
             private,
             dir,
             max_bytes: cfg.max_bytes.max(1),
@@ -1783,7 +1870,10 @@ impl Store {
         if self.private && (HEAD_LEN + payload.len()) as u64 > self.max_bytes / 8 {
             return false;
         }
-        self.submit(ctx.generation, ctx.hash, Update::Put(payload, held))
+        // Held over the submission, so that an invalidation comes wholly before or after it.
+        let invalidated = self.invalidated.lock().unwrap();
+        !invalidated.since(ctx.seen, &ctx.hash)
+            && self.submit(ctx.generation, ctx.hash, Update::Put(payload, held))
     }
 
     fn remove(&self, h: Hash) {
@@ -1793,7 +1883,10 @@ impl Store {
     }
 
     fn invalidate(&self, key: &str) {
-        self.remove(hash_of(key));
+        let h = hash_of(key);
+        let mut invalidated = self.invalidated.lock().unwrap();
+        invalidated.add(h);
+        self.remove(h);
     }
 
     fn flush(&self) {
@@ -1997,6 +2090,22 @@ mod tests {
 
     const T0: i64 = 1_791_000_000; // 2026-10-03
     const T0_DATE: &str = "Sat, 03 Oct 2026 04:00:00 GMT";
+
+    #[test]
+    fn an_answer_older_than_an_invalidation_of_its_url_is_known() {
+        let (a, b) = (hash_of("a"), hash_of("b"));
+        let mut i = Invalidated::default();
+        i.add(a);
+        let seen = i.count;
+        assert!(!i.since(seen, &a));
+        i.add(b);
+        assert!(!i.since(seen, &a) && i.since(seen, &b));
+        for _ in 0..Invalidated::KEPT {
+            i.add(b);
+        }
+        assert!(i.since(seen, &a), "too many since to tell");
+        assert!(!i.since(i.count - 1, &a));
+    }
 
     #[test]
     fn the_date_constant_is_t0() {

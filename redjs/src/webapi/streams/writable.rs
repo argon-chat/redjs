@@ -1,3 +1,5 @@
+use std::cell::UnsafeCell;
+
 use super::super::{abort, domexception};
 use super::binding::*;
 use super::{classes, WritableCore, WritableState};
@@ -7,8 +9,17 @@ const STREAM: &str = "WritableStream";
 const WRITER: &str = "WritableStreamDefaultWriter";
 const CONTROLLER: &str = "WritableStreamDefaultController";
 
+/// As for a readable stream: in a context that is being ended, an errored stream that nobody has.
 unsafe fn core<'a>(cx: Env, s: u64) -> &'a mut WritableCore {
-    host_data(cx.g, classes(cx.g).writable_cls, cx.field(s, "core")).unwrap()
+    thread_local! {
+        static ENDED: UnsafeCell<WritableCore> = UnsafeCell::new(WritableCore::new(0.));
+    }
+    host_data(cx.g, classes(cx.g).writable_cls, cx.field(s, "core")).unwrap_or_else(|| {
+        let ended = &mut *ENDED.with(UnsafeCell::get);
+        *ended = WritableCore::new(0.);
+        ended.state = Errored;
+        ended
+    })
 }
 
 unsafe fn reject_monitor(cx: Env, writer: u64, key: &str, reason: u64) {

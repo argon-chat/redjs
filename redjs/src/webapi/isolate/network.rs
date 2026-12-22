@@ -359,7 +359,7 @@ impl NetworkPolicy {
         requests.retain(|c| c.strong_count() != 0);
         released(before - requests.len());
         if requests.len() >= PER_ISOLATE {
-            return Err("The isolate already has 6 network requests and WebSockets open; await a request or close a WebSocket before starting another");
+            return Err("The isolate already has 6 network requests and WebSockets open; read or cancel a response, or close a WebSocket, before starting another");
         }
         ACTIVE
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {

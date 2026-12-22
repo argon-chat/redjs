@@ -55,6 +55,7 @@ mod audio_worklet;
 #[cfg(feature = "battery")]
 pub mod battery;
 pub mod blob;
+mod body;
 mod bootstrap;
 #[cfg(feature = "canvas")]
 pub mod canvas2d;
@@ -254,6 +255,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     #[cfg(feature = "battery")]
     battery::forget(gone);
     blob::forget(gone);
+    body::forget(gone);
     jobs::forget(gone);
     #[cfg(feature = "canvas")]
     canvas2d::forget(gone);
@@ -365,6 +367,8 @@ unsafe fn initial_state(g: *mut c_void) {
     // Private-name internal slots + hot atoms.
     let s_performance = context_private_key(g, "redjs#performance");
     let s_response_body = context_private_key(g, "redjs#responseBody");
+    let s_parked = context_private_key(g, "redjs#parked");
+    let s_fetch = context_private_key(g, "redjs#fetchSignal");
     let s_crypto = context_private_key(g, "redjs#crypto");
     let s_listeners = context_private_key(g, "redjs#listeners");
     let s_handler_entries = context_private_key(g, "redjs#handlerEntries");
@@ -402,6 +406,8 @@ unsafe fn initial_state(g: *mut c_void) {
             global_proxy,
             s_performance,
             s_response_body,
+            s_parked,
+            s_fetch,
             s_console: context_private_key(g, "redjs#console"),
             s_crypto,
             subtle: UNDEF,

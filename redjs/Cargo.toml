@@ -112,7 +112,7 @@ native-tls = "0.2"
 # everywhere: the runtime is current-thread, and nothing here wants a proxy,
 # a legacy pooled client, or a server.
 tokio = { version = "1.47", default-features = false, features = ["rt", "net", "time", "sync", "macros"], optional = true }
-hyper = { version = "1.6", default-features = false, features = ["client", "http1", "http2"], optional = true }
+hyper = { version = "1.11", default-features = false, features = ["client", "http1", "http2"], optional = true }
 hyper-util = { version = "0.1.16", default-features = false, features = ["tokio"], optional = true }
 http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
@@ -121,6 +121,7 @@ bytes = { version = "1", optional = true }
 # Only to read hyper's HTTP/2 errors (GOAWAY / REFUSED_STREAM decide retries).
 h2 = { version = "0.4", optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
+socket2 = { version = "0.6", optional = true }
 urlpattern = "0.6.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -264,6 +265,7 @@ net-h2 = [
     "dep:bytes",
     "dep:h2",
     "dep:tokio-native-tls",
+    "dep:socket2",
     "native-tls/alpn",
 ]
 

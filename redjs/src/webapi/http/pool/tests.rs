@@ -472,6 +472,192 @@ fn a_stalled_response_times_out_with_the_old_words() {
     assert_eq!(e.message, "body read failed: the connection stalled");
 }
 
+/// [`Request`] with its body left to a reader: the head, or why there is none.
+fn stream(
+    req: Request,
+) -> (
+    std::sync::mpsc::Receiver<Result<Response, HttpError>>,
+    stream::Handle,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Cancel::new();
+    let (sink, body) = Sink::new(
+        cancel.clone(),
+        Box::new(move |head| {
+            let _ = tx.send(head);
+        }),
+        Box::new(|_| {}),
+    );
+    crate::webapi::http::start_streaming(req, (*cancel).clone(), sink);
+    (rx, body)
+}
+
+/// Waits for the body's next bytes; `Ok(None)` at its end.
+fn next(body: &stream::Handle, limit: Duration) -> Option<Result<Option<Vec<u8>>, HttpError>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake = || -> stream::Wake {
+        Box::new(move || {
+            let _ = tx.send(());
+        })
+    };
+    let mut taken = body.take(wake);
+    if matches!(taken, stream::Taken::Pending) {
+        rx.recv_timeout(limit).ok()?;
+        taken = body.take(|| Box::new(|| {}));
+    }
+    Some(match taken {
+        stream::Taken::Data(bytes, _) => Ok(Some(bytes)),
+        stream::Taken::End => Ok(None),
+        stream::Taken::Failed(e) => Err(e),
+        stream::Taken::Pending => return None,
+    })
+}
+
+const SECS: Duration = Duration::from_secs(10);
+
+#[test]
+fn unread_responses_do_not_keep_other_requests_to_the_host_waiting() {
+    let s = h1_server(|_, _, head| {
+        if head.starts_with("GET /big") {
+            let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 32 << 20);
+            reply.push_str(&"x".repeat(32 << 20));
+            Act::Reply(reply.into_bytes())
+        } else {
+            Act::Reply(ok_len("small"))
+        }
+    });
+    let url = |path: &str| format!("http://127.0.0.1:{}{path}", s.port);
+    let unread: Vec<_> = (0..MAX_PER_HOST)
+        .map(|_| {
+            let (head, body) = stream(get(&url("/big")));
+            assert_eq!(head.recv_timeout(SECS).unwrap().unwrap().status, 200);
+            body
+        })
+        .collect();
+    let r = send(&get(&url("/small")), &Cancel::default()).unwrap();
+    assert_eq!(r.body, b"small");
+    // They are still there to read, and their connections are used again.
+    for body in &unread {
+        let mut n = 0;
+        while let Some(bytes) = next(body, SECS).unwrap().unwrap() {
+            n += bytes.len();
+        }
+        assert_eq!(n, 32 << 20);
+    }
+    let before = conns(&s);
+    assert!(
+        send(&get(&url("/small")), &Cancel::default())
+            .unwrap()
+            .reused
+    );
+    assert_eq!(conns(&s), before);
+}
+
+#[test]
+fn only_a_body_with_a_length_or_read_whole_can_stall() {
+    let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npart".to_vec();
+    let unsized_ = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n".to_vec();
+    let s = h1_server(move |_, _, head| {
+        Act::Stall(if head.starts_with("GET /sized") {
+            sized.clone()
+        } else {
+            unsized_.clone()
+        })
+    });
+    let open = |path: &str| {
+        let mut r = get(&format!("http://127.0.0.1:{}{path}", s.port));
+        r.io_timeout = Duration::from_millis(300);
+        let (head, body) = stream(r);
+        head.recv_timeout(SECS).unwrap().unwrap();
+        body
+    };
+    let body = open("/sized");
+    assert_eq!(next(&body, SECS).unwrap().unwrap().unwrap(), b"part");
+    assert!(next(&body, SECS).unwrap().is_err());
+
+    let body = open("/events");
+    assert_eq!(next(&body, SECS).unwrap().unwrap().unwrap(), b"part");
+    assert!(next(&body, Duration::from_millis(900)).is_none());
+    body.read_whole();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if !body.when_over(|| {
+        Box::new(move || {
+            let _ = tx.send(());
+        })
+    }) {
+        rx.recv_timeout(SECS).unwrap();
+    }
+    assert!(next(&body, SECS).unwrap().is_err());
+}
+
+#[test]
+fn unread_h2_streams_leave_the_connection_to_the_others_and_are_reset_when_dropped() {
+    let (port, st) = h2_server(None, H2Mode::Normal);
+    test_h2c_ports().lock().unwrap().push(port);
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let unread: Vec<_> = (0..12)
+        .map(|_| {
+            let (head, body) = stream(get(&url("/huge")));
+            assert_eq!(head.recv_timeout(SECS).unwrap().unwrap().protocol, PROTO_H2);
+            body
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let r = send(&get(&url("/n/7")), &Cancel::default()).unwrap();
+    assert_eq!(r.body, b"n7");
+    let mut n = 0;
+    while n < 8 << 20 {
+        n += next(&unread[0], SECS).unwrap().unwrap().unwrap().len();
+    }
+    drop(unread);
+    let limit = Instant::now() + SECS;
+    while st
+        .resets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains("CANCEL"))
+        .count()
+        < 12
+    {
+        assert!(Instant::now() < limit, "{:?}", st.resets.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(st.connections.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unread_h2_streams_at_the_servers_limit_are_collected_or_named() {
+    use crate::webapi::fetch::jsc_tests::{fetch_ctx, run};
+    let (port, _st) = h2c(H2Mode::FourStreams);
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let c = fetch_ctx();
+    let dropped = format!(
+        "let ok = 0; for (let i = 0; i < 30; i++) ok += (await fetch('{}')).ok; return ok;",
+        url("/huge")
+    );
+    assert_eq!(run(&c, &dropped), "30");
+
+    let (port, _st) = h2c(H2Mode::FourStreams);
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let mut kept: Vec<_> = (0..4)
+        .map(|_| {
+            let (head, body) = stream(get(&url("/huge")));
+            assert_eq!(head.recv_timeout(SECS).unwrap().unwrap().status, 200);
+            crate::webapi::body::track(c.raw(), &body);
+            body
+        })
+        .collect();
+    let small = || {
+        let mut r = get(&url("/n/7"));
+        r.connect_timeout = Duration::from_millis(500);
+        stream(r).0.recv_timeout(SECS).unwrap()
+    };
+    assert!(small().is_err());
+    kept.pop();
+    assert_eq!(small().unwrap().status, 200);
+}
+
 #[test]
 fn slow_responses_over_keep_alive_arrive_byte_exact() {
     // A short version of stress_tests' 500-request run, always on.
@@ -516,6 +702,8 @@ enum H2Mode {
     GoAwayAfterFirst,
     /// Connection 0 drops the TCP connection after accepting a stream.
     DropMidStream,
+    /// Allows four streams at a time.
+    FourStreams,
 }
 
 /// An h2 server on its own runtime thread. Paths: `/n/<k>` answers "n<k>";
@@ -569,7 +757,11 @@ fn h2_server(tls: Option<&[&str]>, mode: H2Mode) -> (u16, Arc<H2Stats>) {
 }
 
 async fn serve_h2(io: Box<dyn Io>, st: Arc<H2Stats>, conn_index: usize, mode: H2Mode) {
-    let Ok(mut conn) = h2::server::handshake(io).await else {
+    let mut builder = h2::server::Builder::new();
+    if mode == H2Mode::FourStreams {
+        builder.max_concurrent_streams(4);
+    }
+    let Ok(mut conn) = builder.handshake(io).await else {
         return;
     };
     let mut first = true;
@@ -604,6 +796,16 @@ async fn serve_h2(io: Box<dyn Io>, st: Arc<H2Stats>, conn_index: usize, mode: H2
                     Ok(r) => format!("{r:?}"),
                     Err(e) => format!("error: {e}"),
                 });
+                return;
+            }
+            if path == "/huge" {
+                let resp = http::Response::builder().status(200).body(()).unwrap();
+                let Ok(mut out) = respond.send_response(resp, false) else {
+                    return;
+                };
+                let _ = out.send_data(Bytes::from(vec![0; 8 << 20]), false);
+                let reason = std::future::poll_fn(|cx| out.poll_reset(cx)).await;
+                st.resets.lock().unwrap().push(format!("{reason:?}"));
                 return;
             }
             if path == "/slow" || on_first_of_0 {
