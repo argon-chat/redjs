@@ -54,6 +54,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -69,6 +70,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
+use super::conditions::{self, Way};
 use super::{
     dial_host, header, interleave, is_final, is_transport_header, needs_length, next_connection_id,
     validate_header, Cancel, Done, ErrorKind, Hops, HttpError, Observer, ProgressHead, Request,
@@ -911,6 +913,8 @@ pub(super) struct ReqBody {
     observer: Option<Observer>,
     sent: u64,
     total: u64,
+    /// Under simulated conditions: the next frame's size and when it may go.
+    held: Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
 }
 
 impl Body for ReqBody {
@@ -919,12 +923,26 @@ impl Body for ReqBody {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         if self.data.is_empty() {
             return Poll::Ready(None);
         }
-        let n = self.data.len().min(BODY_FRAME);
+        let mut n = self.data.len().min(BODY_FRAME);
+        if self.held.is_none() {
+            if let Some(a) = conditions::active() {
+                let size = n.min(a.step(Way::Up));
+                let due = a.book(Way::Up, size);
+                self.held = Some((size, Box::pin(tokio::time::sleep_until(due.into()))));
+            }
+        }
+        if let Some((size, due)) = &mut self.held {
+            n = *size;
+            if due.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.held = None;
+        }
         let chunk = self.data.split_to(n);
         self.progress.touch();
         self.sent += n as u64;
@@ -1065,6 +1083,7 @@ impl Prepared {
             observer: observer.cloned(),
             sent: 0,
             total,
+            held: None,
         });
         *r.method_mut() = self.method.clone();
         match proto {
@@ -1357,6 +1376,7 @@ async fn exchange(
     let mut avoid: Option<u64> = None;
     let mut retries = 0u32;
     let mut reuse_retry_spent = false;
+    conditions::open(cancel).await?;
     loop {
         cancel.check()?;
         let (lease, reused) = checkout(key, cancel, req.connect_timeout, avoid).await?;
@@ -1534,6 +1554,8 @@ async fn attempt(
     let progress = Progress::new();
     let proto = lease.proto();
     let request = prepared.request(proto, &progress, req.observer.as_ref());
+    let cut = conditions::cut();
+    tokio::pin!(cut);
 
     // The head.
     let (resp, lease) = match lease {
@@ -1543,6 +1565,7 @@ async fn attempt(
                 r = sent => r,
                 _ = stalled(&progress, req.io_timeout) => return Err(Failure::of(network("response read timed out"))),
                 _ = cancel.aborted() => return Err(Failure::of(aborted())),
+                e = &mut cut => return Err(Failure::of(e)),
             };
             match r {
                 Ok(resp) => (resp, Lease::H2(l)),
@@ -1567,6 +1590,7 @@ async fn attempt(
                 r = sent => r,
                 _ = stalled(&progress, req.io_timeout) => return Err(Failure::of(network("response read timed out"))),
                 _ = cancel.aborted() => return Err(Failure::of(aborted())),
+                e = &mut cut => return Err(Failure::of(e)),
             };
             match r {
                 Ok(resp) => (resp, Lease::H1(l)),
@@ -1647,12 +1671,31 @@ async fn attempt(
                 return Err(Failure { error: network("body read failed: the connection stalled"), unsent: false, answered: true });
             }
             _ = cancel.aborted() => return Err(Failure { error: aborted(), unsent: false, answered: true }),
+            error = &mut cut => return Err(Failure { error, unsent: false, answered: true }),
         };
         match frame {
             None => break,
             Some(Ok(f)) => {
                 progress.touch();
-                if let Ok(d) = f.into_data() {
+                let Ok(mut data) = f.into_data() else {
+                    continue;
+                };
+                while !data.is_empty() {
+                    let d = match conditions::active() {
+                        Some(a) => {
+                            let d = data.split_to(data.len().min(a.step(Way::Down)));
+                            conditions::wait_until(a.book(Way::Down, d.len()), cancel)
+                                .await
+                                .map_err(|error| Failure {
+                                    error,
+                                    unsent: false,
+                                    answered: true,
+                                })?;
+                            progress.touch();
+                            d
+                        }
+                        None => std::mem::take(&mut data),
+                    };
                     received += d.len() as u64;
                     if streams {
                         if let Some(o) = observer {

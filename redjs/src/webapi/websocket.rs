@@ -99,6 +99,7 @@ use std::time::{Duration, Instant};
 
 use sha1::Digest;
 
+use super::http::conditions::{self, Way};
 use super::util::*;
 use super::{blob, cookies, events, http};
 use crate::capi;
@@ -723,6 +724,14 @@ impl Shared {
         }
     }
 
+    /// Only now are the bytes really gone: `bufferedAmount` drops here, not when send() returned.
+    fn sent(&self, billed: u64) {
+        if billed > 0 {
+            self.buffered.fetch_sub(billed, Ordering::SeqCst);
+            self.free(billed as usize);
+        }
+    }
+
     /// After the connection ended: only what still waits for delivery stays charged.
     fn settle_charge(&self) {
         let Some(c) = &self.charge else { return };
@@ -840,6 +849,17 @@ struct LoopEnd {
     failure: Option<String>,
 }
 
+impl LoopEnd {
+    fn failed(why: String) -> Self {
+        LoopEnd {
+            code: 1006,
+            reason: String::new(),
+            clean: false,
+            failure: Some(why),
+        }
+    }
+}
+
 fn io_thread(ctx: Ctx, id: u64, sh: Arc<Shared>, ws_url: url::Url, protocols: Vec<String>) {
     let end = match connect_and_run(&sh, ws_url, protocols) {
         Ok(end) => end,
@@ -874,9 +894,17 @@ fn connect_and_run(
     protocols: Vec<String>,
 ) -> Result<LoopEnd, String> {
     let http_url = to_http_url(&ws_url)?;
+    conditions::admit(ws_url.as_str()).map_err(|e| e.message)?;
+    conditions::open_blocking(&sh.cancel).map_err(|e| e.message)?;
     let trust = http::tls::Trust::select(&ws_url, sh.cancel.policy.as_deref());
-    let mut stream = http::connect(&ws_url, &trust, CONNECT_TIMEOUT, &sh.cancel, sh.address.clone())
-        .map_err(|e| e.message)?;
+    let mut stream = http::connect(
+        &ws_url,
+        &trust,
+        CONNECT_TIMEOUT,
+        &sh.cancel,
+        sh.address.clone(),
+    )
+    .map_err(|e| e.message)?;
 
     let mut key = [0u8; 16];
     let _ = getrandom::fill(&mut key);
@@ -949,6 +977,11 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
     let mut close_sent = false;
     let mut closing_deadline: Option<Instant> = None;
     let mut buf = [0u8; 16 * 1024];
+    // Under simulated conditions: what was read and has yet to arrive, how the connection ended
+    // meanwhile, and the frames that are still on their way out.
+    let mut arriving: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut ended: Option<String> = None;
+    let mut leaving: VecDeque<(Instant, Vec<u8>, u64)> = VecDeque::new();
 
     macro_rules! fail {
         ($pe:expr) => {{
@@ -974,6 +1007,12 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
     // further byte ever arrives to trigger a parse. Reading before parsing
     // deadlocked exactly that case until the socket timed out.
     loop {
+        while arriving
+            .front()
+            .is_some_and(|(due, _)| *due <= Instant::now())
+        {
+            acc.extend(arriving.pop_front().expect("checked above").1);
+        }
         // -- 1. everything already buffered ---------------------------------
         loop {
             let parsed = match parse_frame(&acc, MAX_MESSAGE) {
@@ -1031,6 +1070,17 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
 
         // -- 2. flush whatever JS queued -----------------------------------
         loop {
+            while leaving
+                .front()
+                .is_some_and(|(due, _, _)| *due <= Instant::now())
+            {
+                let (_, wire, billed) = leaving.pop_front().expect("checked above");
+                if let Err(e) = write_all_polling(stream, &wire, sh) {
+                    let _ = stream.tcp().shutdown(Shutdown::Both);
+                    return LoopEnd::failed(e);
+                }
+                sh.sent(billed);
+            }
             let next = {
                 let mut q = sh.out.lock().unwrap();
                 // Control frames (pong, and our own close-echo) jump the queue.
@@ -1071,21 +1121,18 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                     )
                 }
             };
+            let shaped = conditions::active();
+            if shaped.is_some() || !leaving.is_empty() {
+                let last = leaving.back().map_or(Instant::now(), |(at, _, _)| *at);
+                let due = shaped.map_or(last, |a| a.message(Way::Up, wire.len()).max(last));
+                leaving.push_back((due, wire, billed));
+                continue;
+            }
             if let Err(e) = write_all_polling(stream, &wire, sh) {
                 let _ = stream.tcp().shutdown(Shutdown::Both);
-                return LoopEnd {
-                    code: 1006,
-                    reason: String::new(),
-                    clean: false,
-                    failure: Some(e),
-                };
+                return LoopEnd::failed(e);
             }
-            // Only now are the bytes really gone: `bufferedAmount` drops here,
-            // not when send() returned.
-            if billed > 0 {
-                sh.buffered.fetch_sub(billed, Ordering::SeqCst);
-                sh.free(billed as usize);
-            }
+            sh.sent(billed);
         }
 
         // -- 3. a local abort ----------------------------------------------
@@ -1102,8 +1149,25 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
             };
         }
 
+        if conditions::offline() {
+            let _ = stream.tcp().shutdown(Shutdown::Both);
+            return LoopEnd::failed("the network is offline (simulated)".into());
+        }
+
         // -- 4. read; the next pass parses whatever it brought -------------
+        if let Some(why) = ended.take() {
+            if arriving.is_empty() {
+                let _ = stream.tcp().shutdown(Shutdown::Both);
+                return LoopEnd::failed(why);
+            }
+            ended = Some(why);
+            std::thread::sleep(WS_POLL);
+            continue;
+        }
         match stream.read(&mut buf) {
+            Ok(0) if !arriving.is_empty() => {
+                ended = Some("the connection closed without a closing handshake".into());
+            }
             Ok(0) => {
                 // EOF. Clean only if both close frames crossed the wire.
                 let _ = stream.tcp().shutdown(Shutdown::Both);
@@ -1118,7 +1182,19 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                 if !sh.hold(n) {
                     fail!(over_budget());
                 }
-                acc.extend_from_slice(&buf[..n]);
+                match conditions::active() {
+                    Some(a) => {
+                        let due = a.message(Way::Down, n);
+                        let last = arriving.back().map_or(due, |(at, _)| *at);
+                        arriving.push_back((due.max(last), buf[..n].to_vec()));
+                    }
+                    None => {
+                        for (_, bytes) in arriving.drain(..) {
+                            acc.extend(bytes);
+                        }
+                        acc.extend_from_slice(&buf[..n]);
+                    }
+                }
             }
             Err(e)
                 if matches!(
@@ -1140,6 +1216,7 @@ fn run_loop(sh: &Arc<Shared>, stream: &mut http::Stream, prefix: Vec<u8>) -> Loo
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if !arriving.is_empty() => ended = Some(format!("read failed: {e}")),
             Err(e) => {
                 let _ = stream.tcp().shutdown(Shutdown::Both);
                 return LoopEnd {
