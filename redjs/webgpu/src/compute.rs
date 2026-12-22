@@ -104,12 +104,14 @@ pub(super) struct PipelineLayout {
 /// Retains resource ownership while native wgpu handles are stored in commands.
 pub(super) struct Encoder {
     pub raw: Option<wgpu::CommandEncoder>,
+    /// What was recorded since a pipeline that was not ready; everything after it waits too.
+    pub later: deferred::Later,
     pub active: bool,
     pub resources: Vec<Resource>,
 }
 
 pub(super) struct CommandBuffer {
-    pub raw: Option<wgpu::CommandBuffer>,
+    pub raw: Option<deferred::Commands>,
     pub resources: Vec<Resource>,
 }
 
@@ -126,44 +128,53 @@ pub(super) fn retain_encoder(encoder: &Arc<Mutex<Encoder>>, resources: &[Resourc
     }
 }
 
-pub(super) struct ComputePass {
-    raw: Option<wgpu::ComputePass<'static>>,
-    owner: Arc<Mutex<Encoder>>,
-    client: Arc<Client>,
-}
+pub(super) type ComputePass = deferred::Pass<wgpu::ComputePass<'static>>;
 
-impl Drop for ComputePass {
-    fn drop(&mut self) {
-        if let Some(raw) = self.raw.take() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.client.checked(|| drop(raw))
-            }));
-            self.owner.lock().unwrap_or_else(|e| e.into_inner()).active = false;
-        }
+/// Throws unless the encoder takes commands.
+pub(super) unsafe fn recordable(g: *mut c_void, encoder: &Arc<Mutex<Encoder>>) -> Result<(), ()> {
+    let taken = {
+        let e = encoder.lock().unwrap();
+        e.active || e.raw.is_none()
+    };
+    if taken {
+        return invalid(g, "GPUCommandEncoder is finished or has an active pass");
     }
+    Ok(())
 }
 
-/// The JS pass owns its encoder through an Arc, but the encoder is unavailable
-/// for recording/finish until end() or pass collection. No Rust lifetime is
-/// transmuted: wgpu's safe forget_lifetime retains its native runtime lock.
-pub(super) unsafe fn with_encoder<T>(
+pub(super) unsafe fn with_encoder(
     g: *mut c_void,
     c: &Arc<Client>,
     encoder: &Arc<Mutex<Encoder>>,
-    f: impl FnOnce(&mut wgpu::CommandEncoder) -> T,
-) -> Result<T, ()> {
+    f: impl FnOnce(&mut wgpu::CommandEncoder) + Send + 'static,
+) -> Result<(), ()> {
+    recordable(g, encoder)?;
     {
-        let e = encoder.lock().unwrap();
-        if e.active || e.raw.is_none() {
-            drop(e);
-            return invalid(g, "GPUCommandEncoder is finished or has an active pass")
-                .map(|_| unreachable!());
+        let mut e = encoder.lock().unwrap();
+        if !e.later.is_empty() {
+            e.later.push(Box::new(f));
+            return Ok(());
         }
     }
-    Ok(checked(g, c, || {
+    with_encoder_now(g, c, encoder, f)
+}
+
+/// For a command that borrows what it records: whatever the encoder kept is encoded before it.
+pub(super) unsafe fn with_encoder_now(
+    g: *mut c_void,
+    c: &Arc<Client>,
+    encoder: &Arc<Mutex<Encoder>>,
+    f: impl FnOnce(&mut wgpu::CommandEncoder),
+) -> Result<(), ()> {
+    recordable(g, encoder)?;
+    checked(g, c, || {
         let mut e = encoder.lock().unwrap();
-        f(e.raw.as_mut().unwrap())
-    }))
+        let mut later = std::mem::take(&mut e.later);
+        let raw = e.raw.as_mut().unwrap();
+        later.encode(raw);
+        f(raw)
+    });
+    Ok(())
 }
 
 pub(super) fn retain_pass(pass: &Arc<Mutex<ComputePass>>, resources: &[Resource]) {
@@ -171,19 +182,16 @@ pub(super) fn retain_pass(pass: &Arc<Mutex<ComputePass>>, resources: &[Resource]
     retain_encoder(&owner, resources);
 }
 
-pub(super) unsafe fn with_pass<T>(
+pub(super) unsafe fn with_pass(
     g: *mut c_void,
     c: &Arc<Client>,
     pass: &Arc<Mutex<ComputePass>>,
-    f: impl FnOnce(&mut wgpu::ComputePass<'static>) -> T,
-) -> Result<T, ()> {
-    if pass.lock().unwrap().raw.is_none() {
-        return invalid(g, "GPUComputePassEncoder has ended").map(|_| unreachable!());
+    f: impl FnOnce(&mut wgpu::ComputePass<'static>) + Send + 'static,
+) -> Result<(), ()> {
+    if !checked(g, c, || pass.lock().unwrap().record(f)) {
+        return invalid(g, "GPUComputePassEncoder has ended");
     }
-    Ok(checked(g, c, || {
-        let mut p = pass.lock().unwrap();
-        f(p.raw.as_mut().unwrap())
-    }))
+    Ok(())
 }
 
 pub(super) unsafe fn parse_pipeline_layout(
@@ -975,26 +983,10 @@ impl ComputeSpec {
 }
 
 /// After a pipeline was made, valid, with the device's pipeline cache.
-fn cached(context: &backend::Context) {
+pub(super) fn cached(context: &backend::Context) {
     if let Some(cache) = context.pipeline_cache() {
         cache.made();
     }
-}
-
-/// Makes a pipeline on the JS thread, routing its errors and logging a blob fallback.
-pub(super) unsafe fn made<T>(
-    g: *mut c_void,
-    c: &Arc<Client>,
-    make: impl FnOnce() -> (T, Option<passthrough::Fallback>),
-) -> T {
-    let (pipeline, fallback) = c.checked(make);
-    let errors = c.take_errors();
-    if errors.is_empty() {
-        passthrough::settle(fallback);
-        cached(&c.context);
-    }
-    route_errors(g, c.id, errors);
-    pipeline
 }
 
 unsafe fn compute_spec(g: *mut c_void, cf: *mut c_void) -> Result<(Arc<Client>, ComputeSpec), ()> {
@@ -1043,7 +1035,7 @@ unsafe fn create_compute_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, spec) = compute_spec(g, cf)?;
         let label = spec.label.clone();
-        let raw = made(g, &c, || spec.make(&c.context));
+        let raw = deferred::pipeline(g, &c, move |context| spec.make(context));
         Ok(wrap_labeled(
             g,
             Kind::ComputePipeline,
@@ -1067,7 +1059,12 @@ unsafe fn create_compute_pipeline_async(g: *mut c_void, cf: *mut c_void) -> u64 
             c,
             label,
             move |context| spec.make(context),
-            |raw| (Kind::ComputePipeline, Resource::ComputePipeline(raw)),
+            |raw| {
+                (
+                    Kind::ComputePipeline,
+                    Resource::ComputePipeline(deferred::Pipeline::ready(raw)),
+                )
+            },
         ))
     })
 }
@@ -1118,7 +1115,7 @@ unsafe fn compute_bind_group_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             unreachable!()
         };
         let index = uint(g, cf_arg(cf, 0), 0)?;
-        let layout = checked(g, &c, || pipeline.get_bind_group_layout(index));
+        let layout = checked(g, &c, || pipeline.get().get_bind_group_layout(index));
         Ok(wrap(
             g,
             Kind::BindGroupLayout,
@@ -1148,6 +1145,7 @@ unsafe fn create_encoder(g: *mut c_void, cf: *mut c_void) -> u64 {
             Some(c),
             Resource::Encoder(Arc::new(Mutex::new(Encoder {
                 raw: Some(raw),
+                later: Default::default(),
                 active: false,
                 resources: Vec::new(),
             }))),
@@ -1173,7 +1171,7 @@ unsafe fn encoder_push_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, encoder) = encoder_this(g, cf)?;
         let label = text(g, cf_arg(cf, 0), "undefined")?;
-        with_encoder(g, &c, &encoder, |e| e.push_debug_group(&label))?;
+        with_encoder(g, &c, &encoder, move |e| e.push_debug_group(&label))?;
         Ok(UNDEF)
     })
 }
@@ -1182,7 +1180,7 @@ unsafe fn encoder_push_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn encoder_pop_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, encoder) = encoder_this(g, cf)?;
-        with_encoder(g, &c, &encoder, |e| e.pop_debug_group())?;
+        with_encoder(g, &c, &encoder, move |e| e.pop_debug_group())?;
         Ok(UNDEF)
     })
 }
@@ -1192,7 +1190,7 @@ unsafe fn encoder_insert_debug_marker(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, encoder) = encoder_this(g, cf)?;
         let label = text(g, cf_arg(cf, 0), "undefined")?;
-        with_encoder(g, &c, &encoder, |e| e.insert_debug_marker(&label))?;
+        with_encoder(g, &c, &encoder, move |e| e.insert_debug_marker(&label))?;
         Ok(UNDEF)
     })
 }
@@ -1239,10 +1237,11 @@ unsafe fn begin_compute_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
         if let Some(t) = &timestamps {
             retain_encoder(&owner, &[Resource::QuerySet(t.set.clone())]);
         }
-        let raw = with_encoder(g, &c, &owner, |encoder| {
+        let name = label.clone();
+        let pass = ComputePass::begin(g, &c, owner, move |encoder| {
             encoder
                 .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&label),
+                    label: Some(&name),
                     timestamp_writes: timestamps.as_ref().map(|t| {
                         wgpu::ComputePassTimestampWrites {
                             query_set: &t.set.raw,
@@ -1253,12 +1252,6 @@ unsafe fn begin_compute_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
                 })
                 .forget_lifetime()
         })?;
-        owner.lock().unwrap().active = true;
-        let pass = ComputePass {
-            raw: Some(raw),
-            owner,
-            client: c.clone(),
-        };
         Ok(wrap_labeled(
             g,
             Kind::ComputePass,
@@ -1295,7 +1288,7 @@ unsafe fn copy_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
                 Resource::Buffer(destination.clone()),
             ],
         );
-        with_encoder(g, &c, &encoder, |e| {
+        with_encoder(g, &c, &encoder, move |e| {
             e.copy_buffer_to_buffer(
                 &source.raw,
                 source_offset,
@@ -1327,7 +1320,7 @@ unsafe fn clear_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
             Some(num(g, cf_arg(cf, 2), 0)?)
         };
         retain_encoder(&encoder, &[Resource::Buffer(buffer.clone())]);
-        with_encoder(g, &c, &encoder, |e| {
+        with_encoder(g, &c, &encoder, move |e| {
             e.clear_buffer(&buffer.raw, offset, size)
         })?;
         Ok(UNDEF)
@@ -1346,7 +1339,7 @@ unsafe fn finish(g: *mut c_void, cf: *mut c_void) -> u64 {
         // consuming the encoder, so an accessor exception leaves it usable.
         let descriptor = Val::new(g, cf_arg(cf, 0));
         let label = text(g, field(g, descriptor.v, "label")?.v, "")?;
-        let (raw, resources) = {
+        let (raw, later, resources) = {
             let mut e = encoder.lock().unwrap();
             if e.active || e.raw.is_none() {
                 drop(e);
@@ -1356,9 +1349,18 @@ unsafe fn finish(g: *mut c_void, cf: *mut c_void) -> u64 {
                 )?;
                 unreachable!()
             }
-            (e.raw.take().unwrap(), std::mem::take(&mut e.resources))
+            (
+                e.raw.take().unwrap(),
+                std::mem::take(&mut e.later),
+                std::mem::take(&mut e.resources),
+            )
         };
-        let raw = checked(g, &c, || raw.finish());
+        // An error of the commands belongs to the error scopes open here, not to those at submit.
+        let wait = later.is_empty() || in_error_scope(g, &c);
+        let mut raw = deferred::Commands::Kept(raw, later);
+        if wait {
+            raw = deferred::Commands::Encoded(checked(g, &c, || raw.encode()));
+        }
         Ok(wrap_labeled(
             g,
             Kind::CommandBuffer,
@@ -1384,7 +1386,10 @@ unsafe fn pass_set_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
         let Resource::ComputePipeline(pipeline) = h.resource else {
             unreachable!()
         };
-        with_pass(g, &c, &pass, |p| p.set_pipeline(&pipeline))?;
+        if !pipeline.is_ready() {
+            pass.lock().unwrap().defer();
+        }
+        with_pass(g, &c, &pass, move |p| p.set_pipeline(pipeline.get()))?;
         Ok(UNDEF)
     })
 }
@@ -1412,7 +1417,7 @@ unsafe fn pass_set_bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
             let owner = pass.lock().unwrap().owner.clone();
             retain_encoder(&owner, &[Resource::BindGroup(group.clone())]);
         }
-        with_pass(g, &c, &pass, |p| {
+        with_pass(g, &c, &pass, move |p| {
             p.set_bind_group(index, group.as_ref().map(|group| &group.raw), &offsets)
         })?;
         Ok(UNDEF)
@@ -1440,7 +1445,7 @@ unsafe fn dispatch(g: *mut c_void, cf: *mut c_void) -> u64 {
             validation(g, &c, "dispatchWorkgroups exceeds the logical device limit");
             return Ok(UNDEF);
         }
-        with_pass(g, &c, &pass, |p| p.dispatch_workgroups(x, y, z))?;
+        with_pass(g, &c, &pass, move |p| p.dispatch_workgroups(x, y, z))?;
         Ok(UNDEF)
     })
 }
@@ -1460,7 +1465,7 @@ unsafe fn dispatch_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
         let offset = num(g, cf_arg(cf, 1), 0)?;
         let owner = pass.lock().unwrap().owner.clone();
         retain_encoder(&owner, &[Resource::Buffer(buffer.clone())]);
-        with_pass(g, &c, &pass, |p| {
+        with_pass(g, &c, &pass, move |p| {
             p.dispatch_workgroups_indirect(&buffer.raw, offset)
         })?;
         Ok(UNDEF)
@@ -1484,7 +1489,7 @@ unsafe fn pass_set_immediates(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = compute_pass_this(g, cf)?;
         if let Some((offset, bytes)) = immediates(g, cf, &c)? {
-            with_pass(g, &c, &pass, |p| p.set_immediates(offset, &bytes))?;
+            with_pass(g, &c, &pass, move |p| p.set_immediates(offset, &bytes))?;
         }
         Ok(UNDEF)
     })
@@ -1495,7 +1500,7 @@ unsafe fn pass_push_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = compute_pass_this(g, cf)?;
         let label = text(g, cf_arg(cf, 0), "undefined")?;
-        with_pass(g, &c, &pass, |p| p.push_debug_group(&label))?;
+        with_pass(g, &c, &pass, move |p| p.push_debug_group(&label))?;
         Ok(UNDEF)
     })
 }
@@ -1504,7 +1509,7 @@ unsafe fn pass_push_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn pass_pop_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = compute_pass_this(g, cf)?;
-        with_pass(g, &c, &pass, |p| p.pop_debug_group())?;
+        with_pass(g, &c, &pass, move |p| p.pop_debug_group())?;
         Ok(UNDEF)
     })
 }
@@ -1514,7 +1519,7 @@ unsafe fn pass_insert_debug_marker(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = compute_pass_this(g, cf)?;
         let label = text(g, cf_arg(cf, 0), "undefined")?;
-        with_pass(g, &c, &pass, |p| p.insert_debug_marker(&label))?;
+        with_pass(g, &c, &pass, move |p| p.insert_debug_marker(&label))?;
         Ok(UNDEF)
     })
 }
@@ -1527,17 +1532,10 @@ unsafe fn end(g: *mut c_void, cf: *mut c_void) -> u64 {
         let Resource::ComputePass(pass) = h.resource else {
             unreachable!()
         };
-        let (raw, owner) = {
-            let mut p = pass.lock().unwrap();
-            let Some(raw) = p.raw.take() else {
-                drop(p);
-                invalid(g, "GPUComputePassEncoder has already ended")?;
-                unreachable!()
-            };
-            (raw, p.owner.clone())
-        };
-        checked(g, &c, || drop(raw));
-        owner.lock().unwrap().active = false;
+        if !pass.lock().unwrap().end() {
+            invalid(g, "GPUComputePassEncoder has already ended")?;
+        }
+        route_errors(g, c.id, c.take_errors());
         Ok(UNDEF)
     })
 }
@@ -1590,7 +1588,11 @@ unsafe fn submit(g: *mut c_void, cf: *mut c_void) -> u64 {
             native_commands.push(command.raw.take().unwrap());
             resources.append(&mut command.resources);
         }
-        checked(g, &c, || c.context.queue.submit(native_commands));
+        checked(g, &c, || {
+            c.context
+                .queue
+                .submit(native_commands.into_iter().map(deferred::Commands::encode))
+        });
         // The queue now retains the native resources for work in flight. There
         // is no remaining JS command object capable of exposing these owners.
         drop(resources);

@@ -36,7 +36,12 @@ It does not open a window or access an application profile.
 - Validated WGSL modules and compilation diagnostics with UTF-16 locations;
   explicit/automatic pipeline layouts, bind group layouts/groups, constants,
   compute pipelines and passes, dispatch and indirect dispatch.
-- Textures/views/samplers, synchronous render pipelines, vertex/index buffers,
+- `createComputePipeline` and `createRenderPipeline` return before the pipeline is
+  made: a bounded pool of threads makes it, and its errors go to the error scopes
+  open at the call. Commands recorded with an unfinished pipeline are kept and
+  encoded at `submit()`, which waits for it, as `getBindGroupLayout`, a bundle's
+  `finish()` and an encoder's `finish()` inside an error scope do.
+- Textures/views/samplers, render pipelines, vertex/index buffers,
   blend/depth/stencil/MSAA state, draw/drawIndexed, viewport/scissor, render
   passes, texture uploads and buffer/texture copy commands.
 - Single-use command buffers, queue submission and asynchronous work completion.

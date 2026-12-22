@@ -197,7 +197,7 @@ unsafe fn resolve(g: *mut c_void, cf: *mut c_void) -> u64 {
                 Resource::Buffer(destination.clone()),
             ],
         );
-        compute::with_encoder(g, &c, &encoder, |e| {
+        compute::with_encoder(g, &c, &encoder, move |e| {
             e.resolve_query_set(&set.raw, first..end, &destination.raw, offset)
         })?;
         Ok(UNDEF)
@@ -246,7 +246,7 @@ unsafe fn encoder_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         let (set, index) = timestamp_target(g, cf, &c, false)?;
         compute::retain_encoder(&encoder, &[Resource::QuerySet(set.clone())]);
-        compute::with_encoder(g, &c, &encoder, |e| e.write_timestamp(&set.raw, index))?;
+        compute::with_encoder(g, &c, &encoder, move |e| e.write_timestamp(&set.raw, index))?;
         Ok(UNDEF)
     })
 }
@@ -261,7 +261,7 @@ unsafe fn compute_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
         };
         let (set, index) = timestamp_target(g, cf, &c, true)?;
         compute::retain_pass(&pass, &[Resource::QuerySet(set.clone())]);
-        compute::with_pass(g, &c, &pass, |p| p.write_timestamp(&set.raw, index))?;
+        compute::with_pass(g, &c, &pass, move |p| p.write_timestamp(&set.raw, index))?;
         Ok(UNDEF)
     })
 }

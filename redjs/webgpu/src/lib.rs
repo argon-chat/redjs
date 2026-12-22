@@ -11,6 +11,7 @@ mod buffer;
 mod bundle;
 pub mod canvas;
 mod compute;
+mod deferred;
 mod passthrough;
 pub mod pipeline_cache;
 pub mod precompiled;
@@ -26,6 +27,7 @@ mod wgsl;
 
 use backend::{Adapter, Client};
 use core::ffi::c_void;
+use deferred::Scope;
 use redjs::webapi::util::*;
 use redjs::{capi, glue};
 use std::collections::{HashMap, VecDeque};
@@ -122,14 +124,14 @@ enum Resource {
     BindGroupLayout(compute::GroupLayout),
     PipelineLayout(compute::PipelineLayout),
     BindGroup(compute::BindGroup),
-    ComputePipeline(wgpu::ComputePipeline),
+    ComputePipeline(deferred::Pipeline<wgpu::ComputePipeline>),
     Encoder(Arc<Mutex<compute::Encoder>>),
     ComputePass(Arc<Mutex<compute::ComputePass>>),
     CommandBuffer(Arc<Mutex<compute::CommandBuffer>>),
     Texture(Arc<texture::Texture>),
     TextureView(texture::TextureView),
     Sampler(wgpu::Sampler),
-    RenderPipeline(wgpu::RenderPipeline),
+    RenderPipeline(deferred::Pipeline<wgpu::RenderPipeline>),
     RenderPass(Arc<Mutex<texture::RenderPass>>),
     QuerySet(Arc<query::QuerySet>),
     BundleEncoder(Arc<Mutex<bundle::Encoder>>),
@@ -179,10 +181,6 @@ struct ClientRef {
     buffers: Vec<u64>,
     lost: bool,
 }
-struct Scope {
-    filter: String,
-    error: Option<backend::GpuError>,
-}
 #[derive(Default)]
 struct State {
     video_source: Option<video::ElementSource>,
@@ -191,7 +189,7 @@ struct State {
     pending: HashMap<u64, Pending>,
     ready: VecDeque<Box<dyn FnOnce(*mut c_void) + Send>>,
     clients: HashMap<u64, ClientRef>,
-    scopes: HashMap<u64, Vec<Scope>>,
+    scopes: HashMap<u64, Vec<Arc<Scope>>>,
     warned: std::collections::HashSet<String>,
     /// A worker's: its devices are its own, and it has no canvas, video or element sources.
     worker: bool,
@@ -462,66 +460,33 @@ unsafe fn route_errors(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>) 
 }
 /// `wake: false` inside a drain, which delivers what it routes itself.
 unsafe fn route(g: *mut c_void, id: u64, errors: Vec<backend::GpuError>, wake: bool) {
-    for e in errors {
-        let uncaptured = {
-            let mut ss = states().lock().unwrap();
-            let scopes = ss
-                .get_mut(&(g as usize))
-                .unwrap()
-                .scopes
-                .entry(id)
-                .or_default();
-            if let Some(scope) = scopes.iter_mut().rev().find(|x| x.filter == e.kind) {
-                if scope.error.is_none() {
-                    scope.error = Some(e);
-                }
-                None
-            } else {
-                Some(e)
-            }
-        };
-        if let Some(e) = uncaptured {
-            let mut ss = states().lock().unwrap();
-            let ready = &mut ss.get_mut(&(g as usize)).unwrap().ready;
-            let first = ready.is_empty();
-            ready.push_back(Box::new(move |g| unsafe {
-                if let Some(target) = device_target(g, id) {
-                    let line = format!("WebGPU: uncaptured {} error: {}", e.kind, e.message);
-                    let error = Val::new(g, error_object(g, e));
-                    let event = Val::new(
-                        g,
-                        redjs::webapi::events::new_trusted_event_with(
-                            g,
-                            "uncapturederror",
-                            false,
-                            true,
-                        ),
-                    );
-                    define(g, event.v, "error", error.v, 1 | 2);
-                    let proto = states().lock().unwrap()[&(g as usize)]
-                        .classes
-                        .as_ref()
-                        .unwrap()
-                        .error_protos["GPUUncapturedErrorEvent"];
-                    capi::JSObjectSetPrototype(
-                        g,
-                        event.v as usize as capi::JSObjectRef,
-                        proto as usize as capi::JSValueRef,
-                    );
-                    if redjs::webapi::events::dispatch(g, target.v, event.v) {
-                        warn_uncaptured(g, line);
-                    }
-                }
-            }));
-            drop(ss);
-            // A worker's loop sleeps until woken: an error raised after this pump's drain would
-            // otherwise wait out its whole idle wait.
-            if first && wake {
-                if let Some(context) = redjs::context::id_of(g) {
-                    redjs::web::wake(context);
-                }
-            }
-        }
+    if !errors.is_empty() {
+        deferred::Origin::here(g, id).deliver(errors, wake);
+    }
+}
+unsafe fn dispatch_uncaptured(g: *mut c_void, id: u64, e: backend::GpuError) {
+    let Some(target) = device_target(g, id) else {
+        return;
+    };
+    let line = format!("WebGPU: uncaptured {} error: {}", e.kind, e.message);
+    let error = Val::new(g, error_object(g, e));
+    let event = Val::new(
+        g,
+        redjs::webapi::events::new_trusted_event_with(g, "uncapturederror", false, true),
+    );
+    define(g, event.v, "error", error.v, 1 | 2);
+    let proto = states().lock().unwrap()[&(g as usize)]
+        .classes
+        .as_ref()
+        .unwrap()
+        .error_protos["GPUUncapturedErrorEvent"];
+    capi::JSObjectSetPrototype(
+        g,
+        event.v as usize as capi::JSObjectRef,
+        proto as usize as capi::JSValueRef,
+    );
+    if redjs::webapi::events::dispatch(g, target.v, event.v) {
+        warn_uncaptured(g, line);
     }
 }
 /// How many different uncaptured errors a context prints; one that repeats each frame prints once.
@@ -583,6 +548,9 @@ where
 {
     async_settle(g, roots, work, move |g, value| Ok(convert(g, value)))
 }
+/// What a host gives the JS thread: WGSL compilers recurse over nested expressions.
+const COMPILER_STACK: usize = 8 << 20;
+
 unsafe fn async_settle<T, F, C>(g: *mut c_void, roots: Vec<u64>, work: F, convert: C) -> u64
 where
     T: Send + 'static,
@@ -618,6 +586,7 @@ where
         );
     let worker = std::thread::Builder::new()
         .name("redjs-webgpu".into())
+        .stack_size(COMPILER_STACK)
         .spawn(move || {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pollster::block_on(work)))
@@ -1717,6 +1686,12 @@ unsafe fn pipeline_error_reason(g: *mut c_void, cf: *mut c_void) -> u64 {
         Ok(v)
     })
 }
+unsafe fn in_error_scope(g: *mut c_void, c: &Client) -> bool {
+    states().lock().unwrap()[&(g as usize)]
+        .scopes
+        .get(&c.id)
+        .is_some_and(|scopes| !scopes.is_empty())
+}
 #[redjs::host_fn]
 unsafe fn push_scope(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
@@ -1735,10 +1710,7 @@ unsafe fn push_scope(g: *mut c_void, cf: *mut c_void) -> u64 {
             .scopes
             .entry(h.client.unwrap().id)
             .or_default()
-            .push(Scope {
-                filter,
-                error: None,
-            });
+            .push(Arc::new(Scope::new(filter)));
         Ok(UNDEF)
     })
 }
@@ -1762,8 +1734,25 @@ unsafe fn pop_scope(g: *mut c_void, cf: *mut c_void) -> u64 {
                 "No WebGPU error scope to pop",
             ));
         };
-        let value = Val::new(g, scope.error.map_or(NULL, |e| error_object(g, e)));
-        Ok(resolved_promise(g, value.v))
+        let caught = |g, scope: &Scope| scope.error().map_or(NULL, |e| error_object(g, e));
+        let unfinished = scope.unfinished();
+        if unfinished.is_empty() {
+            let value = Val::new(g, caught(g, &scope));
+            return Ok(resolved_promise(g, value.v));
+        }
+        Ok(async_settle(
+            g,
+            vec![cf_this(cf)],
+            async move {
+                for work in unfinished {
+                    // A failure is among the scope's errors.
+                    let _ =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.finish()));
+                }
+                Ok(())
+            },
+            move |g, ()| Ok(caught(g, &scope)),
+        ))
     })
 }
 /// No Rust unwind is allowed to cross a JSC host callback. Normal validation
@@ -1772,20 +1761,23 @@ unsafe fn run(g: *mut c_void, f: impl FnOnce() -> Result<u64, ()>) -> u64 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(v)) => v,
         Ok(Err(())) => UNDEF,
-        Err(payload) => {
-            let reason = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("an internal error");
-            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-            redjs::webapi::domexception::throw(
-                g,
-                "OperationError",
-                &format!("Native WebGPU operation failed: {reason}"),
-            )
-        }
+        Err(payload) => redjs::webapi::domexception::throw(
+            g,
+            "OperationError",
+            &format!("Native WebGPU operation failed: {}", reason(&*payload)),
+        ),
     }
+}
+/// What a caught panic said, on one line.
+fn reason(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("an internal error")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 unsafe extern "C" fn finalize_handle(obj: capi::JSObjectRef) {

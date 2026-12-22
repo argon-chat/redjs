@@ -564,7 +564,7 @@ unsafe fn build(g: *mut c_void, cf: *mut c_void) -> u64 {
             })
             .collect();
         compute::retain_encoder(&encoder, &resources);
-        compute::with_encoder(g, &c, &encoder, |e| {
+        compute::with_encoder_now(g, &c, &encoder, |e| {
             e.build_acceleration_structures(&entries, guards.iter().flat_map(|t| t.as_ref()))
         })?;
         Ok(UNDEF)
