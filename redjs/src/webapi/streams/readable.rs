@@ -1,3 +1,5 @@
+use std::cell::UnsafeCell;
+
 use super::binding::*;
 use super::{classes, ReadableCore, ReadableState};
 
@@ -5,8 +7,18 @@ const STREAM: &str = "ReadableStream";
 const READER: &str = "ReadableStreamDefaultReader";
 const CONTROLLER: &str = "ReadableStreamDefaultController";
 
+/// A context that is being ended fails every lookup, at any point of an algorithm. What is left of it
+/// then runs on an errored stream that nobody has.
 unsafe fn core<'a>(cx: Env, s: u64) -> &'a mut ReadableCore {
-    host_data(cx.g, classes(cx.g).readable_cls, cx.field(s, "core")).unwrap()
+    thread_local! {
+        static ENDED: UnsafeCell<ReadableCore> = UnsafeCell::new(ReadableCore::new(0.));
+    }
+    host_data(cx.g, classes(cx.g).readable_cls, cx.field(s, "core")).unwrap_or_else(|| {
+        let ended = &mut *ENDED.with(UnsafeCell::get);
+        *ended = ReadableCore::new(0.);
+        ended.state = ReadableState::Errored;
+        ended
+    })
 }
 
 unsafe fn clear_algorithms(cx: Env, s: u64) {

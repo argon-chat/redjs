@@ -2251,7 +2251,10 @@ extern "C" void rjs_promise_settle(void* g, uint64_t promise, uint64_t value, bo
     auto* global = G(g);
     auto& vm = global->vm();
     RjsLock lock(vm);
-    auto* p = uncheckedDowncast<JSPromise>(JSValue::decode(promise));
+    // A VM that is being terminated fails lookups, so the promise may be undefined.
+    auto* p = dynamicDowncast<JSPromise>(JSValue::decode(promise));
+    if (!p)
+        return;
     if (rejected)
         p->reject(vm, JSValue::decode(value));
     else
@@ -2261,7 +2264,8 @@ extern "C" void rjs_promise_settle(void* g, uint64_t promise, uint64_t value, bo
 extern "C" void rjs_promise_mark_handled(void* g, uint64_t promise)
 {
     RjsLock lock(G(g)->vm());
-    uncheckedDowncast<JSPromise>(JSValue::decode(promise))->markAsHandled();
+    if (auto* p = dynamicDowncast<JSPromise>(JSValue::decode(promise)))
+        p->markAsHandled();
 }
 
 extern "C" bool rjs_promise_is_handled(void* g, uint64_t promise)

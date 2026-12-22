@@ -112,7 +112,7 @@ native-tls = "0.2"
 # everywhere: the runtime is current-thread, and nothing here wants a proxy,
 # a legacy pooled client, or a server.
 tokio = { version = "1.47", default-features = false, features = ["rt", "net", "time", "sync", "macros"], optional = true }
-hyper = { version = "1.6", default-features = false, features = ["client", "http1", "http2"], optional = true }
+hyper = { version = "1.11", default-features = false, features = ["client", "http1", "http2"], optional = true }
 hyper-util = { version = "0.1.16", default-features = false, features = ["tokio"], optional = true }
 http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }

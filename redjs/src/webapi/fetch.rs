@@ -49,6 +49,21 @@ const MAX_INFLIGHT: usize = 64;
 const MAX_INFLIGHT: usize = 4096;
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+struct InFlight;
+
+impl InFlight {
+    fn new() -> Self {
+        INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -771,7 +786,15 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
         return reject_with(g, reason);
     }
 
-    if INFLIGHT.load(Ordering::SeqCst) >= MAX_INFLIGHT {
+    body::report_unread(g);
+    let full = || match INFLIGHT.load(Ordering::SeqCst) {
+        n if n >= MAX_INFLIGHT => Err(()),
+        _ => Ok(()),
+    };
+    if full()
+        .or_else(|e| super::isolate::collected(g, e, full))
+        .is_err()
+    {
         return reject_refusal(
             g,
             &format!("Failed to fetch: more than {MAX_INFLIGHT} requests are already in flight"),
@@ -826,17 +849,16 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
     let state = cx.record();
     cx.put(state, "promise", promise);
     cx.put(state, "signal", plan.signal);
-    INFLIGHT.fetch_add(1, Ordering::SeqCst);
     let over = http::exchange_over("fetch", &req);
     let (sink, body) = http::stream::Sink::new(
         cancel.clone(),
         Box::new(body::park(cx, state, settle)),
         Box::new(move |status| {
             drop(upload);
-            INFLIGHT.fetch_sub(1, Ordering::SeqCst);
             over(status);
         }),
     );
+    body.hold(Box::new(InFlight::new()));
     body::track(g, &body);
     if is_cell(plan.signal) {
         let group = cx.field(fetched_with(cx, plan.signal), "group");
@@ -1178,6 +1200,7 @@ pub(crate) fn unsupported_scheme(lower_url: &str) -> Option<&'static str> {
 
 pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
     // Order matters only in that `Request` and `Response` both want `Headers`.
+    body::install();
     headers::install(g);
     request::install(g);
 
@@ -1250,7 +1273,7 @@ pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
 mod body_tests;
 
 #[cfg(test)]
-mod jsc_tests {
+pub(super) mod jsc_tests {
     use crate::api::Context;
     use crate::webapi::testing::*;
     use std::io::{Read, Write};
@@ -1260,7 +1283,7 @@ mod jsc_tests {
     /// (`web::install`), which normally comes from the host. `fetch` needs it:
     /// results are delivered as native tasks on the pump, and the tests below
     /// also use `setTimeout`.
-    pub(super) fn fetch_ctx() -> Context {
+    pub(in crate::webapi) fn fetch_ctx() -> Context {
         let c = ctx();
         unsafe {
             crate::web::install(c.raw());
@@ -1270,7 +1293,7 @@ mod jsc_tests {
 
     /// Runs an async body to completion, pumping the scheduler (which is where
     /// a fetch result comes back through) and the microtask queue.
-    pub(super) fn run(c: &Context, body: &str) -> String {
+    pub(in crate::webapi) fn run(c: &Context, body: &str) -> String {
         s(
             c,
             &format!(

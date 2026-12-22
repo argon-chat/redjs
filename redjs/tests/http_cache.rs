@@ -508,6 +508,64 @@ fn unsafe_methods_invalidate_and_ranges_bypass() {
 }
 
 #[test]
+fn a_get_after_an_unsafe_request_is_answered_sees_its_effect() {
+    use redjs::api::Context;
+    use redjs::ffi;
+    let _s = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _c = Installed::new(64 * MB, None);
+    let version = AtomicUsize::new(0);
+    let srv = serve(move |s| {
+        if s.method == "POST" {
+            version.fetch_add(1, Ordering::SeqCst);
+            // The rest of the body never comes.
+            return b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\npart".to_vec();
+        }
+        let v = version.load(Ordering::SeqCst);
+        let body = format!("v{v}");
+        reply(
+            "200 OK",
+            &[("cache-control", "max-age=60")],
+            body.as_bytes(),
+        )
+    });
+    let c = Context::new();
+    // SAFETY: a fresh context of this thread.
+    unsafe {
+        ffi::redjs_web_install(c.raw());
+        ffi::redjs_webshim_install(c.raw(), core::ptr::null(), 0, core::ptr::null(), 0);
+    }
+    let src =
+        "const get = async () => (await fetch('URL')).text(), seen = [await get(), await get()];
+        for (const end of [() => {}, r => r.body.cancel(), r => { r.text().catch(() => {}); }]) {
+            end(await fetch('URL', { method: 'POST', body: 'x' }));
+            seen.push(await get());
+        }
+        return seen.join();";
+    let src = src.replace("URL", &srv.url("/item"));
+    c.eval(&format!(
+        "globalThis.out = ''; (async () => {{ {src} }})().then(v => {{ out = v; }}, e => {{ out = 'ERR ' + e; }})"
+    ))
+    .unwrap();
+    let limit = Instant::now() + Duration::from_secs(20);
+    let out = loop {
+        // SAFETY: the context is alive and this is its thread.
+        unsafe {
+            ffi::redjs_lock(c.raw());
+            ffi::redjs_pump(c.raw(), 1 | 4, core::ptr::null_mut());
+            ffi::redjs_unlock(c.raw());
+        }
+        let out = c.eval("out").unwrap();
+        let out = c.to_rust_string(out).unwrap();
+        if !out.is_empty() {
+            break out;
+        }
+        assert!(Instant::now() < limit, "timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(out, "v0,v0,v1,v2,v3");
+}
+
+#[test]
 fn stale_while_revalidate_answers_at_once_and_refreshes_behind() {
     let _s = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let _c = Installed::new(64 * MB, None);

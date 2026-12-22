@@ -154,7 +154,7 @@
 //! to refill than to migrate. An entry that fails to open is deleted and
 //! counted in [`Stats::errors`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -453,6 +453,8 @@ pub(crate) struct Ctx {
     store_ok: bool,
     /// The method may change state on the server (POST, PUT, DELETE, …).
     unsafe_method: bool,
+    /// [`Invalidated::count`] when the request was planned.
+    seen: u64,
     /// Digests of the request headers, by lower-case name, for `Vary`.
     request_headers: Vec<(String, String)>,
     request_time: i64,
@@ -544,11 +546,12 @@ pub(crate) fn plan(
         url: url.to_string(),
         store_ok,
         unsafe_method,
+        seen: store.invalidated.lock().unwrap().count,
         request_headers: headers.to_vec(),
         request_time: now_secs(),
     };
     if unsafe_method {
-        // Not cacheable here, but its answer may invalidate (settle).
+        // Not cacheable here, but its answer may invalidate ([`answered`]).
         return Planned {
             action: Action::Network,
             ctx: Some(ctx(false)),
@@ -684,6 +687,28 @@ pub(crate) fn expected(ctx: Option<&Ctx>, wants_body: bool) -> Outcome {
     }
 }
 
+/// The head of a hop's answer is here: drops what an unsafe request made stale. Before script sees
+/// the answer, which it may follow with a GET of the same URL.
+pub(crate) fn answered(ctx: Option<&Ctx>, status: u16, headers: &[(String, String)]) {
+    let Some(ctx) = ctx.filter(|c| c.unsafe_method && (200..400).contains(&status)) else {
+        return;
+    };
+    ctx.store.invalidate(&ctx.key);
+    for name in ["location", "content-location"] {
+        let Some(v) = header(headers, name) else {
+            continue;
+        };
+        let Ok(other) = super::resolve_location(&ctx.url, v) else {
+            continue;
+        };
+        if super::same_origin(&ctx.url, &other) {
+            if let Some(k) = key_of(&other) {
+                ctx.store.invalidate(&k);
+            }
+        }
+    }
+}
+
 /// A hop's complete network answer. `validating` is the entry a [`Action::Validate`]
 /// asked about. `coded`: `body` is as received (see [`Entry::coded`]). `body`: `None` when it was
 /// not kept, and so cannot be stored.
@@ -702,22 +727,6 @@ pub(crate) fn settle(
     let store = &ctx.store;
     let current = store.generation.load(Ordering::Acquire) == ctx.generation;
     if ctx.unsafe_method {
-        if (200..400).contains(&status) {
-            store.invalidate(&ctx.key);
-            for name in ["location", "content-location"] {
-                let Some(v) = header(headers, name) else {
-                    continue;
-                };
-                let Ok(other) = super::resolve_location(&ctx.url, v) else {
-                    continue;
-                };
-                if super::same_origin(&ctx.url, &other) {
-                    if let Some(k) = key_of(&other) {
-                        store.invalidate(&k);
-                    }
-                }
-            }
-        }
         return Settled::Network(Outcome::Off);
     }
     if let Some(mut entry) = validating {
@@ -1563,8 +1572,33 @@ enum Job {
     Stop,
 }
 
+/// The last URLs unsafe requests made stale. An answer asked for before that can be complete only
+/// after it, and must not be stored then.
+#[derive(Default)]
+struct Invalidated {
+    count: u64,
+    recent: VecDeque<Hash>,
+}
+
+impl Invalidated {
+    const KEPT: usize = 256;
+
+    fn add(&mut self, h: Hash) {
+        self.count += 1;
+        self.recent.truncate(Self::KEPT - 1);
+        self.recent.push_front(h);
+    }
+
+    /// Whether `h` was among those after the first `seen`. Also true when too many followed to tell.
+    fn since(&self, seen: u64, h: &Hash) -> bool {
+        let later = usize::try_from(self.count - seen).unwrap_or(usize::MAX);
+        later > self.recent.len() || self.recent.iter().take(later).any(|r| r == h)
+    }
+}
+
 pub(crate) struct Store {
     generation: AtomicU64,
+    invalidated: Mutex<Invalidated>,
     private: bool,
     dir: PathBuf,
     max_bytes: u64,
@@ -1669,6 +1703,7 @@ impl Store {
         index.dirty = false;
         let store = Arc::new(Store {
             generation: AtomicU64::default(),
+            invalidated: Mutex::default(),
             private,
             dir,
             max_bytes: cfg.max_bytes.max(1),
@@ -1835,7 +1870,10 @@ impl Store {
         if self.private && (HEAD_LEN + payload.len()) as u64 > self.max_bytes / 8 {
             return false;
         }
-        self.submit(ctx.generation, ctx.hash, Update::Put(payload, held))
+        // Held over the submission, so that an invalidation comes wholly before or after it.
+        let invalidated = self.invalidated.lock().unwrap();
+        !invalidated.since(ctx.seen, &ctx.hash)
+            && self.submit(ctx.generation, ctx.hash, Update::Put(payload, held))
     }
 
     fn remove(&self, h: Hash) {
@@ -1845,7 +1883,10 @@ impl Store {
     }
 
     fn invalidate(&self, key: &str) {
-        self.remove(hash_of(key));
+        let h = hash_of(key);
+        let mut invalidated = self.invalidated.lock().unwrap();
+        invalidated.add(h);
+        self.remove(h);
     }
 
     fn flush(&self) {
@@ -2049,6 +2090,22 @@ mod tests {
 
     const T0: i64 = 1_791_000_000; // 2026-10-03
     const T0_DATE: &str = "Sat, 03 Oct 2026 04:00:00 GMT";
+
+    #[test]
+    fn an_answer_older_than_an_invalidation_of_its_url_is_known() {
+        let (a, b) = (hash_of("a"), hash_of("b"));
+        let mut i = Invalidated::default();
+        i.add(a);
+        let seen = i.count;
+        assert!(!i.since(seen, &a));
+        i.add(b);
+        assert!(!i.since(seen, &a) && i.since(seen, &b));
+        for _ in 0..Invalidated::KEPT {
+            i.add(b);
+        }
+        assert!(i.since(seen, &a), "too many since to tell");
+        assert!(!i.since(i.count - 1, &a));
+    }
 
     #[test]
     fn the_date_constant_is_t0() {

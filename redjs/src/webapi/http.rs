@@ -1797,6 +1797,8 @@ fn round_trip(
             _ => None,
         };
         (s.on_final)(&head.headers);
+        // Each request has a connection of its own here.
+        let _ = s.sink.body().origin.set(0);
         s.begin(
             Response {
                 status: head.status,
@@ -1812,7 +1814,7 @@ fn round_trip(
                 cache: cache::Outcome::Off,
             },
             declared,
-        )?;
+        );
         if declared.is_none() {
             stream.0.set_wait(Wait::Block {
                 budget: Duration::from_secs(24 * 60 * 60),
@@ -1907,14 +1909,11 @@ impl Streaming<'_> {
         is_final(status, headers) && !(self.asked && status == 304)
     }
 
-    pub(crate) fn begin(
-        &mut self,
-        mut head: Response,
-        declared: Option<u64>,
-    ) -> Result<(), HttpError> {
+    pub(crate) fn begin(&mut self, mut head: Response, declared: Option<u64>) {
+        cache::answered(self.cache, head.status, &head.headers);
         let record = cache::wants_body(self.cache, head.status, &head.headers, declared);
         head.cache = cache::expected(self.cache, record.is_some());
-        self.sink.begin(head, declared, record)
+        self.sink.begin(head, declared, record);
     }
 }
 
@@ -2055,6 +2054,9 @@ fn exchange_blocking(
             Received::Whole(b) => (Some(b), false),
             Received::Streamed(b) => (b, true),
         };
+        if !streamed {
+            cache::answered(ctx.as_ref(), head.status, &head.headers);
+        }
         let id = next_connection_id();
         match cache::settle(
             ctx,
@@ -2162,7 +2164,7 @@ fn blocking_from_cache(
     if let Some(sink) = sink {
         let (mut head, body) = cached_head(entry, url, redirected, outcome);
         (head.protocol, head.connection_id, head.remote_addr) = net;
-        sink.begin(head.clone(), Some(body.len() as u64), None)?;
+        sink.begin(head.clone(), Some(body.len() as u64), None);
         sink.settle(outcome);
         sink.write_blocking(&body)?;
         sink.complete()?;

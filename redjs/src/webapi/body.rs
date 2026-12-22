@@ -1,11 +1,13 @@
 //! Reading a `Request` or `Response` body whole, and the operations of a context that wait for the
 //! network.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::class_binding::*;
-use super::http::stream::{Group, Handle, Shared, Taken};
+use super::http::stream::{Group, Handle, Ledger, Shared, Taken};
 use super::http::{ErrorKind, HttpError};
 use super::streams::env;
 use super::{blob, domexception, formdata, isolate};
@@ -63,6 +65,10 @@ pub(super) unsafe fn package(g: *mut c_void, kind: Kind, bytes: Vec<u8>, mime: S
         js_string(g, &String::from_utf8_lossy(body))
     };
     match kind {
+        // The engine ends the process rather than make a longer string.
+        Kind::Text | Kind::Json if bytes.len() > i32::MAX as usize => {
+            Err(error_value(g, 2, "The body is too long for a string"))
+        }
         Kind::ArrayBuffer => bytes_value(g, bytes, false),
         Kind::Bytes => bytes_value(g, bytes, true),
         Kind::Text => Ok(text(&bytes)),
@@ -99,6 +105,9 @@ struct Waiting {
     bodies: Group,
     free: Vec<u32>,
     slots: u32,
+    /// `None` for an isolate, whose budget counts its bodies and collects for them.
+    ledger: Option<Arc<Ledger>>,
+    collection: Collection,
 }
 
 fn contexts() -> MutexGuard<'static, HashMap<usize, Waiting>> {
@@ -115,8 +124,121 @@ pub(crate) fn forget(gone: crate::context::Gone) {
 }
 
 pub(super) fn track(g: *mut c_void, body: &Arc<Shared>) {
-    contexts().entry(g as usize).or_default().bodies.add(body);
+    let mut contexts = contexts();
+    let w = contexts.entry(g as usize).or_default();
+    if body.request().policy.is_none() {
+        let ledger = w.ledger.get_or_insert_with(|| {
+            w.collection.id = crate::context::id_of(g);
+            Ledger::new(g as usize)
+        });
+        let _ = body.ledger.set(ledger.clone());
+    }
+    w.bodies.add(body);
 }
+
+/// Tells the collector what `g`'s unread bodies hold.
+pub(super) unsafe fn report_unread(g: *mut c_void) {
+    let held = contexts()
+        .get(&(g as usize))
+        .and_then(|w| w.ledger.as_ref()?.report());
+    if let Some(bytes) = held {
+        glue::rjs_report_extra_memory(g, bytes as u64);
+    }
+}
+
+// ---- responses script dropped -----------------------------------------------
+//
+// `(await fetch(url)).ok` leaves a response that keeps a connection, or a stream of one, until it is
+// collected, and the engine sees no reason to collect. So its context is asked to when a request
+// waits for the connection, or when the context has many.
+
+#[derive(Default)]
+struct Collection {
+    id: Option<crate::context::ContextId>,
+    queued: bool,
+    /// Unread bodies after the last one.
+    left: usize,
+    next: Option<Instant>,
+    /// Grows while collections free little: script keeps its responses.
+    pause: Duration,
+}
+
+/// From this many unread bodies on, a context is asked to collect without a request waiting.
+const MANY: usize = 6;
+
+impl Waiting {
+    fn collect(&mut self, origin: Option<u64>, least: usize) {
+        let c = &self.collection;
+        let Some(ledger) = self.ledger.as_ref().filter(|_| !c.queued) else {
+            return;
+        };
+        if c.next.is_some_and(|at| Instant::now() < at) || self.bodies.unread(origin) < least {
+            return;
+        }
+        self.collection.queued = true;
+        let (ctx, id) = (Ctx(ledger.context as *mut c_void), self.collection.id);
+        // SAFETY: a task of the context runs on its thread.
+        crate::web::deliver(ctx.ptr(), id, Box::new(|g| unsafe { collect(g) }));
+    }
+}
+
+/// `body` has waited for a reader for a while.
+pub(super) fn collect_unread(body: &Shared) {
+    let Some(ledger) = body.ledger.get() else {
+        return;
+    };
+    if let Some(w) = contexts().get_mut(&ledger.context) {
+        w.collect(None, MANY);
+    }
+}
+
+/// A request waits for a connection to `origin`.
+#[cfg(feature = "net-h2")]
+pub(super) fn collect_unread_of(origin: u64) {
+    for w in contexts().values_mut() {
+        w.collect(Some(origin), 1);
+    }
+}
+
+/// How many bodies hold a connection to `origin` that nobody reads from.
+#[cfg(feature = "net-h2")]
+pub(super) fn unread_of(origin: u64) -> usize {
+    let contexts = contexts();
+    contexts
+        .values()
+        .map(|w| w.bodies.unread(Some(origin)))
+        .sum()
+}
+
+unsafe fn collect(g: *mut c_void) {
+    let unread = || {
+        contexts()
+            .get(&(g as usize))
+            .map_or(0, |w| w.bodies.unread(None))
+    };
+    let before = unread();
+    glue::rjs_gc(g, 1);
+    let after = unread();
+    // The young ones are most of what is ever dropped. The rest goes without stopping script.
+    let vain = 2 * after > before;
+    if vain {
+        glue::rjs_gc(g, 2);
+    }
+    if let Some(w) = contexts().get_mut(&(g as usize)) {
+        let c = &mut w.collection;
+        c.queued = false;
+        c.pause = match vain {
+            false => Duration::ZERO,
+            true if after < c.left => PAUSE,
+            true => (2 * c.pause).clamp(PAUSE, Duration::from_secs(60)),
+        };
+        c.left = after;
+        c.next = Some(Instant::now() + c.pause);
+    }
+}
+
+/// Enough for a concurrent collection.
+const PAUSE: Duration = Duration::from_millis(250);
 
 /// The objects of parked operations. An array of the context's own rather than protected values, so
 /// that a context that ends with operations pending takes them along.
@@ -160,13 +282,15 @@ pub(super) unsafe fn park<T: Send + 'static>(
     glue::rjs_define_index(cx.g, parked(cx.g), slot, state);
     let (ctx, id) = (Ctx(cx.g), crate::context::id_of(cx.g));
     move |value| {
-        crate::web::schedule_native_from(
+        crate::web::deliver(
             ctx.ptr(),
             id,
-            0.0,
             Box::new(move |g| unsafe {
                 let list = parked(g);
                 let state = get_i(g, list, slot);
+                if !is_cell(state) || crate::agent::terminating(g) {
+                    return;
+                }
                 glue::rjs_define_index(g, list, slot, UNDEF);
                 if let Some(w) = contexts().get_mut(&(g as usize)) {
                     w.free.push(slot);
@@ -175,6 +299,33 @@ pub(super) unsafe fn park<T: Send + 'static>(
             }),
         );
     }
+}
+
+// ---- fast bodies ------------------------------------------------------------
+
+/// A chunk of at least this much is followed by the next one shortly.
+const FAST: usize = 16 * 1024;
+/// How long the pump expects it, within its budget. After that the reader is woken as any other.
+const SHORTLY: Duration = Duration::from_millis(10);
+
+thread_local! {
+    static EXPECTING: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+}
+
+/// `g` took a chunk of `last` bytes and now waits for more. Taking a fast body once per frame, or at a
+/// turn of the host's loop for each small piece, would leave most of that time unused.
+pub(super) fn expect_more(g: *mut c_void, last: usize) {
+    EXPECTING.set((last >= FAST).then(|| (g as usize, Instant::now() + SHORTLY)));
+}
+
+unsafe fn expecting(g: *mut c_void) -> bool {
+    EXPECTING
+        .get()
+        .is_some_and(|(of, until)| of == g as usize && Instant::now() < until)
+}
+
+pub(super) fn install() {
+    crate::web::register_delivery(expecting);
 }
 
 // ---- reading a network body whole -------------------------------------------

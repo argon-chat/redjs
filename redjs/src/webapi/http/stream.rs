@@ -2,25 +2,35 @@
 //!
 //! The transport writes into a [`Sink`], the reader takes from the [`Shared`] buffer behind it. The
 //! buffer holds [`BUFFER`] bytes: while it is full the transport stops reading the connection, so an
-//! unread body costs that much however long it is. Script takes from it about once a frame, so for a
-//! reader that keeps finding it full it grows, up to [`FAST_BUFFER`]. Only a reader that asked for the
-//! whole body ([`Shared::read_whole`]) lifts the limit.
+//! unread body costs that much however long it is. For a reader that keeps finding it full it grows, up
+//! to [`FAST_BUFFER`], as a frame can keep script busy for longer than it takes to fill. Only a reader
+//! that asked for the whole body ([`Shared::read_whole`]) lifts the limit.
 //!
 //! A body nobody can read any more is given up: dropping its [`Handle`] resets the HTTP/2 stream or
 //! closes the HTTP/1.1 connection.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
-#[cfg(feature = "net-h2")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::cache::Outcome;
 use super::decode::Decoder;
 use super::{header, Cancel, ErrorKind, HttpError, Response};
+use crate::webapi::body::collect_unread;
 use crate::webapi::isolate::Charge;
 
 pub(crate) const BUFFER: usize = 1 << 20;
 const FAST_BUFFER: usize = 4 * BUFFER;
+/// The most a body read whole may have.
+pub(crate) const WHOLE: usize = if cfg!(test) { 64 << 20 } else { 512 << 20 };
+
+pub(crate) fn too_long() -> String {
+    format!(
+        "a body of more than {} MiB cannot be read whole; read it piece by piece from `body`",
+        WHOLE >> 20
+    )
+}
+
 /// How much a transport decodes before it lets other work run.
 #[cfg(feature = "net-h2")]
 const TURN: usize = 256 * 1024;
@@ -31,6 +41,9 @@ pub(crate) type Wake = Box<dyn FnOnce() + Send>;
 pub(crate) type OnHead = Box<dyn FnOnce(Result<Response, HttpError>) + Send>;
 /// Called once when the exchange is over, with its status (0 without a response).
 pub(crate) type OnEnd = Box<dyn FnOnce(u16) + Send>;
+
+/// Dropped once the request is over or its body given up, whichever is first.
+pub(crate) type Slot = Box<dyn std::any::Any + Send>;
 
 /// A second look at a body as it arrives, for developer tools. Called on network threads; it neither
 /// takes bytes from the reader nor holds the transport back.
@@ -54,6 +67,7 @@ struct State {
     end: Option<Result<(), HttpError>>,
     wake: Option<Wake>,
     watch: Option<Arc<dyn Watch>>,
+    slot: Option<Slot>,
 }
 
 impl State {
@@ -66,8 +80,43 @@ impl State {
     }
 }
 
+/// What the response bodies of one context hold in memory without script having asked for it. The
+/// collector is told, or it would take a dropped response for a few small objects.
+pub(crate) struct Ledger {
+    /// The context's address, as its name.
+    pub(crate) context: usize,
+    unreported: AtomicUsize,
+}
+
+impl Ledger {
+    pub(crate) fn new(context: usize) -> Arc<Self> {
+        Arc::new(Self {
+            context,
+            unreported: AtomicUsize::new(0),
+        })
+    }
+
+    /// The bytes added since the last call, once they are worth a report.
+    pub(crate) fn report(&self) -> Option<usize> {
+        const WORTH: usize = 64 * 1024;
+        (self.unreported.load(Ordering::Relaxed) >= WORTH)
+            .then(|| self.unreported.swap(0, Ordering::Relaxed))
+    }
+
+    fn remove(&self, bytes: usize) {
+        let _ = self
+            .unreported
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                Some(held.saturating_sub(bytes))
+            });
+    }
+}
+
 pub(crate) struct Shared {
     state: Mutex<State>,
+    pub(crate) ledger: OnceLock<Arc<Ledger>>,
+    /// Names the origin whose connection the body arrives on.
+    pub(super) origin: OnceLock<u64>,
     cancel: Arc<Cancel>,
     charge: Option<Arc<Charge>>,
     declared: OnceLock<u64>,
@@ -117,9 +166,7 @@ impl Shared {
             let last = matches!(s.end, Some(Ok(())));
             s.whole = false;
             drop(s);
-            if let Some(c) = &self.charge {
-                c.shrink(bytes.len());
-            }
+            self.uncount(bytes.len());
             self.stir();
             return Taken::Data(bytes, last);
         }
@@ -135,16 +182,26 @@ impl Shared {
 
     /// The reader wants every byte at once: the next [`Self::take`] waits for the end.
     pub(crate) fn read_whole(&self) {
+        let expected = self.declared.get().copied().unwrap_or(0);
         let mut s = self.lock();
         s.whole = true;
+        if expected > WHOLE as u64 {
+            drop(s);
+            self.finish(Err(HttpError::refused(too_long())));
+            self.cancel.abort();
+            return;
+        }
         if s.end.is_none() && self.charge.is_none() {
-            let expected = self.declared.get().copied().unwrap_or(0);
-            // A server can declare anything; past this the buffer grows with what arrives.
-            let more = (expected.min(256 << 20) as usize).saturating_sub(s.buf.len());
+            let more = (expected as usize).saturating_sub(s.buf.len());
             let _ = s.buf.try_reserve_exact(more);
         }
         drop(s);
         self.stir();
+    }
+
+    /// The size of the last chunk that was taken.
+    pub(crate) fn last_taken(&self) -> usize {
+        self.lock().taken
     }
 
     /// Whether the last byte has arrived.
@@ -216,11 +273,39 @@ impl Shared {
     }
 
     fn release(&self, bytes: Vec<u8>) {
-        if let Some(c) = &self.charge {
-            c.shrink(bytes.len());
-        }
+        self.uncount(bytes.len());
+        let slot = self.lock().slot.take();
+        drop(slot);
         self.cancel.finished();
         self.stir();
+    }
+
+    pub(crate) fn hold(&self, slot: Slot) {
+        self.lock().slot = Some(slot);
+    }
+
+    /// `bytes` left the buffer.
+    fn uncount(&self, bytes: usize) {
+        if let Some(c) = &self.charge {
+            c.shrink(bytes);
+        }
+        if let Some(l) = self.ledger.get() {
+            l.remove(bytes);
+        }
+    }
+
+    /// Whether the body holds a connection, of `origin` if given, while nobody waits for its bytes.
+    pub(crate) fn is_unread(&self, origin: Option<u64>) -> bool {
+        let at = self.origin.get();
+        if at.is_none() || origin.is_some_and(|o| at != Some(&o)) {
+            return false;
+        }
+        // Called with the contexts locked, which `take` locks under this one. A body that is being
+        // touched is not left unread either.
+        let Ok(s) = self.state.try_lock() else {
+            return false;
+        };
+        !s.gone && s.end.is_none() && !s.whole && s.wake.is_none()
     }
 
     pub(crate) fn request(&self) -> &Arc<Cancel> {
@@ -267,6 +352,9 @@ impl Shared {
             if n == 0 {
                 return Offer::Full;
             }
+            if s.whole && s.buf.len() + n > WHOLE {
+                return Offer::TooBig(too_long());
+            }
             if let Some(c) = &self.charge {
                 if n > paid && !c.try_add(n - paid) {
                     return if s.whole || s.buf.is_empty() {
@@ -285,11 +373,16 @@ impl Shared {
                 if let Some(c) = &self.charge {
                     c.shrink(n);
                 }
-                return Offer::TooBig;
+                return Offer::TooBig("the body does not fit in memory".into());
             }
             s.buf.extend_from_slice(&data[..n]);
             if let Some(w) = &s.watch {
                 w.chunk(&data[..n]);
+            }
+            if !s.whole && s.wake.is_none() {
+                if let Some(l) = self.ledger.get() {
+                    l.unreported.fetch_add(n, Ordering::Relaxed);
+                }
             }
             *data = &data[n..];
             if s.whole {
@@ -305,13 +398,13 @@ impl Shared {
     }
 
     fn finish(&self, result: Result<(), HttpError>) {
-        let (wake, watch) = {
+        let (wake, watch, _slot) = {
             let mut s = self.lock();
             if s.end.is_some() {
                 return;
             }
             s.end = Some(result.clone());
-            (s.wake.take(), s.watch.take())
+            (s.wake.take(), s.watch.take(), s.slot.take())
         };
         if let Some(w) = watch {
             w.end(result.as_ref().map(|()| self.outcome.get().copied()));
@@ -328,7 +421,7 @@ enum Offer {
     Gone,
     /// The isolate's budget has no room for this many bytes.
     Refused(usize),
-    TooBig,
+    TooBig(String),
 }
 
 /// The reader's hold on a body. The last one dropped gives the body up. May be dropped by the
@@ -391,6 +484,8 @@ impl Sink {
     pub(crate) fn new(cancel: Arc<Cancel>, on_head: OnHead, on_end: OnEnd) -> (Self, Handle) {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
+            ledger: OnceLock::new(),
+            origin: OnceLock::new(),
             charge: cancel.charge.as_ref().map(|c| c.child()),
             cancel,
             declared: OnceLock::new(),
@@ -405,7 +500,7 @@ impl Sink {
             on_end: Some(on_end),
             head: None,
             status: 0,
-            decoder: Decoder::new(None).expect("identity is supported"),
+            decoder: Decoder::new(None),
             out: Vec::new(),
             at: 0,
             paid: 0,
@@ -416,13 +511,8 @@ impl Sink {
 
     /// The final response's head. It is handed over with the first [`Self::announce`], so that a
     /// small body that is already here goes with it. `record`: keep up to this many raw bytes.
-    pub(super) fn begin(
-        &mut self,
-        head: Response,
-        declared: Option<u64>,
-        record: Option<usize>,
-    ) -> Result<(), HttpError> {
-        self.decoder = Decoder::new(header(&head.headers, "content-encoding"))?;
+    pub(super) fn begin(&mut self, head: Response, declared: Option<u64>, record: Option<usize>) {
+        self.decoder = Decoder::new(header(&head.headers, "content-encoding"));
         if let Some(n) = declared {
             let _ = self.shared.declared.set(n);
         }
@@ -433,7 +523,6 @@ impl Sink {
         });
         self.status = head.status;
         self.head = Some(head);
-        Ok(())
     }
 
     pub(super) fn announce(&mut self) {
@@ -497,11 +586,7 @@ impl Sink {
                         return Ok(Step::Refused(n));
                     }
                 }
-                Offer::TooBig => {
-                    return Err(HttpError::refused(
-                        "the body does not fit in memory; read it piece by piece",
-                    ))
-                }
+                Offer::TooBig(why) => return Err(HttpError::refused(why)),
             }
             #[cfg(feature = "net-h2")]
             {
@@ -532,6 +617,10 @@ impl Sink {
     /// After the last input: an error unless a coded body was whole.
     pub(super) fn complete(&self) -> Result<(), HttpError> {
         self.decoder.finish()
+    }
+
+    pub(super) fn body(&self) -> Arc<Shared> {
+        self.shared.clone()
     }
 
     pub(super) fn settle(&self, outcome: Outcome) {
@@ -567,6 +656,7 @@ impl Sink {
     #[cfg_attr(feature = "net-h2", allow(dead_code))]
     pub(super) fn write_blocking(&mut self, mut input: &[u8]) -> Result<(), HttpError> {
         self.record(input);
+        let mut look = Look::new();
         loop {
             match self.step(&mut input)? {
                 Step::Idle => return Ok(()),
@@ -581,6 +671,9 @@ impl Sink {
                     self.shared.cancel.check()?;
                     if super::conditions::offline() {
                         return Err(super::conditions::cut_off());
+                    }
+                    if look.due() {
+                        collect_unread(&self.shared);
                     }
                     let s = self.shared.lock();
                     if s.is_full() && !s.gone && s.end.is_none() {
@@ -600,6 +693,37 @@ impl Sink {
     }
 }
 
+/// When a transport looks again at a body nobody reads: ever less often.
+pub(super) struct Look {
+    at: Instant,
+    pause: Duration,
+}
+
+impl Look {
+    pub(super) fn new() -> Self {
+        let pause = Duration::from_millis(250);
+        Self {
+            at: Instant::now() + pause,
+            pause,
+        }
+    }
+
+    pub(super) fn due(&mut self) -> bool {
+        let now = Instant::now();
+        let due = now >= self.at;
+        if due {
+            self.pause = (2 * self.pause).min(Duration::from_secs(60));
+            self.at = now + self.pause;
+        }
+        due
+    }
+
+    #[cfg(feature = "net-h2")]
+    pub(super) fn at(&self) -> tokio::time::Instant {
+        self.at.into()
+    }
+}
+
 impl Drop for Sink {
     fn drop(&mut self) {
         self.conclude(Err(HttpError::network("the network thread went away")));
@@ -615,10 +739,6 @@ impl Sink {
             .map_err(|e| HttpError::network(e.to_string()))??;
         self.paid = bytes;
         Ok(())
-    }
-
-    pub(super) fn body(&self) -> Arc<Shared> {
-        self.shared.clone()
     }
 }
 
@@ -639,7 +759,7 @@ impl Shared {
             } else if self.patient() {
                 tokio::select! {
                     _ = self.changed.notified() => last = Instant::now(),
-                    _ = tokio::time::sleep(budget) => {}
+                    _ = tokio::time::sleep(budget) => collect_unread(self),
                 }
             } else {
                 return;
@@ -669,6 +789,12 @@ impl Group {
         self.live.push(Arc::downgrade(body));
     }
 
+    /// How many hold a connection, of `origin` if given, that nobody reads from.
+    pub(crate) fn unread(&self, origin: Option<u64>) -> usize {
+        let live = self.live.iter().filter_map(std::sync::Weak::upgrade);
+        live.filter(|b| b.is_unread(origin)).count()
+    }
+
     pub(crate) fn abort(&mut self) {
         self.fired = true;
         for body in std::mem::take(&mut self.live) {
@@ -682,12 +808,10 @@ impl Group {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn pipe() -> (Sink, Handle) {
         let (mut sink, handle) = Sink::new(Cancel::new(), Box::new(|_| {}), Box::new(|_| {}));
-        sink.begin(Response::head_only(200), None, Some(3 * BUFFER))
-            .unwrap();
+        sink.begin(Response::head_only(200), None, Some(3 * BUFFER));
         (sink, handle)
     }
 

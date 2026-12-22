@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::super::http::stream::WHOLE;
 use super::jsc_tests::{fetch_ctx, run};
 use crate::api::Context;
 
@@ -407,6 +408,154 @@ fn a_head_response_has_a_null_body() {
         run(&c, &format!("const r = await fetch('http://127.0.0.1:{port}/', {{ method: 'HEAD' }}); return [r.body, await r.text(), r.bodyUsed].join('|');")),
         "||false"
     );
+}
+
+#[test]
+fn a_coding_nobody_can_decode_matters_only_to_a_body() {
+    let c = fetch_ctx();
+    let port = serve(|sock, path| {
+        let (status, length) = match path {
+            "/none" => ("204 No Content", None),
+            "/same" => ("304 Not Modified", None),
+            "/empty" => ("200 OK", Some(0)),
+            _ => ("200 OK", Some(4)),
+        };
+        let length = length.map_or(String::new(), |n| format!("Content-Length: {n}\r\n"));
+        put(
+            sock,
+            format!("HTTP/1.1 {status}\r\nContent-Encoding: br\r\n{length}\r\n").as_bytes(),
+        );
+        if path == "/body" {
+            put(sock, b"br\0\0");
+        }
+    });
+    let get = |method: &str, path: &str| {
+        run(&c, &format!("const r = await fetch('http://127.0.0.1:{port}{path}', {{ method: '{method}' }}); return r.status + await r.text().catch(e => e.name);"))
+    };
+    assert_eq!(get("HEAD", "/head"), "200");
+    assert_eq!(get("GET", "/none"), "204");
+    assert_eq!(get("GET", "/same"), "304");
+    assert_eq!(get("GET", "/empty"), "200");
+    assert_eq!(get("GET", "/body"), "200TypeError");
+}
+
+#[test]
+fn a_body_too_large_to_read_whole_is_refused_as_it_arrives() {
+    let c = fetch_ctx();
+    let bomb = {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let block = vec![0u8; 1 << 20];
+        for _ in 0..WHOLE >> 20 {
+            e.write_all(&block).unwrap();
+        }
+        e.write_all(b"1").unwrap();
+        e.finish().unwrap()
+    };
+    let port = serve(move |sock, path| {
+        if path == "/declared" {
+            let n = WHOLE + 1;
+            put(
+                sock,
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\npart").as_bytes(),
+            );
+            hung_up(sock, Duration::from_secs(20));
+        } else {
+            let n = bomb.len();
+            put(
+                sock,
+                format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {n}\r\n\r\n")
+                    .as_bytes(),
+            );
+            put(sock, &bomb);
+        }
+    });
+    for path in ["/declared", "/bomb"] {
+        assert_eq!(
+            run(&c, &format!("const r = await fetch('http://127.0.0.1:{port}{path}'); return r.arrayBuffer().catch(e => e.name);")),
+            "TypeError",
+            "{path}"
+        );
+    }
+    assert_eq!(
+        run(&c, &format!("const r = await fetch('http://127.0.0.1:{port}/bomb'); return new Response(r.body).text().catch(e => e.name);")),
+        "TypeError"
+    );
+    assert_eq!(
+        run(&c, &format!("let n = 0; for await (const c of (await fetch('http://127.0.0.1:{port}/bomb')).body) n += c.length; return n;")),
+        (WHOLE + 1).to_string()
+    );
+}
+
+#[test]
+fn responses_script_drops_do_not_keep_their_connections() {
+    let c = fetch_ctx();
+    let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (now, peak) = (open.clone(), most.clone());
+    let port = serve(move |sock, _| {
+        peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        const SIZE: usize = 16 << 20;
+        put(
+            sock,
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").as_bytes(),
+        );
+        flood(sock, &AtomicUsize::new(0), SIZE);
+        now.fetch_sub(1, Ordering::SeqCst);
+    });
+    let one_by_one = format!("let ok = 0; for (let i = 0; i < 60; i++) ok += (await fetch('http://127.0.0.1:{port}/')).ok; return ok;");
+    assert_eq!(run(&c, &one_by_one), "60");
+    let peak = most.load(Ordering::SeqCst);
+    assert!(peak <= 24, "{peak} connections open at once");
+
+    let together = format!("return (await Promise.all(Array.from({{ length: 30 }}, () => fetch('http://127.0.0.1:{port}/')))).length;");
+    assert_eq!(run(&c, &together), "30");
+    until(
+        "dropped responses close without another request",
+        &c,
+        || open.load(Ordering::SeqCst) < 8,
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn a_context_terminated_while_it_reads_ends_quietly() {
+    let (go, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let port = serve(move |sock, _| {
+        put(sock, CHUNKED);
+        put(sock, &chunk(b"part"));
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        put(sock, &chunk(b"more"));
+        put(sock, b"0\r\n\r\n");
+    });
+    for read in [
+        "const rd = r.body.getReader(); await rd.read(); rd.read();",
+        "r.text();",
+        "new Response(r.body.pipeThrough(new TransformStream())).text();",
+    ] {
+        let c = fetch_ctx();
+        let g = c.raw();
+        let handle = unsafe { crate::agent::prepare(g) };
+        run(
+            &c,
+            &format!("const r = await fetch('http://127.0.0.1:{port}/'); {read} return 0;"),
+        );
+        while crate::web::is_prompted(g) {
+            run(&c, "");
+        }
+        assert!(handle.terminate());
+        go.send(()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !crate::web::is_prompted(g) {
+            assert!(Instant::now() < limit, "{read}: nothing arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        unsafe {
+            crate::glue::rjs_lock(g);
+            crate::web::pump(g, crate::web::PUMP_TIMERS, core::ptr::null_mut());
+            crate::glue::rjs_unlock(g);
+            crate::agent::destroy(g, Some(&handle)).unwrap();
+        }
+    }
 }
 
 /// Records what a watched body showed.

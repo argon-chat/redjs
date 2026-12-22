@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::super::body::{bytes_value, failure, package, park, Kind};
-use super::super::http::stream::{Handle, Taken, BUFFER};
+use super::super::body::{bytes_value, expect_more, failure, package, park, Kind};
+use super::super::http::stream::{too_long, Handle, Taken, BUFFER, WHOLE};
 use super::super::isolate::{Charge, OVER_BUDGET};
 use super::binding::*;
 use super::{readable, ReadableState};
@@ -27,8 +27,9 @@ fn origin_class() -> crate::capi::JSClassRef {
         as crate::capi::JSClassRef
 }
 
-unsafe fn origin<'a>(cx: Env, t: u64) -> &'a mut Origin {
-    host_data(cx.g, origin_class(), cx.field(t, "origin")).unwrap()
+/// `None` in a context that is being ended.
+unsafe fn origin<'a>(cx: Env, t: u64) -> Option<&'a mut Origin> {
+    host_data(cx.g, origin_class(), cx.field(t, "origin"))
 }
 
 unsafe fn create(cx: Env, from: Origin, signal: u64) -> Result<(u64, u64), u64> {
@@ -79,7 +80,10 @@ pub(in crate::webapi) unsafe fn error(cx: Env, t: u64, reason: u64) {
 /// Hands the stream its next chunk or its end. False when there is neither yet, and `t` is resumed.
 unsafe fn advance(cx: Env, t: u64) -> Result<bool, u64> {
     let s = cx.field(t, "stream");
-    let (bytes, last) = match origin(cx, t) {
+    let Some(from) = origin(cx, t) else {
+        return Ok(false);
+    };
+    let (bytes, last) = match from {
         Origin::Network(body) => {
             let taken = body.take(|| {
                 let resume = park(cx, t, |cx, t, ()| resume(cx, t));
@@ -89,11 +93,14 @@ unsafe fn advance(cx: Env, t: u64) -> Result<bool, u64> {
                 Taken::Data(bytes, last) => (bytes, last),
                 Taken::End => (Vec::new(), true),
                 Taken::Failed(e) => {
-                    *origin(cx, t) = Origin::Done;
+                    *from = Origin::Done;
                     let signal = cx.field(t, "signal");
                     return Err(failure(cx, &e, signal, "The response body broke off"));
                 }
-                Taken::Pending => return Ok(false),
+                Taken::Pending => {
+                    expect_more(cx.g, body.last_taken());
+                    return Ok(false);
+                }
             }
         }
         Origin::Memory(bytes, at, _) => {
@@ -105,7 +112,7 @@ unsafe fn advance(cx: Env, t: u64) -> Result<bool, u64> {
         Origin::Done => (Vec::new(), true),
     };
     if last {
-        *origin(cx, t) = Origin::Done;
+        *from = Origin::Done;
     }
     if !bytes.is_empty() {
         readable::enqueue(cx, s, bytes_value(cx.g, bytes, true)?)?;
@@ -140,8 +147,8 @@ unsafe fn resume(cx: Env, t: u64) {
 }
 
 stream_fn!(cancel(cx, cf) throws {
-    let from = std::mem::replace(origin(cx, cx.capture(cf)), Origin::Done);
-    if let Origin::Network(body) = from {
+    let from = origin(cx, cx.capture(cf)).map(|o| std::mem::replace(o, Origin::Done));
+    if let Some(Origin::Network(body)) = from {
         body.cancel();
     }
     Ok(UNDEF)
@@ -218,7 +225,9 @@ stream_fn!(took(cx, cf) throws {
     let result = cf_arg(cf, 0);
     let promise = cx.field(state, "promise");
     let c = cx.field(state, "collected");
-    let c: &mut Collected = host_data(cx.g, collected_class(), c).unwrap();
+    let Some(c) = host_data::<Collected>(cx.g, collected_class(), c) else {
+        return Ok(UNDEF);
+    };
     if cx.field(result, "done") == TRUE {
         let (bytes, mime) = (std::mem::take(&mut c.bytes), std::mem::take(&mut c.mime));
         c.charge = None;
@@ -229,7 +238,9 @@ stream_fn!(took(cx, cf) throws {
     let refused = match bufferish(cx.g, chunk).filter(|_| is_u8(cx.g, chunk)) {
         None => Some(cx.type_error("A body stream may only hold Uint8Array chunks")),
         Some(held) => {
-            if c.charge.as_ref().is_some_and(|c| !c.grow(held.len())) {
+            if c.bytes.len() + held.len() > WHOLE {
+                Some(cx.type_error(&too_long()))
+            } else if c.charge.as_ref().is_some_and(|c| !c.grow(held.len())) {
                 Some(domexception::create(cx.g, "QuotaExceededError", OVER_BUDGET))
             } else {
                 c.bytes.extend_from_slice(&held);

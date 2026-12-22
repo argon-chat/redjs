@@ -59,9 +59,15 @@
 //!
 //! A response nobody reads keeps its connection or h2 stream, with at most
 //! [`stream::BUFFER`] bytes in memory. An HTTP/1.1 connection stuck that way
-//! for [`PARK_AFTER`] stops counting against [`MAX_PER_HOST`], so it does not
-//! hold up other requests. h2 streams are flow-controlled one by one; the
-//! connection's own window is [`H2_WINDOW`], which unread streams cannot fill.
+//! for 250 ms stops counting against [`MAX_PER_HOST`], so it does not
+//! hold up other requests, for up to [`MAX_PARKED`] of them. h2 streams are
+//! flow-controlled one by one; the connection's own window is [`H2_WINDOW`],
+//! which unread streams cannot fill, but each counts against the server's limit.
+//!
+//! Most of them belong to responses script has dropped, so a request that waits
+//! while there are any has their contexts collect garbage
+//! ([`collect_unread_of`]). When script keeps them all, the request fails after
+//! `connect_timeout`: nothing else would end its wait.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -81,6 +87,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
+use super::super::body::{collect_unread, collect_unread_of, unread_of};
 use super::conditions::{self, Way};
 use super::stream::{self, Sink};
 use super::{
@@ -91,6 +98,8 @@ use super::{
 
 /// HTTP/1.1 connections per origin — Chromium's and Firefox's default.
 pub const MAX_PER_HOST: usize = 6;
+/// HTTP/1.1 connections per origin beyond [`MAX_PER_HOST`] that wait for script to read.
+const MAX_PARKED: usize = 64;
 /// An idle HTTP/1.1 connection is closed after this. Servers commonly keep
 /// one for 60–120 s; hyper notices a server's earlier close by itself.
 pub const H1_IDLE: Duration = Duration::from_secs(90);
@@ -243,6 +252,14 @@ struct Key {
 }
 
 impl Key {
+    /// For a response body to say where it comes from.
+    fn name(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+
     fn of(
         u: &url::Url,
         address: super::AddressPolicy,
@@ -303,6 +320,8 @@ struct H2Entry {
     tx: http2::SendRequest<ReqBody>,
     /// Streams in flight.
     active: Arc<AtomicUsize>,
+    /// How many the server allows.
+    limit: Arc<AtomicUsize>,
     /// Requests ever started on it (`> 0` = the next one is a reuse).
     started: u64,
     last_used: Instant,
@@ -321,6 +340,8 @@ struct Origin {
     idle: Vec<IdleH1>,
     /// HTTP/1.1 connections open or being dialled (idle ones included).
     h1_open: usize,
+    /// Those of [`H1Lease::parked`], which are not in `h1_open`.
+    parked: usize,
     /// A dial whose protocol is not known yet is in flight; others wait.
     probing: bool,
     /// What the last connection to this origin negotiated.
@@ -334,6 +355,7 @@ impl Default for Origin {
             h2: None,
             idle: Vec::new(),
             h1_open: 0,
+            parked: 0,
             probing: false,
             learned: None,
             notify: Arc::new(Notify::new()),
@@ -384,16 +406,22 @@ struct H1Lease {
 
 impl H1Lease {
     fn park(&mut self, parked: bool) {
-        if std::mem::replace(&mut self.parked, parked) == parked {
+        if self.parked == parked {
             return;
         }
         if let Some(o) = lock().get_mut(&self.key) {
             if parked {
+                if o.parked >= MAX_PARKED {
+                    return;
+                }
+                o.parked += 1;
                 o.h1_open = o.h1_open.saturating_sub(1);
             } else {
+                o.parked = o.parked.saturating_sub(1);
                 o.h1_open += 1;
             }
         }
+        self.parked = parked;
         if parked {
             wake(&self.key);
         }
@@ -407,10 +435,13 @@ impl Drop for H1Lease {
         }
         self.task.abort();
         drop(self.tx.take());
-        if !self.parked {
-            if let Some(o) = lock().get_mut(&self.key) {
-                o.h1_open = o.h1_open.saturating_sub(1);
-            }
+        if let Some(o) = lock().get_mut(&self.key) {
+            let count = if self.parked {
+                &mut o.parked
+            } else {
+                &mut o.h1_open
+            };
+            *count = count.saturating_sub(1);
         }
         wake(&self.key);
     }
@@ -434,6 +465,7 @@ impl Drop for H2Lease {
                 }
             }
         }
+        wake(&self.key);
     }
 }
 
@@ -453,6 +485,12 @@ impl Lease {
         match self {
             Lease::H1(_) => Proto::H1,
             Lease::H2(_) => Proto::H2,
+        }
+    }
+    fn key(&self) -> &Key {
+        match self {
+            Lease::H1(l) => &l.key,
+            Lease::H2(l) => &l.key,
         }
     }
     fn addr(&self) -> SocketAddr {
@@ -488,8 +526,20 @@ impl Drop for Reservation {
 
 enum Step {
     Got(Lease, bool),
+    /// The server allows no more streams. The request can wait in the connection for one to end,
+    /// unless unread responses hold them.
+    Full(Waiter),
     Dial(Reservation),
-    Wait(Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Wait(Waiter),
+}
+
+type Waiter = Pin<Box<tokio::sync::futures::OwnedNotified>>;
+
+/// Registered while the pool is locked, so that a release right after is not missed.
+fn waiter(o: &Origin) -> Waiter {
+    let mut n = Box::pin(Arc::clone(&o.notify).notified_owned());
+    n.as_mut().enable();
+    n
 }
 
 /// A connection for `key`: the h2 one, an idle HTTP/1.1 one, or a new one.
@@ -501,6 +551,9 @@ async fn checkout(
     connect_timeout: Duration,
     avoid: Option<u64>,
 ) -> Result<(Lease, bool), HttpError> {
+    let since = Instant::now();
+    let mut look = Duration::from_millis(20);
+    let mut queue = false;
     loop {
         let step = {
             let mut p = lock();
@@ -509,8 +562,10 @@ async fn checkout(
             if o.h2.as_ref().is_some_and(|h| h.tx.is_closed()) {
                 o.h2 = None;
             }
-            if let Some(h) = o.h2.as_mut() {
-                if Some(h.id) != avoid {
+            if let Some(h) = o.h2.as_mut().filter(|h| Some(h.id) != avoid) {
+                if !queue && h.active.load(Ordering::SeqCst) >= h.limit.load(Ordering::Relaxed) {
+                    step = Some(Step::Full(waiter(o)));
+                } else {
                     let reused = h.started > 0;
                     h.started += 1;
                     h.active.fetch_add(1, Ordering::SeqCst);
@@ -559,30 +614,49 @@ async fn checkout(
                             armed: true,
                         })
                     } else {
-                        // Registered while the lock is held: a release that
-                        // happens right after it is not missed.
-                        let mut n = Box::pin(Arc::clone(&o.notify).notified_owned());
-                        n.as_mut().enable();
-                        Step::Wait(n)
+                        Step::Wait(waiter(o))
                     }
                 }
             }
         };
-        match step {
+        let n = match step {
             Step::Got(lease, reused) => return Ok((lease, reused)),
             Step::Dial(reservation) => {
                 return dial_into_pool(key, reservation, cancel, connect_timeout).await
             }
-            Step::Wait(n) => {
-                tokio::select! {
-                    _ = n => {}
-                    _ = cancel.aborted() => return Err(aborted()),
-                    // Belt and braces: re-examine the pool now and then.
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            Step::Full(n) => {
+                queue = unread_of(key.name()) == 0;
+                if queue {
+                    continue;
+                }
+                n
+            }
+            Step::Wait(n) => n,
+        };
+        tokio::select! {
+            _ = n => {}
+            _ = cancel.aborted() => return Err(aborted()),
+            _ = tokio::time::sleep(look) => {
+                look = (2 * look).min(Duration::from_secs(1));
+                collect_unread_of(key.name());
+                if since.elapsed() >= connect_timeout && all_unread(key) {
+                    return Err(HttpError::refused(format!(
+                        "every connection to {} waits for a response body to be read; read or cancel the responses you keep",
+                        key.host
+                    )));
                 }
             }
         }
     }
+}
+
+/// Whether only script can free a connection of `key`, by reading.
+fn all_unread(key: &Key) -> bool {
+    let held = lock().get(key).map_or(0, |o| match &o.h2 {
+        Some(h) => h.active.load(Ordering::SeqCst),
+        None => o.h1_open + o.parked,
+    });
+    held > 0 && unread_of(key.name()) >= held
 }
 
 async fn dial_into_pool(
@@ -600,7 +674,12 @@ async fn dial_into_pool(
     }
     let notify = Arc::clone(&o.notify);
     let lease = match dialed {
-        Dialed::H2 { id, tx, addr } => {
+        Dialed::H2 {
+            id,
+            tx,
+            addr,
+            limit,
+        } => {
             o.h1_open = o.h1_open.saturating_sub(1);
             o.learned = Some(Proto::H2);
             let active = Arc::new(AtomicUsize::new(1));
@@ -611,6 +690,7 @@ async fn dial_into_pool(
                 addr,
                 tx: tx.clone(),
                 active: Arc::clone(&active),
+                limit,
                 started: 1,
                 last_used: Instant::now(),
             });
@@ -721,6 +801,7 @@ async fn reaper() {
                 }
                 !key.trust.pinned()
                     || o.h1_open != 0
+                    || o.parked != 0
                     || o.h2.is_some()
                     || o.probing
                     || Arc::strong_count(&o.notify) > 1
@@ -739,6 +820,69 @@ async fn reaper() {
 trait Io: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {}
 
+/// A loopback connection. On Windows its receive window, once full, stays shut for a timer tick (about
+/// 15 ms) after the reader caught up, and a window of the default size fills whenever this side does
+/// anything else. A connection that has carried a large body gets one that seldom does; the others,
+/// which responses nobody reads may hold, keep the default.
+#[cfg(windows)]
+struct Loopback {
+    tcp: tokio::net::TcpStream,
+    /// Bytes to read before the window grows.
+    left: usize,
+}
+
+#[cfg(windows)]
+impl Loopback {
+    const AFTER: usize = 4 << 20;
+    const WINDOW: usize = 8 << 20;
+}
+
+#[cfg(windows)]
+impl AsyncRead for Loopback {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.tcp).poll_read(cx, buf);
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(buf.filled().len() - before);
+            if self.left == 0 {
+                let _ = socket2::SockRef::from(&self.tcp).set_recv_buffer_size(Self::WINDOW);
+            }
+        }
+        r
+    }
+}
+
+#[cfg(windows)]
+impl AsyncWrite for Loopback {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
 enum Dialed {
     H1 {
         id: u64,
@@ -750,6 +894,7 @@ enum Dialed {
         id: u64,
         tx: http2::SendRequest<ReqBody>,
         addr: SocketAddr,
+        limit: Arc<AtomicUsize>,
     },
 }
 
@@ -821,14 +966,25 @@ async fn dial_steps(
         };
         (Box::new(tls), proto)
     } else {
-        (Box::new(tcp), if key.h2c() { Proto::H2 } else { Proto::H1 })
+        #[cfg(windows)]
+        let io: Box<dyn Io> = if addr.ip().is_loopback() {
+            Box::new(Loopback {
+                tcp,
+                left: Loopback::AFTER,
+            })
+        } else {
+            Box::new(tcp)
+        };
+        #[cfg(not(windows))]
+        let io: Box<dyn Io> = Box::new(tcp);
+        (io, if key.h2c() { Proto::H2 } else { Proto::H1 })
     };
 
     stage.store(3, Ordering::SeqCst);
     let id = next_connection_id();
     let dialed = match proto {
         Proto::H2 => {
-            let (tx, conn) = http2::Builder::new(TokioExecutor::new())
+            let (tx, mut conn) = http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .keep_alive_interval(PING_INTERVAL)
                 .keep_alive_timeout(PING_TIMEOUT)
@@ -841,8 +997,15 @@ async fn dial_steps(
                 .await
                 .map_err(|e| network(format!("HTTP/2 handshake with {} failed: {e}", key.host)))?;
             let k = key.clone();
+            let limit = Arc::new(AtomicUsize::new(conn.current_max_send_streams()));
+            let allowed = Arc::clone(&limit);
             tokio::spawn(async move {
-                let r = conn.await;
+                let r = std::future::poll_fn(|cx| {
+                    let r = Pin::new(&mut conn).poll(cx);
+                    allowed.store(conn.current_max_send_streams(), Ordering::Relaxed);
+                    r
+                })
+                .await;
                 net_log!(
                     "h2 #{id} {}:{} closed{}",
                     k.host,
@@ -852,7 +1015,12 @@ async fn dial_steps(
                 forget_h2(&k, id);
             });
             H2_OPENED.fetch_add(1, Ordering::SeqCst);
-            Dialed::H2 { id, tx, addr }
+            Dialed::H2 {
+                id,
+                tx,
+                addr,
+                limit,
+            }
         }
         Proto::H1 => {
             let (tx, conn) = http1::Builder::new()
@@ -1271,6 +1439,9 @@ async fn run(
             Received::Whole(b) => (Some(b), false),
             Received::Streamed(b) => (b, true),
         };
+        if !streamed {
+            cache::answered(ctx.as_ref(), a.status, &a.headers);
+        }
         match cache::settle(
             ctx,
             validating,
@@ -1380,7 +1551,7 @@ async fn from_cache(
             head.connection_id = id;
             head.remote_addr = Some(addr);
         }
-        sink.begin(head.clone(), Some(body.len() as u64), None)?;
+        sink.begin(head.clone(), Some(body.len() as u64), None);
         sink.settle(outcome);
         deliver(sink, &body, None, cancel).await?;
         sink.complete()?;
@@ -1767,6 +1938,7 @@ async fn attempt(
     let streaming = streaming.filter(|s| s.takes(status, &headers));
     if let Some(s) = streaming {
         (s.on_final)(&headers);
+        let _ = s.sink.body().origin.set(lease.key().name());
         let head = Response {
             status,
             status_text: reason.clone(),
@@ -1781,7 +1953,7 @@ async fn attempt(
             cache: Default::default(),
         };
         let sent = async {
-            s.begin(head, declared)?;
+            s.begin(head, declared);
             pass_on(
                 resp.into_body(),
                 s.sink,
@@ -1919,11 +2091,9 @@ async fn attempt(
     Ok((status, reason, headers, Received::Whole(body)))
 }
 
-/// How long a full buffer holds one of the origin's [`MAX_PER_HOST`] connections. Past it, responses
-/// an app keeps but does not read must not keep its other requests waiting.
-const PARK_AFTER: Duration = Duration::from_secs(1);
-
-/// Moves `raw` into the sink as fast as its reader takes it.
+/// Moves `raw` into the sink as fast as its reader takes it. A full buffer holds one of the origin's
+/// [`MAX_PER_HOST`] connections only until the first [`stream::Look`]: responses an app keeps but does
+/// not read must not keep its other requests waiting.
 async fn deliver(
     sink: &mut Sink,
     raw: &[u8],
@@ -1931,6 +2101,7 @@ async fn deliver(
     cancel: &Cancel,
 ) -> Result<(), HttpError> {
     let mut input = raw;
+    let mut look = stream::Look::new();
     loop {
         match sink.step(&mut input)? {
             stream::Step::Idle => return Ok(()),
@@ -1939,14 +2110,14 @@ async fn deliver(
             stream::Step::Full => {
                 sink.announce();
                 let body = sink.body();
-                let mut parked = false;
                 loop {
                     tokio::select! {
                         _ = body.changed() => break,
                         _ = cancel.aborted() => return Err(aborted()),
                         e = conditions::cut() => return Err(e),
-                        _ = tokio::time::sleep(PARK_AFTER), if !parked => {
-                            parked = true;
+                        _ = tokio::time::sleep_until(look.at()) => {
+                            look.due();
+                            collect_unread(&body);
                             if let Some(Lease::H1(l)) = lease.as_deref_mut() {
                                 l.park(true);
                             }

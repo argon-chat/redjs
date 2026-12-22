@@ -627,6 +627,38 @@ fn unread_h2_streams_leave_the_connection_to_the_others_and_are_reset_when_dropp
 }
 
 #[test]
+fn unread_h2_streams_at_the_servers_limit_are_collected_or_named() {
+    use crate::webapi::fetch::jsc_tests::{fetch_ctx, run};
+    let (port, _st) = h2c(H2Mode::FourStreams);
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let c = fetch_ctx();
+    let dropped = format!(
+        "let ok = 0; for (let i = 0; i < 30; i++) ok += (await fetch('{}')).ok; return ok;",
+        url("/huge")
+    );
+    assert_eq!(run(&c, &dropped), "30");
+
+    let (port, _st) = h2c(H2Mode::FourStreams);
+    let url = |path: &str| format!("http://127.0.0.1:{port}{path}");
+    let mut kept: Vec<_> = (0..4)
+        .map(|_| {
+            let (head, body) = stream(get(&url("/huge")));
+            assert_eq!(head.recv_timeout(SECS).unwrap().unwrap().status, 200);
+            crate::webapi::body::track(c.raw(), &body);
+            body
+        })
+        .collect();
+    let small = || {
+        let mut r = get(&url("/n/7"));
+        r.connect_timeout = Duration::from_millis(500);
+        stream(r).0.recv_timeout(SECS).unwrap()
+    };
+    assert!(small().is_err());
+    kept.pop();
+    assert_eq!(small().unwrap().status, 200);
+}
+
+#[test]
 fn slow_responses_over_keep_alive_arrive_byte_exact() {
     // A short version of stress_tests' 500-request run, always on.
     let servers: Vec<_> = (0..2)
@@ -670,6 +702,8 @@ enum H2Mode {
     GoAwayAfterFirst,
     /// Connection 0 drops the TCP connection after accepting a stream.
     DropMidStream,
+    /// Allows four streams at a time.
+    FourStreams,
 }
 
 /// An h2 server on its own runtime thread. Paths: `/n/<k>` answers "n<k>";
@@ -723,7 +757,11 @@ fn h2_server(tls: Option<&[&str]>, mode: H2Mode) -> (u16, Arc<H2Stats>) {
 }
 
 async fn serve_h2(io: Box<dyn Io>, st: Arc<H2Stats>, conn_index: usize, mode: H2Mode) {
-    let Ok(mut conn) = h2::server::handshake(io).await else {
+    let mut builder = h2::server::Builder::new();
+    if mode == H2Mode::FourStreams {
+        builder.max_concurrent_streams(4);
+    }
+    let Ok(mut conn) = builder.handshake(io).await else {
         return;
     };
     let mut first = true;

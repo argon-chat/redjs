@@ -22,6 +22,9 @@ enum Coding {
         trailer: Vec<u8>,
     },
     Deflate(Deflate),
+    /// One this client does not advertise, and why it is refused. An answer without a body may name
+    /// it all the same.
+    Refused(String),
 }
 
 enum Deflate {
@@ -72,8 +75,7 @@ impl Inflate {
 }
 
 impl Decoder {
-    /// Refuses a coding this client does not advertise, by name.
-    pub(crate) fn new(encoding: Option<&str>) -> Result<Self, HttpError> {
+    pub(crate) fn new(encoding: Option<&str>) -> Self {
         let encoding = encoding.unwrap_or_default().trim().to_ascii_lowercase();
         let coding = match encoding.as_str() {
             "" | "identity" => Coding::Identity,
@@ -84,21 +86,15 @@ impl Decoder {
                 trailer: Vec::new(),
             },
             "deflate" => Coding::Deflate(Deflate::Unknown(Vec::new())),
-            list if list.contains(',') => {
-                return Err(HttpError::refused(format!(
-                    "stacked Content-Encoding is not supported: {list:?}"
-                )))
-            }
-            other => {
-                return Err(HttpError::refused(format!(
-                    "unsupported Content-Encoding: {other:?}"
-                )))
-            }
+            list if list.contains(',') => Coding::Refused(format!(
+                "stacked Content-Encoding is not supported: {list:?}"
+            )),
+            other => Coding::Refused(format!("unsupported Content-Encoding: {other:?}")),
         };
-        Ok(Self {
+        Self {
             coding,
             started: false,
-        })
+        }
     }
 
     pub(crate) fn is_identity(&self) -> bool {
@@ -108,6 +104,13 @@ impl Decoder {
     /// Appends decoded bytes to the empty `out`, at most [`STEP`] of them. True when another call
     /// may give more, input left or not.
     pub(crate) fn step(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> Result<bool, HttpError> {
+        if let Coding::Refused(why) = &self.coding {
+            return if input.is_empty() {
+                Ok(false)
+            } else {
+                Err(HttpError::refused(why.clone()))
+            };
+        }
         self.started |= !input.is_empty();
         out.reserve(STEP);
         self.advance(input, out).map_err(failed)
@@ -170,6 +173,7 @@ impl Decoder {
                 }
                 Ok(more)
             }
+            Coding::Refused(why) => Err(why.clone()),
         }
     }
 
@@ -179,7 +183,7 @@ impl Decoder {
             return Ok(());
         }
         let whole = match &self.coding {
-            Coding::Identity => true,
+            Coding::Identity | Coding::Refused(_) => true,
             Coding::Gzip {
                 inflate,
                 crc,
@@ -228,7 +232,7 @@ mod tests {
     use std::io::Write;
 
     fn decode(coding: &str, wire: &[u8], piece: usize) -> Result<Vec<u8>, HttpError> {
-        let mut decoder = Decoder::new(Some(coding))?;
+        let mut decoder = Decoder::new(Some(coding));
         let (mut all, mut out) = (Vec::new(), Vec::new());
         for mut input in wire.chunks(piece.max(1)) {
             loop {
@@ -292,7 +296,8 @@ mod tests {
         assert!(decode("gzip", &damaged, 4096).is_err());
         assert!(decode("deflate", &[0x78], 1).is_err());
         assert!(decode("gzip", b"", 1).unwrap().is_empty());
-        assert!(Decoder::new(Some("br")).is_err());
+        assert!(decode("br", b"", 1).unwrap().is_empty());
+        assert!(decode("br", b"x", 1).is_err());
     }
 
     #[test]
@@ -300,8 +305,7 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         e.write_all(b"data: 1\n\n").unwrap();
         e.flush().unwrap();
-        let (mut decoder, mut all, mut out) =
-            (Decoder::new(Some("gzip")).unwrap(), Vec::new(), Vec::new());
+        let (mut decoder, mut all, mut out) = (Decoder::new(Some("gzip")), Vec::new(), Vec::new());
         let mut input = &e.get_ref()[..];
         while decoder.step(&mut input, &mut out).unwrap() {
             all.append(&mut out);
