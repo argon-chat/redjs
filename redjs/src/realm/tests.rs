@@ -752,3 +752,112 @@ fn an_unprotect_after_close_is_ignored() {
     c.unprotect(v);
     host_runs(&host);
 }
+
+#[cfg(feature = "debugger")]
+mod debugged {
+    use super::*;
+    use crate::debugger::*;
+
+    struct Stops {
+        contexts: Rc<RefCell<Vec<usize>>>,
+        on_pause: Box<dyn Fn(&Pause)>,
+    }
+
+    impl Handler for Stops {
+        fn paused(&self, pause: &Pause) -> Resume {
+            self.contexts.borrow_mut().push(pause.context());
+            (self.on_pause)(pause);
+            Resume::Continue
+        }
+    }
+
+    fn attach(
+        host: &Context,
+        on_pause: impl Fn(&Pause) + 'static,
+    ) -> (Debugger, Rc<RefCell<Vec<usize>>>) {
+        let contexts = Rc::new(RefCell::new(Vec::new()));
+        let handler = Stops {
+            contexts: contexts.clone(),
+            on_pause: Box::new(on_pause),
+        };
+        let debugger = Debugger::attach(host, handler).unwrap();
+        let app = Breakpoint::new(Scripts::Url("app.js".into()), 0, 0);
+        debugger.set_breakpoint(app).unwrap();
+        (debugger, contexts)
+    }
+
+    fn run(c: &Context) -> Option<f64> {
+        let value = c.eval_named("Math.abs(-6) * 7", "app.js").ok()?;
+        value.as_number()
+    }
+
+    #[test]
+    fn a_debugger_serves_the_contexts_it_was_given() {
+        let host = host();
+        let (debugger, stops) = attach(&host, |_| {});
+        let added = guest(&host, None);
+        let other = guest(&host, None);
+        added
+            .context
+            .turn(|c| debugger.add_context(c).unwrap())
+            .unwrap();
+        assert_eq!(run(&host), Some(42.0));
+        assert_eq!(added.context.turn(run).flatten(), Some(42.0));
+        assert_eq!(other.context.turn(run).flatten(), Some(42.0));
+        let both = [host.raw() as usize, added.context.raw() as usize];
+        assert_eq!(*stops.borrow(), both);
+
+        added
+            .context
+            .turn(|c| debugger.remove_context(c).unwrap())
+            .unwrap();
+        added.context.turn(run).unwrap();
+        assert_eq!(stops.borrow().len(), 2);
+
+        let foreign = Context::new();
+        assert_eq!(debugger.add_context(&foreign), Err(Error::OtherVm));
+    }
+
+    #[test]
+    fn a_closed_context_leaves_the_debugger_to_the_others() {
+        let host = host();
+        let (debugger, stops) = attach(&host, |_| {});
+        let realm = guest(&host, None);
+        realm
+            .context
+            .turn(|c| debugger.add_context(c).unwrap())
+            .unwrap();
+        drop(realm);
+        host.gc();
+        assert_eq!(run(&host), Some(42.0));
+        assert_eq!(stops.borrow().len(), 1);
+        assert!(debugger.is_attached());
+    }
+
+    #[test]
+    fn a_pause_does_not_use_up_the_time_of_its_task() {
+        let host = host();
+        let realm = guest(&host, Some(200));
+        let (debugger, stops) = attach(&host, |pause| {
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!pause.is_ending());
+            let frame = pause.frames(0, 1).unwrap().list[0].id;
+            let sum = pause.evaluate(frame, "40 + 2").unwrap();
+            assert_eq!(sum.value.text, "42");
+        });
+        realm
+            .context
+            .turn(|c| debugger.add_context(c).unwrap())
+            .unwrap();
+        assert_eq!(realm.context.turn(run).flatten(), Some(42.0));
+        assert_eq!((stops.borrow().len(), realm.timed_out.get()), (1, 0));
+
+        let endless = "Math.abs(1); for (;;) {}";
+        let ended = realm
+            .context
+            .turn(|c| c.eval_named(endless, "app.js").is_err());
+        assert!(ended.is_none());
+        assert_eq!((stops.borrow().len(), realm.timed_out.get()), (2, 1));
+        host_runs(&host);
+    }
+}

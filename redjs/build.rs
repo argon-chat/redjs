@@ -104,6 +104,7 @@ const WINDOWS_SYSTEM_LIBS: &[&str] = &[
 const ENGINE_IMPORTERS: &[&str] = &[
     "aot.rs",
     "capi.rs",
+    "debugger.rs",
     "glue.rs",
     "icu.rs",
     "profiling.rs",
@@ -230,6 +231,24 @@ fn main() {
             // the archive was not built with (and does not ship headers for).
             // On Linux no platform is picked either way.
             .define("BUILDING_JSCONLY__", None);
+    }
+
+    if env::var_os("CARGO_FEATURE_DEBUGGER").is_some() {
+        assert_eq!(
+            pin(&pins, "debugger.webkit"),
+            pin(&pins, "webkit.version"),
+            "\n\nthe debugger feature was written for another JavaScriptCore than pins.txt names (webkit.version).\n\
+             Copy DebuggerScope.h and DebuggerLocation.h (Source/JavaScriptCore/debugger) of that commit to\n\
+             cpp/debugger/JavaScriptCore, check cpp/debugger.cpp against its Debugger.h and Debugger.cpp, whose\n\
+             private members it uses, run `cargo test --features debugger --test debugger`, then set debugger.webkit.\n"
+        );
+        glue.file("cpp/debugger.cpp")
+            .include("cpp/debugger")
+            .include("cpp/debugger/JavaScriptCore")
+            .define("REDJS_DEBUGGER", "1");
+        for path in ["cpp/debugger.cpp", "cpp/debugger.h", "cpp/debugger"] {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
 
     // An AOT-enabled prebuilt leaves its generated builtin table to the
