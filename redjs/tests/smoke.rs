@@ -45,6 +45,8 @@ fn conformance() {
     host_objects(&ctx);
     sec("gc_and_stats");
     gc_and_stats(&ctx);
+    sec("heap_snapshot");
+    heap_snapshot(&ctx);
     sec("host_function_throw");
     host_function_throw(&ctx);
     sec("engine_surface");
@@ -1509,6 +1511,82 @@ fn make_dead_host_objects(ctx: &Context, cls: *mut c_void) {
         unsafe { ffi::redjs_hostobject_create(ctx.raw(), cls, 25 as *mut c_void, 0, &mut tmp) };
         std::hint::black_box(&mut tmp);
     }
+}
+
+/// Objects keep their node id between snapshots, new ones appear and dead ones leave.
+fn heap_snapshot(ctx: &Context) {
+    let ids = |text: &str| -> Vec<u32> {
+        let start = text.find("\"nodes\":[").unwrap() + 9;
+        let end = start + text[start..].find(']').unwrap();
+        let numbers = text[start..end].split(',').map(|n| n.parse().unwrap());
+        numbers.step_by(4).collect()
+    };
+    let targets = |text: &str| -> Vec<u32> {
+        let start = text.find("\"edges\":[").unwrap() + 9;
+        let end = start + text[start..].find(']').unwrap();
+        let numbers = text[start..end].split(',').map(|n| n.parse().unwrap());
+        numbers.skip(1).step_by(4).collect()
+    };
+    let marked = |s: &redjs::heap_snapshot::HeapSnapshot| -> Vec<(u32, f64, String)> {
+        let mut all: Vec<_> = s
+            .marks()
+            .map(|m| (m.node, m.value, m.label.to_owned()))
+            .collect();
+        all.sort_by(|a, b| a.1.total_cmp(&b.1));
+        all
+    };
+    ctx.eval(
+        "class SnapProbe { constructor() { this.größe = 'é中'; } }
+         globalThis.__snap = [
+           { __id: 7, tag: 'div' }, { __id: 8, tag: 'p' }, new SnapProbe(),
+           { get __id() { throw new Error('ran'); } }, { __id: 'text' }, { tag: 'loose' },
+         ]; 0",
+    )
+    .unwrap();
+    let first = ctx.heap_snapshot(Some(("__id", "tag"))).unwrap();
+    ctx.eval("__snap.shift(); __snap.push({ __id: 9 }); 0")
+        .unwrap();
+    clobber_stack();
+    let second = ctx.heap_snapshot(Some(("__id", "tag"))).unwrap();
+    ctx.eval(
+        "globalThis.__snap = [
+           new Map([['held by name', { __id: 1 }], [5, { __id: 2 }], [{ __id: 3 }, 0]]),
+           new Set([{ __id: 4 }]), function () {}.bind(null, { __id: 5 }, 1, 2, 3, 4),
+         ];
+         __snap[0].delete(5); __snap[0].set(6, { __id: 6 }); 0",
+    )
+    .unwrap();
+    clobber_stack();
+    let held = ctx.heap_snapshot(Some(("__id", "tag"))).unwrap();
+    let text = held.json();
+    let (found, targets) = (marked(&held), targets(&text));
+    let ids_of: Vec<f64> = found.iter().map(|m| m.1).collect();
+    assert_eq!(ids_of, [1., 3., 4., 5., 6.]);
+    for (node, id, _) in &found {
+        assert!(targets.contains(node), "nothing refers to object {id}");
+    }
+    assert!(text.contains("held by name"));
+    ctx.eval("delete globalThis.__snap; 0").unwrap();
+    ctx.clear_heap_snapshots();
+
+    // The heap has moved on; the snapshots are read on another thread.
+    std::thread::spawn(move || {
+        let (a, b) = (marked(&first), marked(&second));
+        assert_eq!((a[0].1, a[0].2.as_str()), (7.0, "div"));
+        assert_eq!((a[1].1, a[1].2.as_str()), (8.0, "p"));
+        assert_eq!(a.len(), 2);
+        assert_eq!(b[0], a[1]);
+        assert_eq!((b[1].1, b[1].2.as_str()), (9.0, ""));
+        assert_eq!(b.len(), 2);
+        let (text, later) = (first.json(), second.json());
+        assert!(text.contains("SnapProbe") && text.contains("größe"));
+        let (nodes, later) = (ids(&text), ids(&later));
+        assert!(nodes.contains(&a[0].0) && !later.contains(&a[0].0));
+        assert!(nodes.contains(&a[1].0) && later.contains(&a[1].0));
+        assert!(!nodes.contains(&b[1].0) && later.contains(&b[1].0));
+    })
+    .join()
+    .unwrap();
 }
 
 fn gc_and_stats(ctx: &Context) {
