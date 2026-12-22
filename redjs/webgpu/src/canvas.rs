@@ -237,11 +237,19 @@ fn clear(opaque: bool) -> Arc<PresentedFrame> {
     })
 }
 fn notify(s: &Surface, st: &State) {
-    s.changed.notify_all();
-    if st.enabled && s.key.is_some() {
-        CHANGED.store(true, Ordering::Release);
+    if publish(s, st) {
         redjs::web::wake(s.context);
     }
+}
+/// [`notify`] during the pump. The host looks for frames after it, and a wake would have a hidden
+/// window pump again at once instead of at its slow rate.
+fn publish(s: &Surface, st: &State) -> bool {
+    s.changed.notify_all();
+    let shown = st.enabled && s.key.is_some();
+    if shown {
+        CHANGED.store(true, Ordering::Release);
+    }
+    shown
 }
 fn discard(t: Option<Arc<texture::Texture>>) {
     if let Some(t) = t {
@@ -780,7 +788,7 @@ fn publish_finished(s: &Surface) {
     if let Some(frame) = newest {
         st.last = frame;
         st.generation = generation();
-        notify(s, &st);
+        publish(s, &st);
     }
 }
 /// Whether the GPU has as many frames of the canvas ahead of it as it may.
@@ -829,9 +837,8 @@ unsafe fn retry(g: *mut c_void, s: &Arc<Surface>) {
         }
     }
     let weak = Arc::downgrade(s);
-    redjs::web::schedule_for(
+    redjs::web::schedule_native(
         g,
-        s.context,
         RETRY_MS,
         Box::new(move |_| {
             if let Some(s) = weak.upgrade() {
@@ -921,7 +928,7 @@ fn capture(s: &Arc<Surface>) {
                             st.upcoming.clear();
                             st.last = frame;
                             st.generation = generation();
-                            notify(s, &st);
+                            publish(s, &st);
                         }
                     }
                     return;
