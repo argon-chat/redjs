@@ -3005,6 +3005,20 @@ extern "C" double rjs_gc_timers_due_s(void* g)
     return due;
 }
 
+// Starts a full collection off this thread once the heap has doubled since the last one, and by
+// `floor` bytes at least. The storage a Map or Set replaced points at the one after it: once one of
+// them is old, young collections keep everything the table held since. JSC lets a small heap grow to
+// 32 MB before it collects that, and its timer waits longer the less the last full collection freed.
+extern "C" void rjs_collect_grown(void* g, uint64_t floor)
+{
+    VM& vm = G(g)->vm();
+    size_t full = vm.heap.sizeAfterLastFullCollection();
+    if (vm.heap.sizeAfterLastCollection() < full + std::max<size_t>(full, floor))
+        return;
+    RjsLock lock(vm);
+    vm.heap.collectAsync(CollectionScope::Full);
+}
+
 // rjs_release_memory, after throwing away all compiled code (bytecode, JIT)
 // that is not running — what JSC's VM::shrinkFootprintWhenIdle does. Every
 // function compiles again from its source the next time it is called. A
