@@ -495,6 +495,14 @@ extern "C" {
     pub fn rjs_array_length(g: *mut c_void, v: u64, out: *mut u32) -> i32;
     /// Own enumerable string keys as a JS array of strings.
     pub fn rjs_own_keys(g: *mut c_void, obj: u64, out: *mut u64) -> i32;
+    /// The first `max` of [`rjs_own_keys`], and how many there are.
+    pub fn rjs_first_own_keys(
+        g: *mut c_void,
+        obj: u64,
+        max: u32,
+        total: *mut u32,
+        out: *mut u64,
+    ) -> i32;
     #[cfg(feature = "audio")]
     pub fn rjs_enumerable_keys(g: *mut c_void, obj: u64, out: *mut u64) -> i32;
     pub fn rjs_function_create(

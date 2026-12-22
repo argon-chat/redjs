@@ -2376,7 +2376,7 @@ extern "C" int32_t rjs_queue_microtask(void* g, uint64_t fn)
 
 // Own enumerable string-keyed property names of an object, as a JS array of
 // strings (the structured serializer / object walking).
-static int32_t enumerableKeys(void* g, uint64_t obj, bool inherited, uint64_t* out)
+static int32_t enumerableKeys(void* g, uint64_t obj, bool inherited, uint64_t* out, uint32_t max = UINT32_MAX, uint32_t* total = nullptr)
 {
     JSGlobalObject* go = G(g);
     VM& vm = go->vm();
@@ -2396,8 +2396,12 @@ static int32_t enumerableKeys(void* g, uint64_t obj, bool inherited, uint64_t* o
     JSArray* arr = constructEmptyArray(go, nullptr, 0);
     if (takeException(vm, out))
         return RJS_EXCEPTION;
+    if (total)
+        *total = names.size();
     unsigned i = 0;
     for (const auto& id : names) {
+        if (i == max)
+            break;
         arr->putDirectIndex(go, i++, jsString(vm, id.string()));
     }
     *out = JSValue::encode(JSValue(arr));
@@ -2407,6 +2411,12 @@ static int32_t enumerableKeys(void* g, uint64_t obj, bool inherited, uint64_t* o
 extern "C" int32_t rjs_own_keys(void* g, uint64_t obj, uint64_t* out)
 {
     return enumerableKeys(g, obj, false, out);
+}
+
+// The first `max` of rjs_own_keys and how many there are: no string is made for the others.
+extern "C" int32_t rjs_first_own_keys(void* g, uint64_t obj, uint32_t max, uint32_t* total, uint64_t* out)
+{
+    return enumerableKeys(g, obj, false, out, max, total);
 }
 
 extern "C" int32_t rjs_enumerable_keys(void* g, uint64_t obj, uint64_t* out)

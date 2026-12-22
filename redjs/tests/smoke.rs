@@ -49,6 +49,7 @@ fn conformance() {
     heap_snapshot(&ctx);
     sec("host_function_throw");
     proxy_target_runs_no_trap(&ctx);
+    first_own_keys(&ctx);
     host_function_throw(&ctx);
     sec("engine_surface");
     engine_surface(&ctx);
@@ -1957,6 +1958,17 @@ fn proxy_target_runs_no_trap(ctx: &Context) {
     for i in 1..4 {
         assert_eq!(target(i), redjs::api::Value::undefined().0);
     }
+}
+
+fn first_own_keys(ctx: &Context) {
+    let object = ctx.eval("({ b: 1, a: 2, 7: 3, c: 4 })").unwrap();
+    let (mut total, mut keys) = (0, 0);
+    let ok =
+        unsafe { redjs::glue::rjs_first_own_keys(ctx.raw(), object.0, 2, &mut total, &mut keys) };
+    let keys = redjs::api::Value(keys);
+    assert_eq!((ok, total, ctx.array_length(keys).unwrap()), (0, 4, 2));
+    let first = ctx.get_index(keys, 0).unwrap();
+    assert_eq!(ctx.to_rust_string(first).unwrap(), "7");
 }
 
 fn host_function_throw(ctx: &Context) {
