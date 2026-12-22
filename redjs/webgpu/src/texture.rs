@@ -25,21 +25,7 @@ pub(super) struct TextureView {
     pub _owner: Arc<Texture>,
 }
 
-pub(super) struct RenderPass {
-    pub raw: Option<wgpu::RenderPass<'static>>,
-    pub owner: Arc<Mutex<compute::Encoder>>,
-    pub client: Arc<Client>,
-}
-impl Drop for RenderPass {
-    fn drop(&mut self) {
-        if let Some(raw) = self.raw.take() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.client.checked(|| drop(raw))
-            }));
-            self.owner.lock().unwrap_or_else(|e| e.into_inner()).active = false;
-        }
-    }
-}
+pub(super) type RenderPass = deferred::Pass<wgpu::RenderPass<'static>>;
 
 macro_rules! enum_parser {
     ($vis:vis $name:ident, $ty:ty, $default:literal; $($key:literal => $value:expr),+ $(,)?) => {
@@ -1009,7 +995,7 @@ impl RenderSpec {
 unsafe fn create_pipeline(g: *mut c_void, cf: *mut c_void, mesh: bool) -> Result<u64, ()> {
     let (c, spec) = render_spec(g, cf, mesh)?;
     let label = spec.label.clone();
-    let pipeline = compute::made(g, &c, || spec.make(&c.context));
+    let pipeline = deferred::pipeline(g, &c, move |context| spec.make(context));
     Ok(wrap_labeled(
         g,
         Kind::RenderPipeline,
@@ -1029,7 +1015,12 @@ unsafe fn create_pipeline_async(g: *mut c_void, cf: *mut c_void, mesh: bool) -> 
         c,
         label,
         move |context| spec.make(context),
-        |raw| (Kind::RenderPipeline, Resource::RenderPipeline(raw)),
+        |raw| {
+            (
+                Kind::RenderPipeline,
+                Resource::RenderPipeline(deferred::Pipeline::ready(raw)),
+            )
+        },
     ))
 }
 #[redjs::host_fn]
@@ -1326,7 +1317,7 @@ unsafe fn render_layout(g: *mut c_void, cf: *mut c_void) -> u64 {
             unreachable!()
         };
         let index = uint(g, cf_arg(cf, 0), 0)?;
-        let layout = checked(g, &c, || p.get_bind_group_layout(index));
+        let layout = checked(g, &c, || p.get().get_bind_group_layout(index));
         Ok(wrap(
             g,
             Kind::BindGroupLayout,
@@ -1459,17 +1450,6 @@ unsafe fn begin_render_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
             dops = depth_ops(g, ds.v)?;
             sops = stencil_ops(g, ds.v)?;
         }
-        let color_refs = colors
-            .iter()
-            .map(|a| {
-                a.as_ref().map(|a| wgpu::RenderPassColorAttachment {
-                    view: &a.view.raw,
-                    depth_slice: a.depth_slice,
-                    resolve_target: a.resolve.as_ref().map(|v| &v.raw),
-                    ops: a.ops,
-                })
-            })
-            .collect::<Vec<_>>();
         let mut resources = Vec::new();
         for color in colors.iter().flatten() {
             resources.push(Resource::TextureView(color.view.clone()));
@@ -1484,10 +1464,22 @@ unsafe fn begin_render_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
             resources.push(Resource::QuerySet(set.clone()));
         }
         compute::retain_encoder(&owner, &resources);
-        let pass = compute::with_encoder(g, &c, &owner, |encoder| {
+        let name = label.clone();
+        let pass = RenderPass::begin(g, &c, owner, move |encoder| {
+            let color_refs = colors
+                .iter()
+                .map(|a| {
+                    a.as_ref().map(|a| wgpu::RenderPassColorAttachment {
+                        view: &a.view.raw,
+                        depth_slice: a.depth_slice,
+                        resolve_target: a.resolve.as_ref().map(|v| &v.raw),
+                        ops: a.ops,
+                    })
+                })
+                .collect::<Vec<_>>();
             encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(&label),
+                    label: Some(&name),
                     color_attachments: &color_refs,
                     depth_stencil_attachment: depth_view.as_ref().map(|view| {
                         wgpu::RenderPassDepthStencilAttachment {
@@ -1508,38 +1500,28 @@ unsafe fn begin_render_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
                 })
                 .forget_lifetime()
         })?;
-        owner.lock().unwrap().active = true;
         Ok(wrap_labeled(
             g,
             Kind::RenderPass,
-            Some(c.clone()),
-            Resource::RenderPass(Arc::new(Mutex::new(RenderPass {
-                raw: Some(pass),
-                owner,
-                client: c,
-            }))),
+            Some(c),
+            Resource::RenderPass(Arc::new(Mutex::new(pass))),
             &label,
         ))
     })
 }
-pub(super) unsafe fn with_pass<T>(
+pub(super) unsafe fn with_pass(
     g: *mut c_void,
     c: &Arc<Client>,
     pass: &Arc<Mutex<RenderPass>>,
-    f: impl FnOnce(&mut wgpu::RenderPass<'static>) -> T,
-) -> Result<T, ()> {
-    let mut pass = pass.lock().unwrap();
-    let Some(raw) = pass.raw.as_mut() else {
-        drop(pass);
-        invalid(g, "Render pass has ended")?;
-        unreachable!()
-    };
+    f: impl FnOnce(&mut wgpu::RenderPass<'static>) + Send + 'static,
+) -> Result<(), ()> {
     // wgpu-core records errors on an open render pass for CommandEncoder::finish.
-    // Its only immediate recording error is an ended pass, rejected above.
-    let result = f(raw);
-    drop(pass);
+    // Its only immediate recording error is an ended pass, which `record` refuses.
+    if !pass.lock().unwrap().record(f) {
+        return invalid(g, "Render pass has ended");
+    }
     route_errors(g, c.id, c.take_errors());
-    Ok(result)
+    Ok(())
 }
 pub(super) unsafe fn retain_pass(
     g: *mut c_void,
@@ -1548,7 +1530,7 @@ pub(super) unsafe fn retain_pass(
 ) -> Result<(), ()> {
     let owner = {
         let pass = pass.lock().unwrap();
-        if pass.raw.is_none() {
+        if pass.ended() {
             drop(pass);
             return invalid(g, "Render pass has ended");
         }
@@ -1577,7 +1559,10 @@ unsafe fn pass_pipeline(g: *mut c_void, cf: *mut c_void) -> u64 {
         let Resource::RenderPipeline(p) = h.resource else {
             unreachable!()
         };
-        with_pass(g, &c, &pass, |raw| raw.set_pipeline(&p))?;
+        if !p.is_ready() {
+            pass.lock().unwrap().defer();
+        }
+        with_pass(g, &c, &pass, move |raw| raw.set_pipeline(p.get()))?;
         Ok(UNDEF)
     })
 }
@@ -1602,7 +1587,7 @@ unsafe fn pass_bind_group(g: *mut c_void, cf: *mut c_void) -> u64 {
         if let Some(group) = &group {
             retain_pass(g, &pass, &[Resource::BindGroup(group.clone())])?;
         }
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.set_bind_group(index, group.as_ref().map(|b| &b.raw), &offsets)
         })?;
         Ok(UNDEF)
@@ -1640,12 +1625,12 @@ unsafe fn pass_vertex_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
             invalid(g, "Vertex slot exceeds logical device limit")?;
         }
         if cf_arg(cf, 1) == NULL {
-            with_pass(g, &c, &pass, |raw| raw.set_vertex_buffer(slot, None))?;
+            with_pass(g, &c, &pass, move |raw| raw.set_vertex_buffer(slot, None))?;
             return Ok(UNDEF);
         }
         let (b, range) = buffer_range(g, cf, &c, 1, 2, 3)?;
         retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.set_vertex_buffer(slot, b.raw.slice(range))
         })?;
         Ok(UNDEF)
@@ -1658,7 +1643,7 @@ unsafe fn pass_index_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
         let format = parse_index(g, cf_arg(cf, 1))?;
         let (b, range) = buffer_range(g, cf, &c, 0, 2, 3)?;
         retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.set_index_buffer(b.raw.slice(range), format)
         })?;
         Ok(UNDEF)
@@ -1685,7 +1670,7 @@ unsafe fn pass_draw(g: *mut c_void, cf: *mut c_void) -> u64 {
         let first_instance = uint(g, cf_arg(cf, 3), 0)?;
         let vertices = draw_range(g, first, count)?;
         let instances = draw_range(g, first_instance, instances)?;
-        with_pass(g, &c, &pass, |raw| raw.draw(vertices, instances))?;
+        with_pass(g, &c, &pass, move |raw| raw.draw(vertices, instances))?;
         Ok(UNDEF)
     })
 }
@@ -1700,7 +1685,7 @@ unsafe fn pass_draw_indexed(g: *mut c_void, cf: *mut c_void) -> u64 {
         let first_instance = uint(g, cf_arg(cf, 4), 0)?;
         let indices = draw_range(g, first, count)?;
         let instances = draw_range(g, first_instance, instances)?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.draw_indexed(indices, base, instances)
         })?;
         Ok(UNDEF)
@@ -1716,7 +1701,9 @@ unsafe fn pass_viewport(g: *mut c_void, cf: *mut c_void) -> u64 {
         let h = float(g, cf_arg(cf, 3), 0.)?;
         let min = float(g, cf_arg(cf, 4), 0.)?;
         let max = float(g, cf_arg(cf, 5), 1.)?;
-        with_pass(g, &c, &pass, |raw| raw.set_viewport(x, y, w, h, min, max))?;
+        with_pass(g, &c, &pass, move |raw| {
+            raw.set_viewport(x, y, w, h, min, max)
+        })?;
         Ok(UNDEF)
     })
 }
@@ -1728,7 +1715,7 @@ unsafe fn pass_scissor(g: *mut c_void, cf: *mut c_void) -> u64 {
         let y = uint(g, cf_arg(cf, 1), 0)?;
         let w = uint(g, cf_arg(cf, 2), 0)?;
         let h = uint(g, cf_arg(cf, 3), 0)?;
-        with_pass(g, &c, &pass, |raw| raw.set_scissor_rect(x, y, w, h))?;
+        with_pass(g, &c, &pass, move |raw| raw.set_scissor_rect(x, y, w, h))?;
         Ok(UNDEF)
     })
 }
@@ -1737,7 +1724,7 @@ unsafe fn pass_blend(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
         let color = color(g, cf_arg(cf, 0))?;
-        with_pass(g, &c, &pass, |raw| raw.set_blend_constant(color))?;
+        with_pass(g, &c, &pass, move |raw| raw.set_blend_constant(color))?;
         Ok(UNDEF)
     })
 }
@@ -1746,7 +1733,9 @@ unsafe fn pass_stencil(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
         let reference = uint(g, cf_arg(cf, 0), 0)?;
-        with_pass(g, &c, &pass, |raw| raw.set_stencil_reference(reference))?;
+        with_pass(g, &c, &pass, move |raw| {
+            raw.set_stencil_reference(reference)
+        })?;
         Ok(UNDEF)
     })
 }
@@ -1767,7 +1756,7 @@ unsafe fn pass_draw_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
         let (c, pass) = pass_this(g, cf)?;
         let (b, offset) = indirect_buffer(g, cf, &c)?;
         retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
-        with_pass(g, &c, &pass, |raw| raw.draw_indirect(&b.raw, offset))?;
+        with_pass(g, &c, &pass, move |raw| raw.draw_indirect(&b.raw, offset))?;
         Ok(UNDEF)
     })
 }
@@ -1777,7 +1766,7 @@ unsafe fn pass_draw_indexed_indirect(g: *mut c_void, cf: *mut c_void) -> u64 {
         let (c, pass) = pass_this(g, cf)?;
         let (b, offset) = indirect_buffer(g, cf, &c)?;
         retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.draw_indexed_indirect(&b.raw, offset)
         })?;
         Ok(UNDEF)
@@ -1818,7 +1807,7 @@ unsafe fn multi_draw_count(g: *mut c_void, cf: *mut c_void, indexed: bool) -> Re
         &pass,
         &[Resource::Buffer(b.clone()), Resource::Buffer(count.clone())],
     )?;
-    with_pass(g, &c, &pass, |raw| {
+    with_pass(g, &c, &pass, move |raw| {
         if indexed {
             raw.multi_draw_indexed_indirect_count(&b.raw, offset, &count.raw, count_offset, max)
         } else {
@@ -1855,7 +1844,7 @@ unsafe fn pass_draw_mesh_tasks(g: *mut c_void, cf: *mut c_void) -> u64 {
         let x = uint(g, cf_arg(cf, 0), 0)?;
         let y = uint(g, cf_arg(cf, 1), 1)?;
         let z = uint(g, cf_arg(cf, 2), 1)?;
-        with_pass(g, &c, &pass, |raw| raw.draw_mesh_tasks(x, y, z))?;
+        with_pass(g, &c, &pass, move |raw| raw.draw_mesh_tasks(x, y, z))?;
         Ok(UNDEF)
     })
 }
@@ -1865,7 +1854,7 @@ unsafe fn pass_draw_mesh_tasks_indirect(g: *mut c_void, cf: *mut c_void) -> u64 
         let (c, pass) = mesh_pass(g, cf)?;
         let (b, offset) = indirect_buffer(g, cf, &c)?;
         retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.draw_mesh_tasks_indirect(&b.raw, offset)
         })?;
         Ok(UNDEF)
@@ -1878,7 +1867,7 @@ unsafe fn pass_multi_draw_mesh_tasks_indirect(g: *mut c_void, cf: *mut c_void) -
         let (b, offset) = indirect_buffer(g, cf, &c)?;
         let count = uint(g, cf_arg(cf, 2), 0)?;
         retain_pass(g, &pass, &[Resource::Buffer(b.clone())])?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.multi_draw_mesh_tasks_indirect(&b.raw, offset, count)
         })?;
         Ok(UNDEF)
@@ -1909,7 +1898,7 @@ unsafe fn pass_multi_draw_mesh_tasks_indirect_count(g: *mut c_void, cf: *mut c_v
             &pass,
             &[Resource::Buffer(b.clone()), Resource::Buffer(count.clone())],
         )?;
-        with_pass(g, &c, &pass, |raw| {
+        with_pass(g, &c, &pass, move |raw| {
             raw.multi_draw_mesh_tasks_indirect_count(&b.raw, offset, &count.raw, count_offset, max)
         })?;
         Ok(UNDEF)
@@ -1921,7 +1910,9 @@ unsafe fn pass_write_timestamp(g: *mut c_void, cf: *mut c_void) -> u64 {
         let (c, pass) = pass_this(g, cf)?;
         let (set, index) = query::timestamp_target(g, cf, &c, true)?;
         retain_pass(g, &pass, &[Resource::QuerySet(set.clone())])?;
-        with_pass(g, &c, &pass, |raw| raw.write_timestamp(&set.raw, index))?;
+        with_pass(g, &c, &pass, move |raw| {
+            raw.write_timestamp(&set.raw, index)
+        })?;
         Ok(UNDEF)
     })
 }
@@ -1930,7 +1921,7 @@ unsafe fn pass_begin_occlusion(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
         let index = uint(g, cf_arg(cf, 0), 0)?;
-        with_pass(g, &c, &pass, |raw| raw.begin_occlusion_query(index))?;
+        with_pass(g, &c, &pass, move |raw| raw.begin_occlusion_query(index))?;
         Ok(UNDEF)
     })
 }
@@ -1938,7 +1929,7 @@ unsafe fn pass_begin_occlusion(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn pass_end_occlusion(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
-        with_pass(g, &c, &pass, |raw| raw.end_occlusion_query())?;
+        with_pass(g, &c, &pass, move |raw| raw.end_occlusion_query())?;
         Ok(UNDEF)
     })
 }
@@ -1947,7 +1938,7 @@ unsafe fn pass_immediates(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
         if let Some((offset, bytes)) = compute::immediates(g, cf, &c)? {
-            with_pass(g, &c, &pass, |raw| raw.set_immediates(offset, &bytes))?;
+            with_pass(g, &c, &pass, move |raw| raw.set_immediates(offset, &bytes))?;
         }
         Ok(UNDEF)
     })
@@ -1957,7 +1948,7 @@ unsafe fn pass_push_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
         let label = text(g, cf_arg(cf, 0), "undefined")?;
-        with_pass(g, &c, &pass, |raw| raw.push_debug_group(&label))?;
+        with_pass(g, &c, &pass, move |raw| raw.push_debug_group(&label))?;
         Ok(UNDEF)
     })
 }
@@ -1965,7 +1956,7 @@ unsafe fn pass_push_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn pass_pop_debug_group(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
-        with_pass(g, &c, &pass, |raw| raw.pop_debug_group())?;
+        with_pass(g, &c, &pass, move |raw| raw.pop_debug_group())?;
         Ok(UNDEF)
     })
 }
@@ -1974,7 +1965,7 @@ unsafe fn pass_insert_debug_marker(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
         let label = text(g, cf_arg(cf, 0), "undefined")?;
-        with_pass(g, &c, &pass, |raw| raw.insert_debug_marker(&label))?;
+        with_pass(g, &c, &pass, move |raw| raw.insert_debug_marker(&label))?;
         Ok(UNDEF)
     })
 }
@@ -1982,16 +1973,10 @@ unsafe fn pass_insert_debug_marker(g: *mut c_void, cf: *mut c_void) -> u64 {
 unsafe fn end_pass(g: *mut c_void, cf: *mut c_void) -> u64 {
     run(g, || {
         let (c, pass) = pass_this(g, cf)?;
-        let (mut raw, owner) = {
-            let mut p = pass.lock().unwrap();
-            (p.raw.take(), p.owner.clone())
-        };
-        let Some(raw) = raw.take() else {
+        if !pass.lock().unwrap().end() {
             invalid(g, "Render pass has already ended")?;
-            unreachable!()
-        };
-        checked(g, &c, || drop(raw));
-        owner.lock().unwrap().active = false;
+        }
+        route_errors(g, c.id, c.take_errors());
         Ok(UNDEF)
     })
 }
@@ -2069,7 +2054,7 @@ unsafe fn copy_texture_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
                 Resource::Buffer(dest.clone()),
             ],
         );
-        compute::with_encoder(g, &c, &encoder, |e| {
+        compute::with_encoder(g, &c, &encoder, move |e| {
             e.copy_texture_to_buffer(
                 source.descriptor(),
                 wgpu::TexelCopyBufferInfo {
@@ -2106,7 +2091,7 @@ unsafe fn copy_buffer_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
                 Resource::Texture(dest.texture.clone()),
             ],
         );
-        compute::with_encoder(g, &c, &encoder, |e| {
+        compute::with_encoder(g, &c, &encoder, move |e| {
             e.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &source.raw,
@@ -2149,7 +2134,7 @@ unsafe fn copy_texture_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
                 Resource::Texture(dest.texture.clone()),
             ],
         );
-        compute::with_encoder(g, &c, &encoder, |e| {
+        compute::with_encoder(g, &c, &encoder, move |e| {
             e.copy_texture_to_texture(source.descriptor(), dest.descriptor(), size)
         })?;
         Ok(UNDEF)
@@ -2202,7 +2187,9 @@ unsafe fn clear_texture(g: *mut c_void, cf: *mut c_void) -> u64 {
             return Ok(UNDEF);
         }
         compute::retain_encoder(&encoder, &[Resource::Texture(texture.clone())]);
-        compute::with_encoder(g, &c, &encoder, |e| e.clear_texture(&texture.raw, &range))?;
+        compute::with_encoder(g, &c, &encoder, move |e| {
+            e.clear_texture(&texture.raw, &range)
+        })?;
         Ok(UNDEF)
     })
 }
