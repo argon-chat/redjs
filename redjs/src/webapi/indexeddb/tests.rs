@@ -178,7 +178,8 @@ fn versionchange_blocked_and_delete() {
 fn delete_unused_spares_a_database_in_use_and_queues_nothing() {
     let c = ctx();
     let delete = |name: &str| {
-        unsafe { super::server::delete_unused(c.raw(), name) }
+        let name: Vec<u16> = name.encode_utf16().collect();
+        unsafe { super::server::delete_unused(c.raw(), &name) }
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
     };

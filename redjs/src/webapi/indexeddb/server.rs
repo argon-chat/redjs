@@ -535,10 +535,14 @@ pub(super) fn send_for(g: *mut core::ffi::c_void, m: ToServer) {
 /// `g` is a live context, on its thread.
 pub unsafe fn delete_unused(
     g: *mut core::ffi::c_void,
-    name: &str,
+    name: &[u16],
 ) -> Receiver<Result<bool, String>> {
     let (reply, answer) = channel();
-    let name = name.encode_utf16().collect();
+    if super::client::try_cl(g).is_none() {
+        let _ = reply.send(Err("IndexedDB is not installed in this context".into()));
+        return answer;
+    }
+    let name = name.to_vec();
     send_for(g, ToServer::DeleteUnused { name, reply });
     answer
 }
