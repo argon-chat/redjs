@@ -175,6 +175,50 @@ fn versionchange_blocked_and_delete() {
 }
 
 #[test]
+fn delete_unused_spares_a_database_in_use_and_queues_nothing() {
+    let c = ctx();
+    let delete = |name: &str| {
+        let name: Vec<u16> = name.encode_utf16().collect();
+        unsafe { super::server::delete_unused(c.raw(), &name) }
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    };
+    let r = run(
+        &c,
+        "const o = indexedDB.open('t-unused', 1);
+         o.onupgradeneeded = () => o.result.createObjectStore('s');
+         const db = globalThis.__db = await req(o);
+         db.onversionchange = () => { globalThis.__asked = true; };
+         return db.version;",
+    );
+    assert_eq!(r, "1");
+    assert_eq!(delete("t-unused"), Ok(false));
+    let r = run(
+        &c,
+        "const tx = __db.transaction('s', 'readwrite');
+         tx.objectStore('s').put('kept', 1);
+         await done(tx);
+         __db.close();
+         const db = await req(indexedDB.open('t-unused'));
+         const v = await req(db.transaction('s').objectStore('s').get(1));
+         db.close();
+         return v + '|' + globalThis.__asked;",
+    );
+    assert_eq!(r, "kept|undefined");
+    assert_eq!(delete("t-unused"), Ok(true));
+    assert_eq!(delete("t-unused"), Ok(true));
+    let r = run(
+        &c,
+        "const names = (await indexedDB.databases()).map((d) => d.name);
+         const db = await req(indexedDB.open('t-unused'));
+         const r = names.includes('t-unused') + '|' + db.objectStoreNames.length;
+         db.close();
+         return r;",
+    );
+    assert_eq!(r, "false|0");
+}
+
+#[test]
 fn upgrade_abort_reverts_and_close_in_upgrade_fails_the_open() {
     let c = ctx();
     let r = run(
