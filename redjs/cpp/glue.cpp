@@ -82,6 +82,9 @@
 #include <cstring>
 #include <mutex>
 #include <unicode/udata.h>
+#if REDJS_DEBUGGER
+#include "debugger.h"
+#endif
 
 // JSC registers unwind info for its JIT pool, LLInt and vmEntry with
 // `RtlAddGrowableFunctionTable` (oven-sh/WebKit #315/#442), which lives in
@@ -307,6 +310,9 @@ extern "C" int32_t rjs_init(const char* options)
 #if REDJS_NO_WASM
         Options::useWasm() = false;
 #endif
+#if REDJS_DEBUGGER
+        rjsDebuggerInstallTrap();
+#endif
     });
     if (!configured && options && *options)
         valid = Options::setOptions(options);
@@ -365,6 +371,11 @@ extern "C" void rjs_drain_microtasks(void* g)
 {
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
+#if REDJS_DEBUGGER
+    if (rjsDebuggerIsPaused(vm))
+        return;
+    rjsDebuggerAtRest(vm);
+#endif
     if (isRealm(G(g))) {
         rjs_realm_drain(g);
         return;
@@ -386,6 +397,10 @@ extern "C" int32_t rjs_in_js(void* g)
 {
     VM& vm = G(g)->vm();
     RjsLock lock(vm);
+#if REDJS_DEBUGGER
+    if (rjsDebuggerIsPaused(vm))
+        return 1;
+#endif
     return vm.isEntered() ? 1 : 0;
 }
 
@@ -2963,6 +2978,11 @@ extern "C" uintptr_t rjs_stack_soft_limit(void* g)
 
 extern "C" void rjs_run_loop_cycle()
 {
+#if REDJS_DEBUGGER
+    if (rjsDebuggerHoldsThread())
+        return;
+    rjsDebuggerKeepAwaitSteps();
+#endif
     WTF::RunLoop::cycle();
 }
 
@@ -3071,6 +3091,9 @@ extern "C" void* rjs_agent_prepare(void* g)
 extern "C" void rjs_agent_request_termination(void* vm)
 {
     static_cast<VM*>(vm)->notifyNeedTermination();
+#if REDJS_DEBUGGER
+    rjsDebuggerInterrupt(*static_cast<VM*>(vm));
+#endif
 }
 
 // C API calls can clear a termination exception while a native callback is on the stack.
@@ -3079,6 +3102,9 @@ extern "C" void rjs_check_termination(void* g)
     VM& vm = G(g)->vm();
     if (vm.hasPendingTermination() && vm.isEntered()) [[unlikely]]
         vm.throwTerminationExceptionIfNeeded();
+#if REDJS_DEBUGGER
+    rjsDebuggerStopAgain(vm);
+#endif
 }
 
 // 1 once termination was requested or has run. The agent's thread.
@@ -3133,6 +3159,9 @@ extern "C" int32_t rjs_agent_destroy(void* g)
     VM& vm = global->vm();
     if (vm.isEntered())
         return RJS_BAD_ARG;
+#if REDJS_DEBUGGER
+    rjsDebuggerForgetVM(vm);
+#endif
     RjsGcObserver* observer = nullptr;
     {
         std::lock_guard guard(gcObserversLock());
@@ -4087,6 +4116,10 @@ extern "C" int32_t rjs_realm_drain(void* g)
     auto* host = realmHostOf(vm);
     if (!host || !host->realms.contains(global))
         return RJS_BAD_ARG;
+#if REDJS_DEBUGGER
+    if (rjsDebuggerIsPaused(vm))
+        return RJS_OK;
+#endif
     if (vm.hasPendingTermination())
         return RJS_EXCEPTION;
     global->microtaskQueue().performMicrotaskCheckpoint<false>(vm, [](JSGlobalObject*, JSGlobalObject*) { });
@@ -4102,6 +4135,10 @@ extern "C" int32_t rjs_realm_run_deferred(void* g)
     auto* host = realmHostOf(vm);
     if (!host || !host->realms.contains(global) || vm.hasPendingTermination())
         return -1;
+#if REDJS_DEBUGGER
+    if (rjsDebuggerIsPaused(vm))
+        return 0;
+#endif
     while (true) {
         std::optional<Deferred> next;
         {

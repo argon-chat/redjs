@@ -1316,6 +1316,17 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     let _profile_context = crate::profiling::ContextScope::enter(g as usize);
     let _profile = crate::profiling::span("native", "JavaScript task pump");
     let now = now_ms();
+    #[cfg(feature = "debugger")]
+    if crate::debugger::blocks_pump(g) {
+        if !stats.is_null() {
+            *stats = RjsPumpStats {
+                now,
+                next_timer_deadline: -1.0,
+                ..Default::default()
+            };
+        }
+        return;
+    }
     let key = g as usize;
     let mut timers_fired = 0u32;
     let mut raf_fired = 0u32;

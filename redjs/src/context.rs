@@ -186,6 +186,8 @@ pub fn is_live(id: ContextId) -> bool {
 
 /// Releases embedding handles while the VM can still release its atoms.
 pub(crate) unsafe fn release_live(g: *mut c_void) {
+    #[cfg(feature = "debugger")]
+    crate::debugger::forget(g);
     crate::webapi::util::release_handles(g);
     if let Some(entry) = table().lock().unwrap().get(&(g as usize)).copied() {
         glue::rjs_atom_free(g, entry.mark as _);
