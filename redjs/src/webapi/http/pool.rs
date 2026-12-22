@@ -51,6 +51,17 @@
 //! handed to the connection and every response-body frame received. Waiting for
 //! a free connection (six busy HTTP/1.1 connections) has no timeout of its own,
 //! as in a browser; abort ends it.
+//! A streamed body stalls only when it named its length or is read whole; one
+//! read in pieces may be silent for as long as the server likes, and TCP
+//! keep-alive finds a peer that is gone.
+//!
+//! ## Unread responses
+//!
+//! A response nobody reads keeps its connection or h2 stream, with at most
+//! [`stream::BUFFER`] bytes in memory. An HTTP/1.1 connection stuck that way
+//! for [`PARK_AFTER`] stops counting against [`MAX_PER_HOST`], so it does not
+//! hold up other requests. h2 streams are flow-controlled one by one; the
+//! connection's own window is [`H2_WINDOW`], which unread streams cannot fill.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -71,10 +82,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
 use super::conditions::{self, Way};
+use super::stream::{self, Sink};
 use super::{
     dial_host, header, interleave, is_final, is_transport_header, needs_length, next_connection_id,
-    validate_header, Cancel, Done, ErrorKind, Hops, HttpError, Observer, ProgressHead, Request,
-    Response, MAX_BODY, PROTO_H1, PROTO_H2,
+    validate_header, Cancel, Done, ErrorKind, Hops, HttpError, Observer, ProgressHead, Received,
+    Request, Response, Streaming, MAX_BODY, PROTO_H1, PROTO_H2,
 };
 
 /// HTTP/1.1 connections per origin — Chromium's and Firefox's default.
@@ -91,11 +103,14 @@ pub const PING_TIMEOUT: Duration = Duration::from_secs(10);
 /// Happy Eyeballs (RFC 8305): the next address is tried this long after the
 /// previous attempt started, or at once when it fails.
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+const KEEPALIVE: Duration = Duration::from_secs(45);
 const REAP_EVERY: Duration = Duration::from_secs(5);
 pub const MAX_RETRIES: u32 = 2;
 /// Request bodies are handed to the connection in frames of this size, so the
 /// stall budget sees an upload progress.
 const BODY_FRAME: usize = 64 * 1024;
+/// The HTTP/2 connection window; a stream's own is hyper's 2 MiB.
+const H2_WINDOW: u32 = 1 << 30;
 /// Response head ceiling: Chromium's (256 KiB). The blocking transport's
 /// stricter `MAX_HEAD` predates it.
 const HEAD_LIMIT: usize = 256 * 1024;
@@ -182,10 +197,22 @@ fn runtime() -> Result<&'static tokio::runtime::Handle, HttpError> {
 /// Starts `req` as a task on the network runtime.
 pub(super) fn start(req: Request, cancel: Cancel, done: Done) -> Result<(), HttpError> {
     runtime()?.spawn(async move {
-        let result = run(&req, &cancel).await;
+        let result = run(&req, &cancel, None).await;
         done(result);
     });
     Ok(())
+}
+
+pub(super) fn start_streaming(req: Request, cancel: Cancel, mut sink: Sink) {
+    match runtime() {
+        Ok(rt) => {
+            rt.spawn(async move {
+                let result = run(&req, &cancel, Some(&mut sink)).await.map(|_| ());
+                sink.finish(result);
+            });
+        }
+        Err(e) => sink.finish(Err(e)),
+    }
 }
 
 /// Blocking wrapper over [`start`], for callers on a plain thread.
@@ -351,6 +378,26 @@ struct H1Lease {
     tx: Option<http1::SendRequest<ReqBody>>,
     task: tokio::task::AbortHandle,
     armed: bool,
+    /// Nobody reads its response for now, and it does not count against [`MAX_PER_HOST`].
+    parked: bool,
+}
+
+impl H1Lease {
+    fn park(&mut self, parked: bool) {
+        if std::mem::replace(&mut self.parked, parked) == parked {
+            return;
+        }
+        if let Some(o) = lock().get_mut(&self.key) {
+            if parked {
+                o.h1_open = o.h1_open.saturating_sub(1);
+            } else {
+                o.h1_open += 1;
+            }
+        }
+        if parked {
+            wake(&self.key);
+        }
+    }
 }
 
 impl Drop for H1Lease {
@@ -360,8 +407,10 @@ impl Drop for H1Lease {
         }
         self.task.abort();
         drop(self.tx.take());
-        if let Some(o) = lock().get_mut(&self.key) {
-            o.h1_open = o.h1_open.saturating_sub(1);
+        if !self.parked {
+            if let Some(o) = lock().get_mut(&self.key) {
+                o.h1_open = o.h1_open.saturating_sub(1);
+            }
         }
         wake(&self.key);
     }
@@ -489,6 +538,7 @@ async fn checkout(
                         tx: Some(c.tx),
                         task: c.task,
                         armed: true,
+                        parked: false,
                     };
                     step = Some(Step::Got(Lease::H1(lease), true));
                     break;
@@ -581,6 +631,7 @@ async fn dial_into_pool(
                 tx: Some(tx),
                 task,
                 armed: true,
+                parked: false,
             })
         }
     };
@@ -594,6 +645,7 @@ async fn dial_into_pool(
 /// caller's next request finds the connection idle (hyper's connection task
 /// needs one turn after the body's last frame; the wait is that turn).
 async fn release_h1(mut lease: H1Lease) {
+    lease.park(false);
     let ready = match lease.tx.as_mut() {
         Some(tx) => matches!(
             tokio::time::timeout(Duration::from_millis(250), tx.ready()).await,
@@ -748,6 +800,12 @@ async fn dial_steps(
     stage.store(1, Ordering::SeqCst);
     let (tcp, addr) = race_connect(&key.host, key.port, interleave(addrs)).await?;
     let _ = tcp.set_nodelay(true);
+    // A body may be silent for as long as its server likes; this tells it from a dead peer.
+    let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE)
+            .with_interval(KEEPALIVE / 4),
+    );
 
     let (io, proto): (Box<dyn Io>, Proto) = if key.https {
         stage.store(2, Ordering::SeqCst);
@@ -776,6 +834,9 @@ async fn dial_steps(
                 .keep_alive_timeout(PING_TIMEOUT)
                 .keep_alive_while_idle(true)
                 .max_header_list_size(HEAD_LIMIT as u32)
+                // Each stream has its own window, so responses nobody reads hold up only
+                // themselves, not every request on the connection.
+                .initial_connection_window_size(H2_WINDOW)
                 .handshake::<_, ReqBody>(TokioIo::new(io))
                 .await
                 .map_err(|e| network(format!("HTTP/2 handshake with {} failed: {e}", key.host)))?;
@@ -1116,9 +1177,14 @@ impl Prepared {
     }
 }
 
-/// The run of one `fetch`: redirects, the jar per hop, the HTTP cache per hop
-/// ([`super::cache`]), the pool per hop.
-async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
+/// The run of one request: redirects, the jar per hop, the HTTP cache per hop
+/// ([`super::cache`]), the pool per hop. With a `sink`, the answer goes there and the result has no
+/// body.
+async fn run(
+    req: &Request,
+    cancel: &Cancel,
+    mut sink: Option<&mut Sink>,
+) -> Result<Response, HttpError> {
     use super::cache::{self, Action, Outcome, Settled};
     let mut hops = Hops::new(req, cancel);
     loop {
@@ -1158,7 +1224,7 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
                 if hops.follow(entry.status, &entry.headers)? {
                     continue;
                 }
-                return from_cache(cancel, req, &hops, entry, Outcome::Hit, None).await;
+                return from_cache(cancel, req, &hops, entry, Outcome::Hit, None, sink).await;
             }
             Action::Validate { entry, conditional } => (Some(entry), conditional),
             Action::Network => (None, Vec::new()),
@@ -1183,9 +1249,36 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
             url: &hops.current,
             redirected: hops.redirected,
         };
-        let a = exchange(&key, &hop.url, &hops.method, &prepared, sent, cancel, seen).await?;
+        let on_final = |headers: &[(String, String)]| hops.store_cookies(&hop, headers);
+        let streaming = sink.as_deref_mut().map(|sink| Streaming {
+            sink,
+            cache: ctx.as_ref(),
+            asked,
+            on_final: &on_final,
+        });
+        let a = exchange(
+            &key,
+            &hop.url,
+            &hops.method,
+            &prepared,
+            sent,
+            cancel,
+            seen,
+            streaming,
+        )
+        .await?;
+        let (body, streamed) = match a.body {
+            Received::Whole(b) => (Some(b), false),
+            Received::Streamed(b) => (b, true),
+        };
         match cache::settle(
-            ctx, validating, a.status, &a.reason, &a.headers, &a.body, true,
+            ctx,
+            validating,
+            a.status,
+            &a.reason,
+            &a.headers,
+            body.as_deref(),
+            true,
         ) {
             Settled::Refreshed(entry) => {
                 hops.store_cookies(&hop, &a.headers);
@@ -1193,13 +1286,24 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
                     continue;
                 }
                 let net = (a.proto.name(), a.reused, a.id, a.addr);
-                return from_cache(cancel, req, &hops, entry, Outcome::Revalidated, Some(net))
-                    .await;
+                return from_cache(
+                    cancel,
+                    req,
+                    &hops,
+                    entry,
+                    Outcome::Revalidated,
+                    Some(net),
+                    sink,
+                )
+                .await;
             }
             Settled::Network(outcome) => {
-                if hops.after(&hop, a.status, &a.headers)? {
+                if let Some(sink) = sink.as_ref().filter(|_| streamed) {
+                    sink.settle(outcome);
+                } else if hops.after(&hop, a.status, &a.headers)? {
                     continue;
                 }
+                let raw = body.filter(|_| !streamed).unwrap_or_default();
                 if asked {
                     let (url, r) = (&hops.current, hops.redirected);
                     cache::observe(
@@ -1210,15 +1314,19 @@ async fn run(req: &Request, cancel: &Cancel) -> Result<Response, HttpError> {
                         a.status,
                         &a.reason,
                         &a.headers,
-                        &a.body,
+                        &raw,
                     );
                 }
-                let body = decode_off_thread(
-                    header(&a.headers, "content-encoding"),
-                    a.body,
-                    cancel.charge.clone(),
-                )
-                .await?;
+                let body = if streamed {
+                    raw
+                } else {
+                    decode_off_thread(
+                        header(&a.headers, "content-encoding"),
+                        raw,
+                        cancel.charge.clone(),
+                    )
+                    .await?
+                };
                 return Ok(Response {
                     status: a.status,
                     status_text: a.reason,
@@ -1261,8 +1369,23 @@ async fn from_cache(
     entry: super::cache::Entry,
     outcome: super::cache::Outcome,
     net: Option<(&'static str, bool, u64, SocketAddr)>,
+    sink: Option<&mut Sink>,
 ) -> Result<Response, HttpError> {
     let (url, redirected) = (hops.current.clone(), hops.redirected);
+    if let Some(sink) = sink {
+        let (mut head, body) = super::cached_head(entry, url, redirected, outcome);
+        if let Some((protocol, reused, id, addr)) = net {
+            head.protocol = protocol;
+            head.reused = reused;
+            head.connection_id = id;
+            head.remote_addr = Some(addr);
+        }
+        sink.begin(head.clone(), Some(body.len() as u64), None)?;
+        sink.settle(outcome);
+        deliver(sink, &body, None, cancel).await?;
+        sink.complete()?;
+        return Ok(head);
+    }
     let protocol = net.map_or("", |n| n.0);
     super::cache::observe(
         req,
@@ -1324,7 +1447,7 @@ struct Answer {
     status: u16,
     reason: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: Received,
     proto: Proto,
     reused: bool,
     id: u64,
@@ -1356,7 +1479,6 @@ fn idempotent(method: &str) -> bool {
     )
 }
 
-/// One hop, with the pool's retry rules.
 /// What an [`Observe`]r is told about the hop being made.
 #[derive(Clone, Copy)]
 struct Seen<'a> {
@@ -1364,6 +1486,8 @@ struct Seen<'a> {
     redirected: bool,
 }
 
+/// One hop, with the pool's retry rules.
+#[allow(clippy::too_many_arguments)]
 async fn exchange(
     key: &Key,
     u: &url::Url,
@@ -1372,6 +1496,7 @@ async fn exchange(
     req: &Request,
     cancel: &Cancel,
     seen: Seen<'_>,
+    mut streaming: Option<Streaming<'_>>,
 ) -> Result<Answer, HttpError> {
     let mut avoid: Option<u64> = None;
     let mut retries = 0u32;
@@ -1387,7 +1512,12 @@ async fn exchange(
         let id = lease.id();
         let addr = lease.addr();
         let proto = lease.proto();
-        match attempt(lease, prepared, method, req, cancel, seen).await {
+        let streaming = streaming.as_mut();
+        match attempt(
+            lease, reused, prepared, method, req, cancel, seen, streaming,
+        )
+        .await
+        {
             Ok((status, reason, headers, body)) => {
                 return Ok(Answer {
                     status,
@@ -1538,18 +1668,21 @@ fn body_error(e: &hyper::Error, got: usize, declared: Option<u64>) -> HttpError 
     network(format!("body read failed: {e}"))
 }
 
-type Parts = (u16, String, Vec<(String, String)>, Vec<u8>);
+type Parts = (u16, String, Vec<(String, String)>, Received);
 
-/// Sends on the leased connection and reads the whole answer. Abort or a
+/// Sends on the leased connection and reads the whole answer, or passes it on. Abort or a
 /// stall drops the in-flight futures: an HTTP/2 stream is reset, an HTTP/1.1
 /// connection is closed (its lease drops without being released).
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
     lease: Lease,
+    reused: bool,
     prepared: &Prepared,
     method: &str,
     req: &Request,
     cancel: &Cancel,
     seen: Seen<'_>,
+    streaming: Option<&mut Streaming<'_>>,
 ) -> Result<Parts, Failure> {
     let progress = Progress::new();
     let proto = lease.proto();
@@ -1631,6 +1764,47 @@ async fn attempt(
     } else {
         header(&headers, "content-length").and_then(|v| v.trim().parse().ok())
     };
+    let streaming = streaming.filter(|s| s.takes(status, &headers));
+    if let Some(s) = streaming {
+        (s.on_final)(&headers);
+        let head = Response {
+            status,
+            status_text: reason.clone(),
+            headers: headers.clone(),
+            url: seen.url.to_string(),
+            redirected: seen.redirected,
+            body: Vec::new(),
+            protocol: proto.name(),
+            reused,
+            connection_id: lease.id(),
+            remote_addr: Some(lease.addr()),
+            cache: Default::default(),
+        };
+        let sent = async {
+            s.begin(head, declared)?;
+            pass_on(
+                resp.into_body(),
+                s.sink,
+                lease,
+                &progress,
+                req,
+                cancel,
+                declared,
+            )
+            .await
+        };
+        return match sent.await {
+            Ok(()) => {
+                let raw = s.sink.recorded();
+                Ok((status, reason, headers, Received::Streamed(raw)))
+            }
+            Err(error) => Err(Failure {
+                error,
+                unsent: false,
+                answered: true,
+            }),
+        };
+    }
     if let Some(n) = declared {
         if n > MAX_BODY as u64 {
             return Err(Failure {
@@ -1742,7 +1916,116 @@ async fn attempt(
         Lease::H1(l) => release_h1(l).await,
         Lease::H2(l) => drop(l),
     }
-    Ok((status, reason, headers, body))
+    Ok((status, reason, headers, Received::Whole(body)))
+}
+
+/// How long a full buffer holds one of the origin's [`MAX_PER_HOST`] connections. Past it, responses
+/// an app keeps but does not read must not keep its other requests waiting.
+const PARK_AFTER: Duration = Duration::from_secs(1);
+
+/// Moves `raw` into the sink as fast as its reader takes it.
+async fn deliver(
+    sink: &mut Sink,
+    raw: &[u8],
+    mut lease: Option<&mut Lease>,
+    cancel: &Cancel,
+) -> Result<(), HttpError> {
+    let mut input = raw;
+    loop {
+        match sink.step(&mut input)? {
+            stream::Step::Idle => return Ok(()),
+            stream::Step::Turn => tokio::task::yield_now().await,
+            stream::Step::Refused(bytes) => sink.reserve_async(bytes).await?,
+            stream::Step::Full => {
+                sink.announce();
+                let body = sink.body();
+                let mut parked = false;
+                loop {
+                    tokio::select! {
+                        _ = body.changed() => break,
+                        _ = cancel.aborted() => return Err(aborted()),
+                        e = conditions::cut() => return Err(e),
+                        _ = tokio::time::sleep(PARK_AFTER), if !parked => {
+                            parked = true;
+                            if let Some(Lease::H1(l)) = lease.as_deref_mut() {
+                                l.park(true);
+                            }
+                        }
+                    }
+                }
+                if let Some(Lease::H1(l)) = lease.as_deref_mut() {
+                    l.park(false);
+                }
+            }
+        }
+    }
+}
+
+/// Passes a response's body on, and gives its connection back.
+async fn pass_on(
+    mut incoming: hyper::body::Incoming,
+    sink: &mut Sink,
+    mut lease: Lease,
+    progress: &Progress,
+    req: &Request,
+    cancel: &Cancel,
+    declared: Option<u64>,
+) -> Result<(), HttpError> {
+    let body = sink.body();
+    let cut = conditions::cut();
+    tokio::pin!(cut);
+    let mut received = 0usize;
+    loop {
+        let frame = {
+            let next = incoming.frame();
+            tokio::pin!(next);
+            let ready = std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await;
+            match ready {
+                Poll::Ready(f) => f,
+                Poll::Pending => {
+                    sink.announce();
+                    tokio::select! {
+                        f = next => f,
+                        _ = body.stalled(progress.last(), req.io_timeout) => {
+                            return Err(network("body read failed: the connection stalled"));
+                        }
+                        _ = cancel.aborted() => return Err(aborted()),
+                        e = &mut cut => return Err(e),
+                    }
+                }
+            }
+        };
+        let mut data = match frame {
+            None => break,
+            Some(Ok(f)) => match f.into_data() {
+                Ok(data) => data,
+                Err(_) => continue,
+            },
+            Some(Err(e)) => return Err(body_error(&e, received, declared)),
+        };
+        received += data.len();
+        while !data.is_empty() {
+            let piece = match conditions::active() {
+                Some(a) => {
+                    let piece = data.split_to(data.len().min(a.step(Way::Down)));
+                    let due = a.book(Way::Down, piece.len());
+                    sink.announce();
+                    conditions::wait_until(a, due, cancel).await?;
+                    piece
+                }
+                None => std::mem::take(&mut data),
+            };
+            sink.record(&piece);
+            deliver(sink, &piece, Some(&mut lease), cancel).await?;
+        }
+        progress.touch();
+    }
+    sink.complete()?;
+    drop(incoming);
+    if let Lease::H1(l) = lease {
+        release_h1(l).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

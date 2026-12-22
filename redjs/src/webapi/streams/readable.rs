@@ -248,6 +248,9 @@ pub(super) unsafe fn state_of(cx: Env, obj: u64) -> JsResult {
 pub(super) unsafe fn locked(cx: Env, s: u64) -> bool {
     core(cx, s).locked
 }
+pub(super) unsafe fn disturbed(cx: Env, s: u64) -> bool {
+    core(cx, s).disturbed
+}
 pub(super) unsafe fn acquire(cx: Env, target: u64, s: u64) -> JsResult {
     if locked(cx, s) {
         return Err(cx.type_error("This ReadableStream is already locked"));

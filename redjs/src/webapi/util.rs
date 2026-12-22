@@ -1227,6 +1227,9 @@ pub struct WebState {
     // Private-name internal slots.
     pub s_performance: *mut c_void,
     pub s_response_body: *mut c_void,
+    pub(super) s_parked: *mut c_void,
+    /// A Response → the signal of its request; an AbortSignal → the bodies fetched with it.
+    pub(super) s_fetch: *mut c_void,
     pub s_console: *mut c_void,
     pub s_crypto: *mut c_void,
     pub(super) subtle: u64,

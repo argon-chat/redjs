@@ -8,6 +8,7 @@ use super::util::*;
 use crate::capi;
 #[macro_use]
 mod binding;
+pub(super) mod body;
 mod iter;
 mod pipe;
 mod readable;
@@ -310,6 +311,8 @@ fn classes(g: *mut c_void) -> Arc<StreamClasses> {
 pub(crate) fn forget(gone: crate::context::Gone) {
     registry().lock().unwrap().remove(&gone.key);
 }
+
+pub(super) use binding::env;
 
 unsafe fn this_readable<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut ReadableCore> {
     host_data::<ReadableCore>(g, classes(g).readable_cls, cf_this(cf))
@@ -700,6 +703,7 @@ pub unsafe fn install_surface(g: *mut c_void) {
     writable::install(cx);
     iter::install(cx);
     transform::install(cx);
+    body::install(cx);
 }
 
 pub(super) unsafe fn install_websocket(g: *mut c_void, socket: &Class) {

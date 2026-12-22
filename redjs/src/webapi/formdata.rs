@@ -609,6 +609,196 @@ pub unsafe fn encode_body(g: *mut c_void, v: u64) -> Option<Result<(Vec<u8>, Str
     )))
 }
 
+/// One part of a multipart body.
+#[derive(Debug, PartialEq)]
+struct Part {
+    name: String,
+    filename: Option<String>,
+    mime: String,
+    range: std::ops::Range<usize>,
+}
+
+/// A `Content-Type`'s value for parameter `name`.
+fn parameter(mime: &str, name: &str) -> Option<String> {
+    let mut rest = mime.split_once(';')?.1;
+    loop {
+        let (key, after) = rest.split_once('=')?;
+        let after = after.trim_start();
+        let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
+            let (mut value, mut end, mut escaped) = (String::new(), quoted.len(), false);
+            for (i, c) in quoted.char_indices() {
+                match c {
+                    _ if escaped => {
+                        value.push(c);
+                        escaped = false;
+                    }
+                    '\\' => escaped = true,
+                    '"' => {
+                        end = i + 1;
+                        break;
+                    }
+                    c => value.push(c),
+                }
+            }
+            (value, quoted[end..].trim_start().strip_prefix(';'))
+        } else {
+            let (value, next) = after
+                .split_once(';')
+                .map_or((after, None), |(v, n)| (v, Some(n)));
+            (value.trim().to_string(), next)
+        };
+        if key.trim().eq_ignore_ascii_case(name) {
+            return Some(value);
+        }
+        rest = next?;
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += haystack[at..].iter().position(|&b| b == needle[0])?;
+        if haystack[at..].starts_with(needle) {
+            return Some(at);
+        }
+        at += 1;
+    }
+}
+
+/// A quoted name or filename of a `Content-Disposition`, and what follows it.
+fn quoted(value: &[u8]) -> Option<(String, &[u8])> {
+    let value = value.strip_prefix(b"\"")?;
+    let end = value.iter().position(|&b| b == b'"')?;
+    let text = String::from_utf8_lossy(&value[..end])
+        .replace("%0A", "\n")
+        .replace("%0D", "\r")
+        .replace("%22", "\"");
+    Some((text, &value[end + 1..]))
+}
+
+/// The multipart/form-data parser; `None` for a body that is not one.
+fn parse_multipart(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
+    let dashed = format!("--{boundary}");
+    let delimiter = format!("\r\n{dashed}");
+    let mut parts = Vec::new();
+    let mut at = body
+        .starts_with(dashed.as_bytes())
+        .then_some(dashed.len())?;
+    loop {
+        if body[at..].starts_with(b"--") {
+            return Some(parts);
+        }
+        at += body[at..].starts_with(b"\r\n").then_some(2)?;
+        let (mut name, mut filename, mut mime) = (None, None, None);
+        loop {
+            let line = &body[at..at + find(&body[at..], b"\r\n")?];
+            at += line.len() + 2;
+            if line.is_empty() {
+                break;
+            }
+            let colon = line.iter().position(|&b| b == b':')?;
+            let value = line[colon + 1..].trim_ascii();
+            match line[..colon].to_ascii_lowercase().as_slice() {
+                b"content-disposition" => {
+                    let (n, rest) = quoted(value.strip_prefix(b"form-data; name=")?)?;
+                    name = Some(n);
+                    if let Some(rest) = rest.strip_prefix(b"; filename=") {
+                        filename = Some(quoted(rest)?.0);
+                    }
+                }
+                b"content-type" => mime = Some(String::from_utf8_lossy(value).into_owned()),
+                _ => {}
+            }
+        }
+        let len = find(&body[at..], delimiter.as_bytes())?;
+        parts.push(Part {
+            name: name?,
+            filename,
+            mime: mime.unwrap_or_else(|| "text/plain".into()),
+            range: at..at + len,
+        });
+        at += len + delimiter.len();
+    }
+}
+
+/// The body of a `Request` or `Response` as a `FormData`; `Err` is the exception. Files share
+/// `bytes`.
+pub(super) unsafe fn decode(g: *mut c_void, bytes: Vec<u8>, mime: &str) -> Result<u64, u64> {
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    let refused = |why: &str| Err(error_value(g, 1, &format!("formData: {why}")));
+    let c = classes(g);
+    let make = || host_create(g, c.cls, c.class.proto, FormDataData::default());
+    if essence.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let fd = make();
+        let data = host_data::<FormDataData>(g, c.cls, fd).unwrap();
+        for (name, value) in ::url::form_urlencoded::parse(&bytes) {
+            data.append(name.into_owned(), EntryValue::Text(value.into_owned()));
+        }
+        return Ok(fd);
+    }
+    if !essence.eq_ignore_ascii_case("multipart/form-data") {
+        return refused(
+            "the Content-Type is neither multipart/form-data nor application/x-www-form-urlencoded",
+        );
+    }
+    let Some(boundary) = parameter(mime, "boundary") else {
+        return refused("the Content-Type names no boundary");
+    };
+    let Some(parts) = parse_multipart(&bytes, &boundary) else {
+        return refused("the body is not valid multipart/form-data");
+    };
+    let files: usize = parts
+        .iter()
+        .filter(|p| p.filename.is_some())
+        .map(|p| p.range.len())
+        .sum();
+    let held = if files > 0 { bytes.len() } else { 0 };
+    let Ok(charge) = super::isolate::charged(g, held) else {
+        return Err(error_value(g, 2, super::isolate::OVER_BUDGET));
+    };
+    let bytes = Arc::new(bytes);
+    let fd = make();
+    for part in parts {
+        let value = match part.filename {
+            None => {
+                EntryValue::Text(String::from_utf8_lossy(&bytes[part.range.clone()]).into_owned())
+            }
+            Some(filename) => {
+                let file = super::file::from_data(
+                    g,
+                    blob::BlobData {
+                        source: blob::Source::Memory(bytes.clone()),
+                        offset: part.range.start as u64,
+                        len: part.range.len() as u64,
+                        mime: part.mime.to_ascii_lowercase(),
+                        file: Some(blob::FileMeta {
+                            name: filename.clone(),
+                            last_modified: super::file::now_ms(),
+                            relative_path: String::new(),
+                            backed: false,
+                        }),
+                        charge: charge.clone(),
+                    },
+                );
+                let values = values_of(g, fd, true);
+                let data = host_data::<FormDataData>(g, c.cls, fd).unwrap();
+                let slot = data.next_slot;
+                data.next_slot += 1;
+                set_i(g, values, slot, file);
+                EntryValue::File {
+                    slot,
+                    filename,
+                    mime: part.mime,
+                }
+            }
+        };
+        host_data::<FormDataData>(g, c.cls, fd)
+            .unwrap()
+            .append(part.name, value);
+    }
+    Ok(fd)
+}
+
 pub unsafe fn install(g: *mut c_void) {
     let cls = context_host_class::<FormDataData>(g, "FormData");
     let iter_cls = context_host_class::<FdIter>(g, "FormData Iterator");

@@ -121,6 +121,7 @@ bytes = { version = "1", optional = true }
 # Only to read hyper's HTTP/2 errors (GOAWAY / REFUSED_STREAM decide retries).
 h2 = { version = "0.4", optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
+socket2 = { version = "0.6", optional = true }
 urlpattern = "0.6.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -262,6 +263,7 @@ net-h2 = [
     "dep:bytes",
     "dep:h2",
     "dep:tokio-native-tls",
+    "dep:socket2",
     "native-tls/alpn",
 ]
 

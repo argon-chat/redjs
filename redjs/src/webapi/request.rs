@@ -41,7 +41,8 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::fetch::{reject_refusal, reject_with};
+use super::body::{package, Kind};
+use super::fetch::reject_refusal;
 use super::headers;
 use super::util::*;
 use super::{blob, formdata};
@@ -172,74 +173,37 @@ unsafe fn req_headers(g: *mut c_void, cf: *mut c_void) -> u64 {
     h
 }
 
-unsafe fn req_take_body(g: *mut c_void, cf: *mut c_void, who: &str) -> Result<Vec<u8>, u64> {
+unsafe fn read_body(g: *mut c_void, cf: *mut c_void, kind: Kind, who: &str) -> u64 {
     let Some(d) = request_data(g, cf_this(cf)) else {
-        return Err(reject_refusal(
-            g,
-            &format!("Request.{who} called on a non-Request"),
-        ));
+        return reject_refusal(g, &format!("Request.{who} called on a non-Request"));
     };
     if d.body_used {
-        return Err(reject_refusal(
-            g,
-            &format!("Request.{who}: body has already been consumed"),
-        ));
+        return reject_refusal(g, &format!("Request.{who}: body has already been consumed"));
     }
-    d.body_used = true;
-    Ok(d.body
-        .as_ref()
-        .map(|b| b.as_slice().to_vec())
-        .unwrap_or_default())
+    d.body_used = d.body.is_some();
+    let bytes = d.body.as_ref().map(|b| b.to_vec()).unwrap_or_default();
+    let mime = super::http::header(&d.headers, "content-type")
+        .unwrap_or_default()
+        .to_string();
+    let cx = super::streams::env(g);
+    let result = package(g, kind, bytes, mime);
+    cx.promises(result.map(|v| cx.resolved(v)))
 }
 
-#[crate::host_fn]
-unsafe fn req_text(g: *mut c_void, cf: *mut c_void) -> u64 {
-    match req_take_body(g, cf, "text") {
-        Ok(b) => {
-            let s = String::from_utf8_lossy(&b).into_owned();
-            resolved_promise(g, js_string(g, &s))
+macro_rules! req_reader {
+    ($name:ident, $kind:ident, $who:literal) => {
+        #[crate::host_fn]
+        unsafe fn $name(g: *mut c_void, cf: *mut c_void) -> u64 {
+            read_body(g, cf, Kind::$kind, $who)
         }
-        Err(p) => p,
-    }
+    };
 }
-
-#[crate::host_fn]
-unsafe fn req_json(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = with_state(g, |s| *s);
-    match req_take_body(g, cf, "json") {
-        Ok(b) => {
-            let s = String::from_utf8_lossy(&b).into_owned();
-            let sv = js_string(g, &s);
-            match call(g, st.json_parse, UNDEF, &[sv]) {
-                Ok(v) => resolved_promise(g, v),
-                Err(e) => reject_with(g, e),
-            }
-        }
-        Err(p) => p,
-    }
-}
-
-#[crate::host_fn]
-unsafe fn req_array_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
-    match req_take_body(g, cf, "arrayBuffer") {
-        Ok(b) => {
-            let u8v = make_u8(g, &b);
-            resolved_promise(g, get(g, u8v, "buffer"))
-        }
-        Err(p) => p,
-    }
-}
-
-#[crate::host_fn]
-unsafe fn req_bytes(g: *mut c_void, cf: *mut c_void) -> u64 {
-    match req_take_body(g, cf, "bytes") {
-        Ok(b) => {
-            let u8v = make_u8(g, &b);
-            resolved_promise(g, u8v)
-        }
-        Err(p) => p,
-    }
-}
+req_reader!(req_text, Text, "text");
+req_reader!(req_json, Json, "json");
+req_reader!(req_array_buffer, ArrayBuffer, "arrayBuffer");
+req_reader!(req_bytes, Bytes, "bytes");
+req_reader!(req_blob, Blob, "blob");
+req_reader!(req_form_data, FormData, "formData");
 
 #[crate::host_fn]
 unsafe fn req_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
@@ -598,6 +562,8 @@ pub unsafe fn install(g: *mut c_void) {
                 ("text", 0, req_text),
                 ("json", 0, req_json),
                 ("arrayBuffer", 0, req_array_buffer),
+                ("blob", 0, req_blob),
+                ("formData", 0, req_form_data),
                 ("bytes", 0, req_bytes),
             ],
             getters: &[

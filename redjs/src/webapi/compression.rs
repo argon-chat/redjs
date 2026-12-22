@@ -79,14 +79,14 @@ impl Format {
 /// bytes after each byte — headers are tens of bytes, and a state machine here
 /// would be more code than the thing it parses.
 #[derive(Default)]
-struct GzHeader {
+pub(super) struct GzHeader {
     buf: Vec<u8>,
     done: bool,
 }
 
 impl GzHeader {
     /// Bytes consumed from `input`.
-    fn feed(&mut self, input: &[u8]) -> Result<usize, String> {
+    pub(super) fn feed(&mut self, input: &[u8]) -> Result<usize, String> {
         if self.done {
             return Ok(0);
         }
@@ -98,8 +98,15 @@ impl GzHeader {
                 self.done = true;
                 break;
             }
+            if self.buf.len() > 128 * 1024 {
+                return Err("the gzip header is too long".into());
+            }
         }
         Ok(taken)
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.done
     }
 
     /// `true` once the header is complete.

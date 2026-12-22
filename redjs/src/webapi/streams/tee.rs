@@ -1,17 +1,26 @@
 use super::binding::*;
 use super::readable;
 
-unsafe fn branch(cx: Env, t: u64, first: bool) -> JsResult {
+unsafe fn branch(cx: Env, t: u64, first: bool, hwm: f64) -> JsResult {
     let info = cx.record();
     cx.put(info, "tee", t);
     cx.put(info, "first", enc_bool(first));
     let source = cx.record();
     cx.put(source, "pull", cx.callback(pull, t));
     cx.put(source, "cancel", cx.callback(cancel, info));
-    readable::create(cx, UNDEF, source, UNDEF, 1.)
+    readable::create(cx, UNDEF, source, UNDEF, hwm)
 }
 
 pub(super) unsafe fn tee_impl(cx: Env, obj: u64) -> JsResult {
+    let (a, b) = split(cx, obj, 1., false)?;
+    let arr = new_array(cx.g);
+    glue::rjs_define_index(cx.g, arr, 0, a);
+    glue::rjs_define_index(cx.g, arr, 1, b);
+    Ok(arr)
+}
+
+/// `copy`: the second branch gets chunks of its own.
+pub(super) unsafe fn split(cx: Env, obj: u64, hwm: f64, copy: bool) -> Result<(u64, u64), u64> {
     let s = readable::state_of(cx, obj)?;
     let reader = readable::acquire(cx, UNDEF, s)?;
     let r = readable::reader_data(cx, reader)?;
@@ -19,15 +28,13 @@ pub(super) unsafe fn tee_impl(cx: Env, obj: u64) -> JsResult {
     cx.put(t, "stream", s);
     cx.put(t, "reader", r);
     cx.put(t, "canceled", cx.pending());
-    let a = branch(cx, t, true)?;
-    let b = branch(cx, t, false)?;
+    cx.put(t, "copy", enc_bool(copy));
+    let a = branch(cx, t, true, hwm)?;
+    let b = branch(cx, t, false, hwm)?;
     cx.put(t, "a", readable::state_of(cx, a)?);
     cx.put(t, "b", readable::state_of(cx, b)?);
     cx.then(cx.field(r, "closed"), t, None, Some(failed));
-    let arr = new_array(cx.g);
-    glue::rjs_define_index(cx.g, arr, 0, a);
-    glue::rjs_define_index(cx.g, arr, 1, b);
-    Ok(arr)
+    Ok((a, b))
 }
 #[crate::host_fn]
 pub(super) unsafe fn tee(g: *mut c_void, cf: *mut c_void) -> u64 {
@@ -53,7 +60,12 @@ stream_fn!(after_read(cx, cf) throws {
     let done = cx.field(res, "done") == TRUE;
     let value = cx.field(res, "value");
     cx.put(t, "again", FALSE);
-    for name in ["a", "b"] {
+    let own = if !done && cx.field(t, "copy") == TRUE && super::body::is_u8(cx.g, value) {
+        bufferish(cx.g, value).map_or(value, |held| make_u8(cx.g, &held))
+    } else {
+        value
+    };
+    for (name, value) in [("a", value), ("b", own)] {
         let s = cx.field(t, name);
         if readable::status(cx, s) == super::ReadableState::Readable {
             if done {

@@ -1,65 +1,40 @@
 //! `fetch`, `Request` and `Response` (WHATWG Fetch).
 //!
-//! ## The contract this module is built around
+//! **A request either happens, or the promise rejects.** Anything this runtime cannot do is refused
+//! by name, and `Response` never carries a synthetic status: the only `status: 0` is
+//! `Response.error()`, tagged `type: "error"`.
 //!
-//! **A request either happens, or the promise rejects.** There is no third
-//! outcome. What used to be here did have a third outcome: an `http(s)` URL
-//! printed
+//! ## Bodies
 //!
-//! ```text
-//! [js:fetch] http(s) is not supported in the player
-//! ```
+//! `fetch` resolves at the response's head. The body stays in the transport ([`super::http`]), which
+//! reads the connection into a bounded buffer ([`super::http::stream`]) and stops while that is full.
+//! `body` makes a stream over the buffer that takes from it when script reads; `text()` and its
+//! siblings skip the stream and wait for the whole body. A body that breaks off fails whoever reads
+//! it and is never a short one.
 //!
-//! to stderr and then *resolved* with a `Response` carrying `status: 0` and an
-//! empty body. Nothing threw, nothing rejected, and the caller — an application
-//! resolving its backend instance, loading an account, reading remote config —
-//! saw a well-formed answer that described a request no socket had ever carried.
-//! A silent wrong answer, in the runtime's own words.
-//!
-//! Everything below follows from removing that outcome:
-//!
-//! - `http:`/`https:` go through a real client ([`super::http`]).
-//! - Anything this runtime cannot do is **refused by name**: the rejection says
-//!   which option it was and why, so the failure is a sentence, not a mystery.
-//! - `Response` never carries a synthetic status. The only `status: 0` this
-//!   module can produce is `Response.error()`, which is the spec's own network-
-//!   error sentinel and is tagged `type: "error"` so it cannot be confused with
-//!   a real reply.
-//! - A body that arrives short is an error, not a short body (enforced in the
-//!   transport, see [`super::http`]).
+//! A Response that is collected unread, cancelled or aborted closes its connection (HTTP/1.1) or
+//! resets its stream (HTTP/2). So does the end of its context.
 //!
 //! ## Threading
 //!
-//! `fetch` returns immediately. The round trip runs on a worker thread that
-//! never touches JSC; the result comes back through `web::schedule_native`, the
-//! same pump hand-off image decoding uses, and the promise is settled from the
-//! pump thread with the VM lock held. Blocking the pump on a socket would stall
-//! the whole application for the duration of the request, and settling a promise
-//! from the worker thread would touch the VM from off-thread; this is the only
-//! shape that does neither.
-//!
-//! ## Streaming
-//!
-//! Response bodies are **buffered**, not streamed. `Response.body` is a real
-//! `ReadableStream` (so `for await (const chunk of res.body)` works), but it is
-//! a stream over bytes already in memory: peak cost is the whole body, and the
-//! first chunk is not available until the last one has arrived. That is the
-//! wrong trade for a multi-hundred-megabyte download and the right one for the
-//! JSON and config payloads this exists to unblock — large assets in this engine
-//! come off disk through the content provider, not off the network. Wiring the
-//! transport to the streams core incrementally is a follow-up, not a shim: it
-//! changes only what `body` is fed from.
+//! The transport never touches JSC. What it has for script goes through `web::schedule_native_from`
+//! and settles on the pump thread with the VM lock held ([`super::body::park`]).
 
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use super::body::{self, Kind};
+use super::class_binding::{Env, JsResult};
 use super::headers;
 use super::http;
+pub use super::http::stream::Watch;
+use super::http::stream::{Group, Handle, Shared, Taken};
 use super::request::{self, build_plan, extract_body, Plan};
+use super::streams::{self, env};
 use super::util::*;
-use super::{blob, fsutil};
+use super::{abort, fsutil};
 use crate::capi;
 use crate::glue;
 
@@ -77,48 +52,41 @@ static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// `*mut c_void` is not `Send`, but the pump hand-off needs the context key on
-/// the worker thread purely to name the queue it posts back to — it is never
-/// dereferenced off the JS thread.
-#[derive(Clone, Copy)]
-struct Ctx(*mut c_void);
-unsafe impl Send for Ctx {}
-
-impl Ctx {
-    /// A method, not a field read: edition-2021 closures capture individual
-    /// fields, and capturing `ctx.0` would capture the bare `*mut c_void`
-    /// (not `Send`) instead of the wrapper.
-    fn ptr(self) -> *mut c_void {
-        self.0
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Response
 // ---------------------------------------------------------------------------
 
 struct ResponseState {
     data: RespData,
-    charge: Option<Arc<super::isolate::Charge>>,
+    /// Of a network body, for devtools: it outlives [`Body::Net`] and holds no connection.
+    shared: Option<Arc<Shared>>,
 }
 
-pub struct RespData {
-    pub bytes: Arc<Vec<u8>>,
-    pub headers: Vec<(String, String)>,
-    pub url: String,
-    pub status: i32,
-    pub status_text: String,
-    pub redirected: bool,
+enum Body {
+    /// The spec's null body.
+    Null,
+    Bytes(Arc<Vec<u8>>, Option<Arc<super::isolate::Charge>>),
+    /// Untouched, in the transport.
+    Net(Handle),
+    /// The `ReadableStream` in the `body` slot.
+    Stream,
+    /// Read whole without a stream.
+    Spent,
+}
+
+struct RespData {
+    body: Body,
+    headers: Vec<(String, String)>,
+    url: String,
+    status: i32,
+    status_text: String,
+    redirected: bool,
     /// `"basic"` for a real reply, `"error"` for `Response.error()`.
-    pub kind: &'static str,
-    /// Spec "null body": `body` is `null` and there is nothing to consume.
-    pub has_body: bool,
-    /// Set by the first body read; a second one is a TypeError, as in browsers.
-    pub body_used: bool,
+    kind: &'static str,
     /// How the network delivered it, for an embedder's devtools; `None` for a
     /// response that never crossed a network (constructed, local, `data:`).
     /// Not reachable from script.
-    pub net: Option<NetInfo>,
+    net: Option<NetInfo>,
 }
 
 /// Transport facts about one network response (its final hop), for an
@@ -138,7 +106,8 @@ pub struct NetInfo {
     /// response-header names); this copy is for devtools only.
     pub set_cookies: Vec<String>,
     /// What the HTTP cache did for the final hop (`Hit`: no connection was
-    /// used, and the transport fields above are empty).
+    /// used, and the transport fields above are empty). Until the body has
+    /// ended, what it will do if the body is complete.
     pub cache: http::cache::Outcome,
 }
 
@@ -152,8 +121,35 @@ pub struct NetInfo {
 /// `g` is a live context's global object and `response` a value of its heap;
 /// call on that context's thread.
 pub unsafe fn net_info(g: *mut c_void, response: u64) -> Option<NetInfo> {
-    host_data::<ResponseState>(g, with_state(g, |s| s.response_class), response)
-        .and_then(|d| d.data.net.clone())
+    let state = host_data::<ResponseState>(g, with_state(g, |s| s.response_class), response)?;
+    let mut info = state.data.net.clone()?;
+    if let Some(outcome) = state.shared.as_ref().and_then(|s| s.outcome.get()) {
+        info.cache = *outcome;
+    }
+    Some(info)
+}
+
+/// Shows `watch` the body of `response` from its first byte, without reading it for the app or
+/// holding it back. False when its bytes are out of reach: script has begun to read them, or they
+/// are in a stream of its own.
+///
+/// # Safety
+/// As for [`net_info`].
+pub unsafe fn watch_body(g: *mut c_void, response: u64, watch: Arc<dyn Watch>) -> bool {
+    let class = with_state(g, |s| s.response_class);
+    let Some(state) = host_data::<ResponseState>(g, class, response) else {
+        return false;
+    };
+    match &state.data.body {
+        Body::Net(body) => body.watch(watch),
+        Body::Bytes(bytes, _) => {
+            watch.chunk(bytes);
+            watch.end(Ok(None));
+        }
+        Body::Null => watch.end(Ok(None)),
+        Body::Stream | Body::Spent => return false,
+    }
+    true
 }
 
 impl RespData {
@@ -169,30 +165,22 @@ unsafe fn this_resp<'a>(g: *mut c_void, cf: *mut c_void) -> Option<&'a mut RespD
         .map(|s| &mut s.data)
 }
 
-pub unsafe fn create_response(g: *mut c_void, data: RespData) -> u64 {
-    charged_response(g, data, None)
-}
-
-/// A Response made by script; in an isolate its body counts against the byte budget.
-unsafe fn constructed_response(g: *mut c_void, data: RespData) -> u64 {
-    match super::isolate::charged(g, data.bytes.len()) {
-        Ok(charge) => charged_response(g, data, charge),
-        Err(()) => throw_error(g, 2, super::isolate::OVER_BUDGET),
-    }
-}
-
-unsafe fn charged_response(
-    g: *mut c_void,
-    data: RespData,
-    charge: Option<Arc<super::isolate::Charge>>,
-) -> u64 {
+unsafe fn create_response(g: *mut c_void, data: RespData, shared: Option<Arc<Shared>>) -> u64 {
     let st = with_state(g, |s| *s);
     host_create(
         g,
         st.response_class,
         st.response.proto,
-        ResponseState { data, charge },
+        ResponseState { data, shared },
     )
+}
+
+/// A body made by script; in an isolate it counts against the byte budget until it is read.
+unsafe fn constructed_body(g: *mut c_void, bytes: Vec<u8>) -> Result<Body, u64> {
+    match super::isolate::charged(g, bytes.len()) {
+        Ok(charge) => Ok(Body::Bytes(Arc::new(bytes), charge)),
+        Err(()) => Err(throw_error(g, 2, super::isolate::OVER_BUDGET)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,25 +218,80 @@ pub unsafe fn reject_refusal(g: *mut c_void, msg: &str) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Body reading, shared by Request and Response
+// Bodies
 // ---------------------------------------------------------------------------
 
-/// Marks the body consumed, or returns the rejection for a double read.
-unsafe fn take_body(g: *mut c_void, cf: *mut c_void, who: &str) -> Result<Arc<Vec<u8>>, u64> {
-    let Some(d) = this_resp(g, cf) else {
-        return Err(reject_refusal(
-            g,
-            &format!("Response.{who} called on a non-Response"),
-        ));
+unsafe fn body_stream(g: *mut c_void, response: u64) -> u64 {
+    get_a(g, response, with_state(g, |s| s.s_response_body))
+}
+
+unsafe fn signal_of(g: *mut c_void, response: u64) -> u64 {
+    get_a(g, response, with_state(g, |s| s.s_fetch))
+}
+
+/// Whether the body has been read or is being read.
+unsafe fn unusable(cx: Env, response: u64, data: &RespData) -> bool {
+    match data.body {
+        Body::Spent => true,
+        Body::Stream => streams::body::unusable(cx, body_stream(cx.g, response)),
+        _ => false,
+    }
+}
+
+/// The body as the stream in the `body` slot, made on first use.
+unsafe fn stream_body(cx: Env, response: u64, data: &mut RespData) -> JsResult {
+    let g = cx.g;
+    let stream = match std::mem::replace(&mut data.body, Body::Stream) {
+        Body::Null => {
+            data.body = Body::Null;
+            return Ok(NULL);
+        }
+        Body::Stream => return Ok(body_stream(g, response)),
+        Body::Bytes(bytes, charge) => streams::body::memory(cx, bytes, charge)?,
+        Body::Spent => streams::body::spent(cx)?,
+        Body::Net(body) => {
+            let signal = signal_of(g, response);
+            let (stream, source) = streams::body::network(cx, body, signal)?;
+            if is_cell(signal) {
+                watch_signal(cx, signal, source)?;
+            }
+            stream
+        }
     };
-    if d.body_used {
-        return Err(reject_refusal(
+    set_stream(g, response, stream);
+    Ok(stream)
+}
+
+unsafe fn set_stream(g: *mut c_void, response: u64, stream: u64) {
+    glue::rjs_define(g, response, with_state(g, |s| s.s_response_body), stream, 0);
+}
+
+unsafe fn read_body(g: *mut c_void, cf: *mut c_void, kind: Kind, who: &str) -> u64 {
+    let this = cf_this(cf);
+    let Some(d) = this_resp(g, cf) else {
+        return reject_refusal(g, &format!("Response.{who} called on a non-Response"));
+    };
+    let cx = env(g);
+    if unusable(cx, this, d) {
+        return reject_refusal(
             g,
             &format!("Response.{who}: body has already been consumed"),
-        ));
+        );
     }
-    d.body_used = true;
-    Ok(Arc::clone(&d.bytes))
+    let mime = d.mime();
+    let bytes = match std::mem::replace(&mut d.body, Body::Spent) {
+        Body::Null => {
+            d.body = Body::Null;
+            Vec::new()
+        }
+        Body::Bytes(bytes, _) => Arc::try_unwrap(bytes).unwrap_or_else(|b| b.to_vec()),
+        Body::Net(body) => return body::consume(cx, body, kind, mime, signal_of(g, this)),
+        Body::Stream | Body::Spent => {
+            d.body = Body::Stream;
+            return streams::body::collect(cx, body_stream(g, this), kind, mime);
+        }
+    };
+    cx.promises(body::package(g, kind, bytes, mime).map(|v| cx.resolved(v)))
 }
 
 macro_rules! resp_getter {
@@ -283,10 +326,18 @@ resp_getter!(resp_redirected, |d, g| {
     let _ = g;
     enc_bool(d.redirected)
 });
-resp_getter!(resp_body_used, |d, g| {
-    let _ = g;
-    enc_bool(d.body_used)
-});
+#[crate::host_fn]
+unsafe fn resp_body_used(g: *mut c_void, cf: *mut c_void) -> u64 {
+    match this_resp(g, cf).map(|d| &d.body) {
+        Some(Body::Spent) => TRUE,
+        Some(Body::Stream) => enc_bool(streams::body::disturbed(
+            env(g),
+            body_stream(g, cf_this(cf)),
+        )),
+        Some(_) => FALSE,
+        None => throw_type_error(g, "Response getter called on a non-Response"),
+    }
+}
 resp_getter!(resp_type, |d, g| {
     let k = d.kind;
     js_string(g, k)
@@ -313,159 +364,79 @@ unsafe fn resp_headers(g: *mut c_void, cf: *mut c_void) -> u64 {
     h
 }
 
-/// `Response.body` — a `ReadableStream` over the buffered bytes (see the module
-/// header for why buffered). `null` for a null-body response, per spec.
 #[crate::host_fn]
 unsafe fn resp_body(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let this = cf_this(cf);
     let Some(data) = this_resp(g, cf) else {
         return throw_type_error(g, "Response.body on a non-Response");
     };
-    let (bytes, has_body) = (Arc::clone(&data.bytes), data.has_body);
-    let slot = with_state(g, |s| s.s_response_body);
-    let cached = get_a(g, this, slot);
-    if is_cell(cached) {
-        return cached;
-    }
-    if !has_body {
-        return NULL;
-    }
-    let stream = make_body_stream(g, &bytes);
-    if is_cell(stream) {
-        glue::rjs_define(g, this, slot, stream, 0);
-        // Reading the stream is reading the body.
-        if let Some(d) = this_resp(g, cf) {
-            d.body_used = true;
+    let cx = env(g);
+    cx.throws(stream_body(cx, cf_this(cf), data))
+}
+
+macro_rules! resp_reader {
+    ($name:ident, $kind:ident, $who:literal) => {
+        #[crate::host_fn]
+        unsafe fn $name(g: *mut c_void, cf: *mut c_void) -> u64 {
+            read_body(g, cf, Kind::$kind, $who)
         }
-    }
-    stream
-}
-
-#[crate::host_fn]
-unsafe fn start_body(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let callee = crate::api::HostArgs::new(cf).callee().0;
-    let bytes = get_a(g, callee, with_state(g, |s| s.s_response_body));
-    let controller = cf_arg(cf, 0);
-    for (name, args) in [("enqueue", &[bytes][..]), ("close", &[][..])] {
-        let Ok(method) = try_get(g, controller, name) else {
-            return UNDEF;
-        };
-        if let Err(exception) = call(g, method, controller, args) {
-            glue::rjs_throw(g, exception);
-            return UNDEF;
-        }
-    }
-    UNDEF
-}
-
-unsafe fn make_body_stream(g: *mut c_void, bytes: &[u8]) -> u64 {
-    let start = make_fn(g, "start", 1, start_body);
-    // The function owns the bytes through a JSC-traced property, even if a
-    // custom stream saves just the callback and later invokes it unbound.
-    glue::rjs_define(
-        g,
-        start,
-        with_state(g, |s| s.s_response_body),
-        make_u8(g, bytes),
-        0,
-    );
-    let source = new_object(g, UNDEF);
-    define(g, source, "start", start, 0);
-    let ctor = get(g, glue::rjs_global(g), "ReadableStream");
-    let mut stream = UNDEF;
-    if glue::rjs_construct(g, ctor, &source, 1, &mut stream) == 0 {
-        stream
-    } else {
-        UNDEF
-    }
-}
-
-#[crate::host_fn]
-unsafe fn resp_array_buffer(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let bytes = match take_body(g, cf, "arrayBuffer") {
-        Ok(b) => b,
-        Err(p) => return p,
     };
-    let u8v = make_u8(g, &bytes);
-    let buffer = get(g, u8v, "buffer");
-    resolved_promise(g, buffer)
 }
-
-#[crate::host_fn]
-unsafe fn resp_bytes(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let bytes = match take_body(g, cf, "bytes") {
-        Ok(b) => b,
-        Err(p) => return p,
-    };
-    let u8v = make_u8(g, &bytes);
-    resolved_promise(g, u8v)
-}
-
-#[crate::host_fn]
-unsafe fn resp_text(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let bytes = match take_body(g, cf, "text") {
-        Ok(b) => b,
-        Err(p) => return p,
-    };
-    let s = String::from_utf8_lossy(&bytes).into_owned();
-    resolved_promise(g, js_string(g, &s))
-}
-
-#[crate::host_fn]
-unsafe fn resp_json(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let st = with_state(g, |s| *s);
-    let bytes = match take_body(g, cf, "json") {
-        Ok(b) => b,
-        Err(p) => return p,
-    };
-    let s = String::from_utf8_lossy(&bytes).into_owned();
-    let sv = js_string(g, &s);
-    match call(g, st.json_parse, UNDEF, &[sv]) {
-        Ok(v) => resolved_promise(g, v),
-        // The parse error itself, not a generic one — a truncated or HTML error
-        // page is the usual cause and the position tells you which.
-        Err(e) => reject_with(g, e),
-    }
-}
-
-#[crate::host_fn]
-unsafe fn resp_blob(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let mime = match this_resp(g, cf) {
-        Some(d) => d.mime(),
-        None => return reject_refusal(g, "Response.blob called on a non-Response"),
-    };
-    let bytes = match take_body(g, cf, "blob") {
-        Ok(b) => b,
-        Err(p) => return p,
-    };
-    let b = blob::create(g, UNDEF, bytes.as_slice().to_vec(), mime);
-    resolved_promise(g, b)
-}
+resp_reader!(resp_array_buffer, ArrayBuffer, "arrayBuffer");
+resp_reader!(resp_bytes, Bytes, "bytes");
+resp_reader!(resp_text, Text, "text");
+resp_reader!(resp_json, Json, "json");
+resp_reader!(resp_blob, Blob, "blob");
+resp_reader!(resp_form_data, FormData, "formData");
 
 #[crate::host_fn]
 unsafe fn resp_clone(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let Some(state) =
-        host_data::<ResponseState>(g, with_state(g, |s| s.response_class), cf_this(cf))
-    else {
+    let this = cf_this(cf);
+    let class = with_state(g, |s| s.response_class);
+    let Some(state) = host_data::<ResponseState>(g, class, this) else {
         return throw_type_error(g, "Response.clone called on a non-Response");
     };
-    let d = &state.data;
-    if d.body_used {
+    let cx = env(g);
+    let d = &mut state.data;
+    if unusable(cx, this, d) {
         return throw_type_error(g, "Response.clone: body has already been consumed");
     }
+    // One copy serves both when all of it is here. In an isolate it would leave the budget.
+    if let Body::Net(body) = &d.body {
+        if body.is_complete() && body.request().charge.is_none() {
+            body.read_whole();
+            if let Taken::Data(bytes, _) = body.take(|| Box::new(|| {})) {
+                d.body = Body::Bytes(Arc::new(bytes), None);
+            }
+        }
+    }
+    let (body, branch) = match &d.body {
+        Body::Null => (Body::Null, UNDEF),
+        Body::Bytes(bytes, charge) => (Body::Bytes(bytes.clone(), charge.clone()), UNDEF),
+        _ => {
+            let split = stream_body(cx, this, d).and_then(|s| streams::body::split(cx, s));
+            let (own, branch) = match split {
+                Ok(branches) => branches,
+                Err(e) => return cx.throws(Err(e)),
+            };
+            set_stream(g, this, own);
+            (Body::Stream, branch)
+        }
+    };
     let data = RespData {
-        bytes: Arc::clone(&d.bytes),
+        body,
         headers: d.headers.clone(),
         url: d.url.clone(),
         status: d.status,
         status_text: d.status_text.clone(),
         redirected: d.redirected,
         kind: d.kind,
-        has_body: d.has_body,
-        body_used: false,
         net: d.net.clone(),
     };
-    charged_response(g, data, state.charge.clone())
+    let copy = create_response(g, data, state.shared.clone());
+    if branch != UNDEF {
+        set_stream(g, copy, branch);
+    }
+    copy
 }
 
 /// Reads a `ResponseInit` / `RequestInit` `headers` + `status` + `statusText`.
@@ -504,30 +475,50 @@ unsafe fn response_init(
 #[crate::host_fn]
 unsafe fn response_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     let body_v = cf_arg(cf, 0);
-    let (bytes, implied, has_body) = match extract_body(g, body_v) {
-        Ok(Some((b, m))) => (b, m, true),
-        Ok(None) => (Vec::new(), None, false),
-        Err(m) => return throw_type_error(g, &format!("new Response: {m}")),
+    let cx = env(g);
+    let streamed = streams::body::is_stream(cx, body_v);
+    if streamed && streams::body::unusable(cx, body_v) {
+        return throw_type_error(g, "new Response: the stream is locked or has been read");
+    }
+    let (bytes, implied) = if streamed {
+        (None, None)
+    } else {
+        match extract_body(g, body_v) {
+            Ok(Some((b, m))) => (Some(b), m),
+            Ok(None) => (None, None),
+            Err(m) => return throw_type_error(g, &format!("new Response: {m}")),
+        }
     };
-    let (status, status_text, list) = match response_init(g, cf_arg(cf, 1), implied) {
+    let (status, status_text, headers) = match response_init(g, cf_arg(cf, 1), implied) {
         Ok(v) => v,
         Err(m) => return throw_type_error(g, &format!("new Response: {m}")),
     };
-    constructed_response(
+    let body = match bytes {
+        _ if streamed => Body::Stream,
+        None => Body::Null,
+        Some(bytes) => match constructed_body(g, bytes) {
+            Ok(body) => body,
+            Err(thrown) => return thrown,
+        },
+    };
+    let response = create_response(
         g,
         RespData {
-            bytes: Arc::new(bytes),
-            headers: list,
+            body,
+            headers,
             url: String::new(),
             status,
             status_text,
             redirected: false,
             kind: "default",
-            has_body,
-            body_used: false,
             net: None,
         },
-    )
+        None,
+    );
+    if streamed {
+        set_stream(g, response, body_v);
+    }
+    response
 }
 
 /// `Response.json(data, init)`.
@@ -547,81 +538,122 @@ unsafe fn response_static_json(g: *mut c_void, cf: *mut c_void) -> u64 {
             Ok(v) => v,
             Err(m) => return throw_type_error(g, &format!("Response.json: {m}")),
         };
-    constructed_response(
+    let body = match constructed_body(g, text.into_bytes()) {
+        Ok(body) => body,
+        Err(thrown) => return thrown,
+    };
+    create_response(
         g,
         RespData {
-            bytes: Arc::new(text.into_bytes()),
+            body,
             headers: list,
             url: String::new(),
             status,
             status_text,
             redirected: false,
             kind: "default",
-            has_body: true,
-            body_used: false,
             net: None,
         },
+        None,
     )
 }
 
-/// `Response.error()` — the spec's network-error sentinel. This is the ONLY
-/// legitimate `status: 0` in this module, and it is tagged `type: "error"` so
-/// it can never be mistaken for the fake one that used to come back from
-/// `fetch('https://…')`.
+/// `Response.error()` — the spec's network-error sentinel, and the only `status: 0` here.
 #[crate::host_fn]
 unsafe fn response_static_error(g: *mut c_void, _cf: *mut c_void) -> u64 {
     create_response(
         g,
         RespData {
-            bytes: Arc::new(Vec::new()),
+            body: Body::Null,
             headers: Vec::new(),
             url: String::new(),
             status: 0,
             status_text: String::new(),
             redirected: false,
             kind: "error",
-            has_body: false,
-            body_used: false,
             net: None,
         },
+        None,
     )
 }
 
 // ---------------------------------------------------------------------------
-// AbortSignal bridge
+// AbortSignal
 // ---------------------------------------------------------------------------
 
-struct BridgeData {
-    cancel: Arc<http::Cancel>,
-}
-
-fn bridge_class() -> capi::JSClassRef {
+fn group_class() -> capi::JSClassRef {
     static CLS: OnceLock<usize> = OnceLock::new();
-    *CLS.get_or_init(|| unsafe { make_host_class::<BridgeData>("FetchAbortBridge") as usize })
+    *CLS.get_or_init(|| unsafe { make_host_class::<Group>("FetchGroup") as usize })
         as capi::JSClassRef
 }
 
-/// The `abort` listener. A listener OBJECT rather than a function, because a
-/// native function value cannot carry the `Arc<Cancel>`; DOM listeners may be
-/// objects with `handleEvent` (and `events::call_listener` honours that).
-#[crate::host_fn]
-unsafe fn bridge_handle_event(g: *mut c_void, cf: *mut c_void) -> u64 {
-    if let Some(d) = host_data::<BridgeData>(g, bridge_class(), cf_this(cf)) {
-        d.cancel.abort();
+/// What was fetched with `signal`: `group` has the bodies, `sources` a weak reference to each
+/// `body` stream. The signal has one algorithm for all of it, however many requests it sees.
+unsafe fn fetched_with(cx: Env, signal: u64) -> u64 {
+    let key = with_state(cx.g, |s| s.s_fetch);
+    let known = glue::rjs_private_slot(cx.g, signal, key);
+    if is_cell(known) {
+        return known;
     }
-    UNDEF
+    let record = cx.record();
+    let group = host_create(cx.g, group_class(), UNDEF, Group::default());
+    cx.put(record, "group", group);
+    cx.put(record, "sources", new_array(cx.g));
+    glue::rjs_define(cx.g, signal, key, record, 0);
+    let callback = cx.callback(on_abort, record);
+    if abort::is_signal(cx.g, signal) {
+        abort::add_algorithm(cx.g, signal, callback);
+    } else {
+        let listen = get(cx.g, signal, "addEventListener");
+        if is_cell(listen) {
+            let _ = call(cx.g, listen, signal, &[js_string(cx.g, "abort"), callback]);
+        }
+    }
+    record
 }
 
-unsafe fn make_bridge(g: *mut c_void, cancel: Arc<http::Cancel>) -> u64 {
-    let obj = host_create(g, bridge_class(), UNDEF, BridgeData { cancel });
-    define(
-        g,
-        obj,
-        "handleEvent",
-        make_fn(g, "handleEvent", 1, bridge_handle_event),
-        2,
-    );
-    obj
+native_callback!(env, on_abort(cx, cf) throws {
+    let record = cx.capture(cf);
+    let group = cx.field(record, "group");
+    if let Some(group) = host_data::<Group>(cx.g, group_class(), group) {
+        group.abort();
+    }
+    let sources = cx.field(record, "sources");
+    cx.put(record, "sources", new_array(cx.g));
+    let aborted = http::HttpError::aborted();
+    for i in 0..array_len(cx.g, sources) {
+        let source = streams::body::deref(cx, get_i(cx.g, sources, i));
+        if is_cell(source) {
+            let reason = body::failure(cx, &aborted, cx.field(source, "signal"), "");
+            streams::body::error(cx, source, reason);
+        }
+    }
+    Ok(UNDEF)
+});
+
+/// Has `signal` fail the stream of `source` at once, not when it is next read.
+unsafe fn watch_signal(cx: Env, signal: u64, source: u64) -> Result<(), u64> {
+    let record = fetched_with(cx, signal);
+    let mut sources = cx.field(record, "sources");
+    let len = array_len(cx.g, sources);
+    let full = dec_f64(cx.field(record, "sweep")).unwrap_or(8.);
+    if len as f64 >= full {
+        let live = new_array(cx.g);
+        let mut n = 0;
+        for i in 0..len {
+            let weak = get_i(cx.g, sources, i);
+            if is_cell(streams::body::deref(cx, weak)) {
+                glue::rjs_define_index(cx.g, live, n, weak);
+                n += 1;
+            }
+        }
+        sources = live;
+        cx.put(record, "sources", live);
+        cx.put(record, "sweep", enc_f64(f64::from(n * 2).max(8.)));
+    }
+    let at = array_len(cx.g, sources);
+    glue::rjs_define_index(cx.g, sources, at, streams::body::weak(cx, source)?);
+    Ok(())
 }
 
 unsafe fn signal_is_aborted(g: *mut c_void, signal: u64) -> bool {
@@ -641,147 +673,116 @@ unsafe fn signal_reason(g: *mut c_void, signal: u64) -> u64 {
     }
 }
 
-unsafe fn listen(g: *mut c_void, signal: u64, bridge: u64, add: bool) {
-    let name = if add {
-        "addEventListener"
-    } else {
-        "removeEventListener"
-    };
-    let f = get(g, signal, name);
-    if is_cell(f) {
-        let ev = js_string(g, "abort");
-        let _ = call(g, f, signal, &[ev, bridge]);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // fetch
 // ---------------------------------------------------------------------------
 
-/// Everything the delivery task needs, all of it `Send`.
-struct Delivery {
-    resolve: u64,
-    reject: u64,
-    signal: u64,
-    bridge: u64,
-    cancel: Arc<http::Cancel>,
-    result: Result<http::Response, http::HttpError>,
+/// A request without an answer yet.
+struct Asked {
+    body: Option<Handle>,
+    head: bool,
 }
-unsafe impl Send for Delivery {}
 
-unsafe fn settle(g: *mut c_void, d: Delivery) {
-    if is_cell(d.signal) && is_cell(d.bridge) {
-        listen(g, d.signal, d.bridge, false);
-    }
+fn asked_class() -> capi::JSClassRef {
+    static CLS: OnceLock<usize> = OnceLock::new();
+    *CLS.get_or_init(|| unsafe { make_host_class::<Asked>("FetchRequest") as usize })
+        as capi::JSClassRef
+}
 
-    // An abort that landed while the result was queued still wins: the caller
+unsafe fn settle(cx: Env, state: u64, result: Result<http::Response, http::HttpError>) {
+    let g = cx.g;
+    let asked = cx.field(state, "asked");
+    let Some(asked) = host_data::<Asked>(g, asked_class(), asked) else {
+        return;
+    };
+    let Some(body) = asked.body.take() else {
+        return;
+    };
+    let promise = cx.field(state, "promise");
+    let signal = cx.field(state, "signal");
+    // An abort that landed while the head was queued still wins: the caller
     // asked for the request to stop before it observed an answer.
-    let aborted = d.cancel.is_aborted() || signal_is_aborted(g, d.signal);
-
-    match d.result {
-        _ if aborted => {
-            let reason = signal_reason(g, d.signal);
-            let _ = call(g, d.reject, UNDEF, &[reason]);
-        }
-        Ok(resp) => {
-            let has_body = !matches!(resp.status, 204 | 205 | 304);
-            // Fetch's "forbidden response-header names": the jar has already
-            // seen them (http::send, per hop); script never does, so
-            // `headers.get("set-cookie")` is null and `getSetCookie()` is [].
-            let mut headers = resp.headers;
-            let set_cookies: Vec<String> = headers
-                .iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                .map(|(_, v)| v.clone())
-                .collect();
-            headers.retain(|(k, _)| {
-                !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2")
-            });
-            let obj = charged_response(
-                g,
-                RespData {
-                    bytes: Arc::new(resp.body),
-                    headers,
-                    url: resp.url,
-                    status: resp.status as i32,
-                    status_text: resp.status_text,
-                    redirected: resp.redirected,
-                    kind: "basic",
-                    has_body,
-                    body_used: false,
-                    net: d.cancel.policy.is_none().then_some(NetInfo {
-                        protocol: resp.protocol,
-                        reused: resp.reused,
-                        connection_id: resp.connection_id,
-                        remote_addr: resp.remote_addr,
-                        set_cookies,
-                        cache: resp.cache,
-                    }),
-                },
-                d.cancel.charge.clone(),
-            );
-            let _ = call(g, d.resolve, UNDEF, &[obj]);
-        }
+    let result = if body.request().is_aborted() || signal_is_aborted(g, signal) {
+        Err(http::HttpError::aborted())
+    } else {
+        result
+    };
+    let resp = match result {
+        Ok(resp) => resp,
         Err(e) => {
             // Browsers reject `fetch` with a TypeError for every network
             // failure; the message carries what actually went wrong.
-            let err = match e.kind {
-                http::ErrorKind::Aborted => {
-                    super::domexception::create(g, "AbortError", "The operation was aborted")
-                }
-                http::ErrorKind::OverBudget => super::domexception::create(
-                    g,
-                    "QuotaExceededError",
-                    super::isolate::OVER_BUDGET,
-                ),
-                _ => make_error(g, TYPE_ERR, "", &format!("Failed to fetch {}", e.message)),
-            };
-            d.cancel.attach_certificate(g, err);
-            let _ = call(g, d.reject, UNDEF, &[err]);
+            let err = body::failure(cx, &e, signal, "Failed to fetch");
+            body.request().attach_certificate(g, err);
+            cx.settle(promise, Err(err));
+            return;
         }
+    };
+    // Fetch's "forbidden response-header names": the jar has already
+    // seen them (per hop); script never does, so
+    // `headers.get("set-cookie")` is null and `getSetCookie()` is [].
+    let mut headers = resp.headers;
+    let set_cookies: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2")
+    });
+    let net = body.request().policy.is_none().then_some(NetInfo {
+        protocol: resp.protocol,
+        reused: resp.reused,
+        connection_id: resp.connection_id,
+        remote_addr: resp.remote_addr,
+        set_cookies,
+        cache: resp.cache,
+    });
+    let shared = Arc::clone(&body);
+    let response = create_response(
+        g,
+        RespData {
+            body: if asked.head || matches!(resp.status, 204 | 205 | 304) {
+                Body::Null
+            } else {
+                Body::Net(body)
+            },
+            headers,
+            url: resp.url,
+            status: resp.status as i32,
+            status_text: resp.status_text,
+            redirected: resp.redirected,
+            kind: "basic",
+            net,
+        },
+        Some(shared),
+    );
+    if is_cell(signal) {
+        glue::rjs_define(g, response, with_state(g, |s| s.s_fetch), signal, 0);
     }
-
-    crate::ffi::redjs_unprotect(g, d.resolve);
-    crate::ffi::redjs_unprotect(g, d.reject);
-    if is_cell(d.bridge) {
-        crate::ffi::redjs_unprotect(g, d.bridge);
-    }
-    if is_cell(d.signal) {
-        crate::ffi::redjs_unprotect(g, d.signal);
-    }
+    cx.settle(promise, Ok(response));
 }
 
 unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
-    let (mut resolve, mut reject, mut promise) = (0u64, 0u64, 0u64);
-    if crate::ffi::redjs_promise_create(g, &mut resolve, &mut reject, &mut promise) != 0 {
-        return reject_refusal(g, "fetch: could not create a promise");
-    }
-
     // A signal that is already aborted never opens a socket (spec, and it is
     // also the cheapest correct answer).
     if signal_is_aborted(g, plan.signal) {
         let reason = signal_reason(g, plan.signal);
-        let _ = call(g, reject, UNDEF, &[reason]);
-        return promise;
+        return reject_with(g, reason);
     }
 
     if INFLIGHT.load(Ordering::SeqCst) >= MAX_INFLIGHT {
-        let e = make_error(
+        return reject_refusal(
             g,
-            TYPE_ERR,
-            "",
             &format!("Failed to fetch: more than {MAX_INFLIGHT} requests are already in flight"),
         );
-        let _ = call(g, reject, UNDEF, &[e]);
-        return promise;
     }
 
     // The transport keeps copies of the body until the request is done.
     let upload_bytes = plan.body.as_ref().map_or(0, Vec::len);
     let Ok(upload) = super::isolate::charged(g, upload_bytes * 2) else {
         let e = error_value(g, 2, super::isolate::OVER_BUDGET);
-        let _ = call(g, reject, UNDEF, &[e]);
-        return promise;
+        return reject_with(g, e);
     };
     let cancel = match http::Cancel::for_context(g) {
         Ok(c) => c,
@@ -798,19 +799,8 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
             !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("cookie2")
         });
     }
-    let bridge = if is_cell(plan.signal) {
-        let b = make_bridge(g, cancel.abort_handle());
-        listen(g, plan.signal, b, true);
-        crate::ffi::redjs_protect(g, b);
-        crate::ffi::redjs_protect(g, plan.signal);
-        b
-    } else {
-        UNDEF
-    };
 
-    crate::ffi::redjs_protect(g, resolve);
-    crate::ffi::redjs_protect(g, reject);
-
+    let head = plan.method == "HEAD";
     let req = http::Request {
         method: plan.method,
         url: plan.url,
@@ -831,56 +821,35 @@ unsafe fn fetch_network(g: *mut c_void, mut plan: Plan) -> u64 {
         cache: http::cache::CacheMode::parse(&plan.cache).unwrap_or_default(),
     };
 
-    let ctx = Ctx(g);
-    let id = crate::context::id_of(g);
-    let signal = plan.signal;
-    let worker_cancel = Arc::clone(&cancel);
+    let cx = env(g);
+    let promise = cx.pending();
+    let state = cx.record();
+    cx.put(state, "promise", promise);
+    cx.put(state, "signal", plan.signal);
     INFLIGHT.fetch_add(1, Ordering::SeqCst);
-    // The transport calls this once, on a network thread (a task on the
-    // pooled runtime with `net-h2`, a worker thread without).
-    let done = http::observed(
-        "fetch",
-        &req,
-        Box::new(move |result| {
+    let over = http::exchange_over("fetch", &req);
+    let (sink, body) = http::stream::Sink::new(
+        cancel.clone(),
+        Box::new(body::park(cx, state, settle)),
+        Box::new(move |status| {
             drop(upload);
-            worker_cancel.finished();
-            let delivery = Delivery {
-                resolve,
-                reject,
-                signal,
-                bridge,
-                cancel: worker_cancel,
-                result,
-            };
             INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-            // Back onto the JS thread: the pump runs this with the VM lock
-            // held, and only in the context that asked. `resolve`/`reject`
-            // are values of THAT heap; a newer context at the same address
-            // must never call them, and a torn-down one must not get its
-            // queue back.
-            crate::web::schedule_native_from(
-                ctx.ptr(),
-                id,
-                0.0,
-                Box::new(move |g| unsafe { settle(g, delivery) }),
-            );
+            over(status);
         }),
     );
-    let started = http::start(req, (*cancel).clone(), done);
-
-    if let Err(e) = started {
-        cancel.finished();
-        INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-        let err = make_error(g, TYPE_ERR, "", &format!("Failed to fetch: {}", e.message));
-        let _ = call(g, reject, UNDEF, &[err]);
-        crate::ffi::redjs_unprotect(g, resolve);
-        crate::ffi::redjs_unprotect(g, reject);
-        if is_cell(bridge) {
-            listen(g, signal, bridge, false);
-            crate::ffi::redjs_unprotect(g, bridge);
-            crate::ffi::redjs_unprotect(g, signal);
+    body::track(g, &body);
+    if is_cell(plan.signal) {
+        let group = cx.field(fetched_with(cx, plan.signal), "group");
+        if let Some(group) = host_data::<Group>(g, group_class(), group) {
+            group.add(&body);
         }
     }
+    let asked = Asked {
+        body: Some(body),
+        head,
+    };
+    cx.put(state, "asked", host_create(g, asked_class(), UNDEF, asked));
+    http::start_streaming(req, (*cancel).clone(), sink);
     promise
 }
 
@@ -908,21 +877,23 @@ unsafe fn fetch_local(g: *mut c_void, plan: &Plan) -> u64 {
         );
     }
     let mime = fetched.mime.clone();
-    let has_body = plan.method == "GET";
     let resp = create_response(
         g,
         RespData {
-            bytes: Arc::new(if has_body { fetched.bytes } else { Vec::new() }),
+            body: if plan.method == "GET" {
+                Body::Bytes(Arc::new(fetched.bytes), None)
+            } else {
+                Body::Null
+            },
             headers: vec![("content-type".into(), mime)],
             url: plan.url.clone(),
             status: fetched.status,
             status_text: fetched.status_text.to_string(),
             redirected: false,
             kind: "basic",
-            has_body,
-            body_used: false,
             net: None,
         },
+        None,
     );
     resolved_promise(g, resp)
 }
@@ -1073,7 +1044,7 @@ impl BlobDelivery {
                     let resp = create_response(
                         g,
                         RespData {
-                            bytes,
+                            body: Body::Bytes(bytes, None),
                             headers: self.headers,
                             url: self.url,
                             status: self.status,
@@ -1084,10 +1055,9 @@ impl BlobDelivery {
                             },
                             redirected: false,
                             kind: "basic",
-                            has_body: true,
-                            body_used: false,
                             net: None,
                         },
+                        None,
                     );
                     let _ = call(g, self.resolve, UNDEF, &[resp]);
                 }
@@ -1225,6 +1195,7 @@ pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
                 ("text", 0, resp_text),
                 ("json", 0, resp_json),
                 ("blob", 0, resp_blob),
+                ("formData", 0, resp_form_data),
                 ("clone", 0, resp_clone),
             ],
             getters: &[
@@ -1276,6 +1247,9 @@ pub unsafe fn install(g: *mut c_void) -> (crate::capi::JSClassRef, Class) {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod body_tests;
+
+#[cfg(test)]
 mod jsc_tests {
     use crate::api::Context;
     use crate::webapi::testing::*;
@@ -1286,7 +1260,7 @@ mod jsc_tests {
     /// (`web::install`), which normally comes from the host. `fetch` needs it:
     /// results are delivered as native tasks on the pump, and the tests below
     /// also use `setTimeout`.
-    fn fetch_ctx() -> Context {
+    pub(super) fn fetch_ctx() -> Context {
         let c = ctx();
         unsafe {
             crate::web::install(c.raw());
@@ -1296,7 +1270,7 @@ mod jsc_tests {
 
     /// Runs an async body to completion, pumping the scheduler (which is where
     /// a fetch result comes back through) and the microtask queue.
-    fn run(c: &Context, body: &str) -> String {
+    pub(super) fn run(c: &Context, body: &str) -> String {
         s(
             c,
             &format!(
@@ -1308,11 +1282,13 @@ mod jsc_tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             unsafe {
+                crate::glue::rjs_lock(c.raw());
                 crate::web::pump(
                     c.raw(),
                     crate::web::PUMP_TIMERS | crate::web::PUMP_MICROTASKS,
                     core::ptr::null_mut(),
                 );
+                crate::glue::rjs_unlock(c.raw());
             }
             c.drain_microtasks();
             let out = s(c, "globalThis.__out");
@@ -1699,22 +1675,6 @@ mod jsc_tests {
             ),
         );
         assert_eq!(out, "hello world");
-    }
-
-    #[test]
-    fn the_cached_body_and_a_detached_start_callback_survive_collection() {
-        let c = fetch_ctx();
-        assert_eq!(s(&c, "globalThis.ReadableStream = class { constructor(source) { globalThis.savedStart = source.start; } }; \
-            const response = new Response('abc'); String(response.body === response.body)"), "true");
-        assert!(throws(
-            &c,
-            "Object.getOwnPropertyDescriptor(Response.prototype, 'body').get.call(savedStart)"
-        )
-        .contains("non-Response"));
-        c.gc();
-        assert_eq!(s(&c, "const calls = []; savedStart.call(null, { \
-            enqueue(bytes) { calls.push(new TextDecoder().decode(bytes)); }, close() { calls.push('close'); } \
-        }); calls.join(',')"), "abc,close");
     }
 
     #[test]

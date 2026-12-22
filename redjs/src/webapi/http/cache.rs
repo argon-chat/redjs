@@ -627,15 +627,73 @@ pub(crate) fn plan(
     }
 }
 
-/// A hop's network answer. `validating` is the entry a [`Action::Validate`]
-/// asked about. `coded`: `body` is as received (see [`Entry::coded`]).
+fn entry_of(
+    ctx: &Ctx,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    coded: bool,
+) -> Entry {
+    Entry {
+        key: ctx.key.clone(),
+        status,
+        reason: reason.to_string(),
+        request_time: ctx.request_time,
+        response_time: now_secs(),
+        vary: Vec::new(),
+        headers: storable_headers(headers),
+        coded,
+        body: Vec::new(),
+    }
+}
+
+/// How many raw bytes of a body to keep for [`settle`], judged by its head: `None` for an answer
+/// that will not be stored.
+pub(crate) fn wants_body(
+    ctx: Option<&Ctx>,
+    status: u16,
+    headers: &[(String, String)],
+    declared: Option<u64>,
+) -> Option<usize> {
+    let ctx = ctx?;
+    let store = &ctx.store;
+    if ctx.unsafe_method
+        || !ctx.store_ok
+        || !store.writable
+        || status == 304
+        || store.generation.load(Ordering::Acquire) != ctx.generation
+    {
+        return None;
+    }
+    let entry = entry_of(ctx, status, "", headers, true);
+    worth_storing(&entry, headers, declared.unwrap_or(0), store.max_bytes)?;
+    Some((store.max_bytes / 8) as usize)
+}
+
+/// What the cache will report for an answer whose body is still on its way.
+pub(crate) fn expected(ctx: Option<&Ctx>, wants_body: bool) -> Outcome {
+    match ctx {
+        Some(c) if !c.unsafe_method => {
+            if wants_body {
+                Outcome::Stored
+            } else {
+                Outcome::Miss
+            }
+        }
+        _ => Outcome::Off,
+    }
+}
+
+/// A hop's complete network answer. `validating` is the entry a [`Action::Validate`]
+/// asked about. `coded`: `body` is as received (see [`Entry::coded`]). `body`: `None` when it was
+/// not kept, and so cannot be stored.
 pub(crate) fn settle(
     ctx: Option<Ctx>,
     validating: Option<Entry>,
     status: u16,
     reason: &str,
     headers: &[(String, String)],
-    body: &[u8],
+    body: Option<&[u8]>,
     coded: bool,
 ) -> Settled {
     let Some(ctx) = ctx else {
@@ -679,19 +737,13 @@ pub(crate) fn settle(
         store.c.misses.fetch_add(1, Ordering::Relaxed);
         return Settled::Network(Outcome::Miss);
     }
-    let entry = Entry {
-        key: ctx.key.clone(),
-        status,
-        reason: reason.to_string(),
-        request_time: ctx.request_time,
-        response_time: now_secs(),
-        vary: Vec::new(),
-        headers: storable_headers(headers),
-        coded,
-        body: Vec::new(),
-    };
-    match worth_storing(&entry, headers, body.len() as u64, store.max_bytes) {
-        Some(vary) => {
+    let entry = entry_of(&ctx, status, reason, headers, coded);
+    let stored = body.and_then(|body| {
+        let vary = worth_storing(&entry, headers, body.len() as u64, store.max_bytes)?;
+        Some((body, vary))
+    });
+    match stored {
+        Some((body, vary)) => {
             let entry = Entry {
                 vary: vary_digests(&vary, &ctx.request_headers),
                 ..entry
