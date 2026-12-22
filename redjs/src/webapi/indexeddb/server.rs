@@ -194,6 +194,11 @@ pub enum ToServer {
         req: ReqId,
         name: Vec<u16>,
     },
+    /// [`delete_unused`].
+    DeleteUnused {
+        name: Vec<u16>,
+        reply: Sender<Result<bool, String>>,
+    },
     Databases {
         ctx: ContextId,
         req: ReqId,
@@ -519,6 +524,23 @@ pub(super) fn send_for(g: *mut core::ffi::c_void, m: ToServer) {
     if live.contains_key(&inbox.ctx.0) {
         dispatch(Work::Message(inbox.partition(), m, charge));
     }
+}
+
+/// Deletes the context's database `name` if nothing uses it: no connection,
+/// transaction or waiting open or delete. Otherwise answers `false` and leaves
+/// it as it is: no `versionchange` is fired and, unlike `deleteDatabase`,
+/// nothing is queued behind the connections.
+///
+/// # Safety
+/// `g` is a live context, on its thread.
+pub unsafe fn delete_unused(
+    g: *mut core::ffi::c_void,
+    name: &str,
+) -> Receiver<Result<bool, String>> {
+    let (reply, answer) = channel();
+    let name = name.encode_utf16().collect();
+    send_for(g, ToServer::DeleteUnused { name, reply });
+    answer
 }
 
 pub(super) fn gone(ctx: ContextId) {
@@ -870,6 +892,23 @@ impl Server {
         super::inspection::read(&mut *database, query)
     }
 
+    fn delete_unused(&mut self, name: &[u16]) -> Result<bool, String> {
+        if let Some(e) = self.dbs.get_mut(name) {
+            let used = !e.conns.is_empty()
+                || !e.txs.is_empty()
+                || !e.queue.is_empty()
+                || e.active.is_some();
+            if used {
+                return Ok(false);
+            }
+            e.handle = None;
+        }
+        self.backend
+            .delete(name)
+            .map(|_| true)
+            .map_err(|e| from_backend(e).message)
+    }
+
     fn mark(&mut self, db: &[u16]) {
         if !self.dirty.iter().any(|d| d == db) {
             self.dirty.push(db.to_vec());
@@ -902,6 +941,9 @@ impl Server {
                     .queue
                     .push_back(Pending::Delete { ctx, req });
                 self.mark(&name);
+            }
+            ToServer::DeleteUnused { name, reply } => {
+                let _ = reply.send(self.delete_unused(&name));
             }
             ToServer::Databases { ctx, req } => {
                 // The COMMITTED version: a database mid-upgrade reports the
