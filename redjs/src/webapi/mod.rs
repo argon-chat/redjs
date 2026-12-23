@@ -126,6 +126,8 @@ use core::ffi::c_void;
 
 pub use bootstrap::{console_hook, set_console_hook, set_console_hook_active};
 
+#[cfg(feature = "audio")]
+use crate::trim;
 use util::*;
 
 #[cfg(not(feature = "canvas"))]
@@ -265,11 +267,11 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     file::forget(gone);
     file_reader::forget(gone);
     #[cfg(feature = "audio")]
-    {
+    trim::when::<{ trim::WEB_AUDIO.id }>(|| {
         audio::forget(gone);
         mediadevices::forget(gone);
         mediastream::forget(gone);
-    }
+    });
     #[cfg(feature = "workers")]
     messaging::forget(gone);
     compression::forget(gone);
@@ -607,12 +609,14 @@ unsafe fn install_profile(
     }
     #[cfg(feature = "audio")]
     if !worker {
-        audio::install(g, et_proto);
-        // After audio: `navigator.mediaDevices` only ever hands out ids that
-        // `AudioContext.setSinkId` can select, so the two belong together.
-        mediadevices::install(g, et_proto);
-        // MediaStream attaches its nodes to AudioContext and capture to MediaDevices.
-        mediastream::install(g);
+        trim::when::<{ trim::WEB_AUDIO.id }>(|| {
+            audio::install(g, et_proto);
+            // After audio: `navigator.mediaDevices` only ever hands out ids that
+            // `AudioContext.setSinkId` can select, so the two belong together.
+            mediadevices::install(g, et_proto);
+            // MediaStream attaches its nodes to AudioContext and capture to MediaDevices.
+            mediastream::install(g);
+        });
     }
     // `navigator.permissions` answers from whatever `PermissionHost` the
     // embedder installed (possibly none, possibly not yet) — the hook is read
