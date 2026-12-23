@@ -1058,6 +1058,68 @@ outer();",
     );
 }
 
+#[test]
+fn an_async_function_is_one_frame_before_and_after_its_first_await() {
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let seen = names.clone();
+    let session = session(move |pause| {
+        let page = pause.frames(0, 10).unwrap();
+        assert_eq!(page.total as usize, page.list.len());
+        let calls = page.list.iter().map(|at| (at.function.clone(), at.line));
+        seen.borrow_mut().push(calls.collect::<Vec<_>>());
+        Resume::Continue
+    });
+    session.stop_at(1);
+    session.stop_at(3);
+    session.stop_at(6);
+    session.run(
+        "async function inner() {
+  Math.abs(1);
+  await 1;
+  Math.abs(2);
+}
+function value() {
+  return Math.abs(3);
+}
+async function outer(at = value()) { await inner(); }
+outer();",
+    );
+    session.context.drain_microtasks();
+    let at = |name: &str, line: u32| (name.to_owned(), line);
+    let names = names.borrow();
+    assert_eq!(names[0][..2], [at("value", 6), at("outer", 8)]);
+    assert_eq!(names[1][..2], [at("inner", 1), at("outer", 8)]);
+    for calls in names.iter() {
+        let outer = calls.iter().filter(|call| call.0 == "outer").count();
+        assert!(outer <= 1, "{names:?}");
+    }
+    assert_eq!(names[2], [at("inner", 3)]);
+}
+
+#[test]
+fn an_async_function_that_runs_a_generator_is_in_the_stack() {
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let seen = names.clone();
+    let session = session(move |pause| {
+        let page = pause.frames(0, 10).unwrap();
+        let calls = page.list.iter().map(|at| at.function.clone());
+        seen.borrow_mut().push(calls.take(2).collect::<Vec<_>>());
+        Resume::Continue
+    });
+    session.stop_at(1);
+    session.run(
+        "async function* gen() {
+  Math.abs(1);
+  yield 1;
+}
+async function inBody() { gen().next(); }
+async function inDefault(at = gen().next()) {}
+inBody();
+inDefault();",
+    );
+    assert_eq!(*names.borrow(), [["gen", "inBody"], ["gen", "inDefault"]]);
+}
+
 // -- attach, detach, threads ---------------------------------------------------------------------------------
 
 #[test]

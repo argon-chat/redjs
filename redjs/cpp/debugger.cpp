@@ -1200,13 +1200,21 @@ private:
     {
         if (!m_frames.isEmpty())
             return;
+        bool inAsyncBody = false;
         for (RefPtr frame = &currentDebuggerCallFrame(); frame; frame = frame->callerFrame()) {
-            if (!frame->isTailDeleted()) {
+            if (frame->isTailDeleted())
+                inAsyncBody = false;
+            else {
                 auto* codeBlock = codeBlockOf(frame.get()->*reveal(MachineFrame {}));
                 if (!codeBlock)
                     continue;
                 auto* function = dynamicDowncast<FunctionExecutable>(codeBlock->ownerExecutable());
                 if (function && function->isBuiltinFunction())
+                    continue;
+                // Up to its first await, an async function's body runs in a call of its own inside that of the function.
+                auto mode = codeBlock->unlinkedCodeBlock()->parseMode();
+                bool isBody = isAsyncFunctionBodyParseMode(mode) && mode != SourceParseMode::AsyncGeneratorBodyMode;
+                if (std::exchange(inAsyncBody, isBody) && isAsyncFunctionWrapperParseMode(mode))
                     continue;
             }
             m_frames.append(frame);
