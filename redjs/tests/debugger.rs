@@ -1096,6 +1096,30 @@ outer();",
     assert_eq!(names[2], [at("inner", 3)]);
 }
 
+#[test]
+fn an_async_function_that_runs_a_generator_is_in_the_stack() {
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let seen = names.clone();
+    let session = session(move |pause| {
+        let page = pause.frames(0, 10).unwrap();
+        let calls = page.list.iter().map(|at| at.function.clone());
+        seen.borrow_mut().push(calls.take(2).collect::<Vec<_>>());
+        Resume::Continue
+    });
+    session.stop_at(1);
+    session.run(
+        "async function* gen() {
+  Math.abs(1);
+  yield 1;
+}
+async function inBody() { gen().next(); }
+async function inDefault(at = gen().next()) {}
+inBody();
+inDefault();",
+    );
+    assert_eq!(*names.borrow(), [["gen", "inBody"], ["gen", "inDefault"]]);
+}
+
 // -- attach, detach, threads ---------------------------------------------------------------------------------
 
 #[test]

@@ -1213,7 +1213,7 @@ private:
                     continue;
                 // Up to its first await, an async function's body runs in a call of its own inside that of the function.
                 auto mode = codeBlock->unlinkedCodeBlock()->parseMode();
-                bool isBody = isAsyncFunctionBodyParseMode(mode);
+                bool isBody = isAsyncFunctionBodyParseMode(mode) && mode != SourceParseMode::AsyncGeneratorBodyMode;
                 if (std::exchange(inAsyncBody, isBody) && isAsyncFunctionWrapperParseMode(mode))
                     continue;
             }
