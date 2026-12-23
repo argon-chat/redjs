@@ -51,19 +51,12 @@ fn context() -> Context {
 fn names(ctx: &Context) -> BTreeSet<String> {
     let list = ctx
         .eval(
-            "[globalThis, navigator].flatMap((o) =>
-                Object.getOwnPropertyNames(o).filter((n) => o[n] !== undefined)).join()",
+            "[globalThis, navigator, Object.getPrototypeOf(navigator)]
+                .flatMap((o) => Object.getOwnPropertyNames(o)).join()",
         )
         .unwrap();
     let list = ctx.to_rust_string(list).unwrap();
     list.split(',').map(str::to_string).collect()
-}
-
-fn known(name: &str) -> bool {
-    WEB_AUDIO.names.iter().any(|n| match n.strip_suffix('*') {
-        Some(start) => name.starts_with(start),
-        None => name == *n,
-    })
 }
 
 #[test]
@@ -72,30 +65,18 @@ fn a_context_without_web_audio_lacks_the_names_of_the_part() {
     remove(WEB_AUDIO.id);
     assert!(!trim::present::<{ WEB_AUDIO.id }>());
     let cut = context();
-    let said = cut
-        .eval(
-            "(() => {
-                const said = [];
-                console.error = (m) => said.push(m);
-                AudioContext; AudioContext; navigator.mediaDevices;
-                AudioContext = 5;
-                const assigned = AudioContext === 5;
-                delete globalThis.AudioContext;
-                return `${said.length} ${assigned}`;
-            })()",
-        )
-        .unwrap();
-    assert_eq!(cut.to_rust_string(said).unwrap(), "2 true");
-
     let left = names(&cut);
     let gone: Vec<_> = whole.difference(&left).collect();
     assert!(gone.len() > 30, "{gone:?}");
-    let unknown: Vec<_> = gone.into_iter().filter(|n| !known(n)).collect();
+    let unknown: Vec<_> = gone
+        .into_iter()
+        .filter(|n| !WEB_AUDIO.has_name(n))
+        .collect();
     assert!(
         unknown.is_empty(),
         "add these to WEB_AUDIO.names: {unknown:?}"
     );
-    let shared: Vec<_> = left.iter().filter(|n| known(n)).collect();
+    let shared: Vec<_> = left.iter().filter(|n| WEB_AUDIO.has_name(n)).collect();
     assert!(shared.is_empty(), "these stay without the part: {shared:?}");
 
     // SAFETY: this thread made the context, and no JavaScript runs.

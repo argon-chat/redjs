@@ -126,6 +126,7 @@ use core::ffi::c_void;
 
 pub use bootstrap::{console_hook, set_console_hook, set_console_hook_active};
 
+#[cfg(feature = "audio")]
 use crate::trim;
 use util::*;
 
@@ -605,44 +606,17 @@ unsafe fn install_profile(
     }
     if let Some(ext) = gpu_ext::get() {
         ext.install(g, worker);
-    } else if !trim::present::<{ trim::WEB_GPU.id }>() {
-        trim::absent(
-            g,
-            get(g, crate::glue::rjs_global(g), "navigator"),
-            "navigator.",
-            &trim::WEB_GPU,
-            &["gpu"],
-        );
     }
     #[cfg(feature = "audio")]
     if !worker {
-        trim::with::<{ trim::WEB_AUDIO.id }, _>(
-            || {
-                audio::install(g, et_proto);
-                // After audio: `navigator.mediaDevices` only ever hands out ids that
-                // `AudioContext.setSinkId` can select, so the two belong together.
-                mediadevices::install(g, et_proto);
-                // MediaStream attaches its nodes to AudioContext and capture to MediaDevices.
-                mediastream::install(g);
-            },
-            || {
-                let names = [
-                    "AudioContext",
-                    "OfflineAudioContext",
-                    "webkitAudioContext",
-                    "MediaStream",
-                ];
-                trim::absent(g, crate::glue::rjs_global(g), "", &trim::WEB_AUDIO, &names);
-                let navigator = get(g, crate::glue::rjs_global(g), "navigator");
-                trim::absent(
-                    g,
-                    navigator,
-                    "navigator.",
-                    &trim::WEB_AUDIO,
-                    &["mediaDevices"],
-                );
-            },
-        );
+        trim::when::<{ trim::WEB_AUDIO.id }>(|| {
+            audio::install(g, et_proto);
+            // After audio: `navigator.mediaDevices` only ever hands out ids that
+            // `AudioContext.setSinkId` can select, so the two belong together.
+            mediadevices::install(g, et_proto);
+            // MediaStream attaches its nodes to AudioContext and capture to MediaDevices.
+            mediastream::install(g);
+        });
     }
     // `navigator.permissions` answers from whatever `PermissionHost` the
     // embedder installed (possibly none, possibly not yet) — the hook is read

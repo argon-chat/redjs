@@ -27,13 +27,6 @@ fn names(ctx: &Context) -> BTreeSet<String> {
     list.split(',').map(str::to_string).collect()
 }
 
-fn known(name: &str) -> bool {
-    WEB_GPU.names.iter().any(|n| match n.strip_suffix('*') {
-        Some(start) => name.starts_with(start),
-        None => name == *n,
-    })
-}
-
 #[test]
 fn the_part_lists_every_name_webgpu_adds() {
     let without = names(&context());
@@ -41,7 +34,7 @@ fn the_part_lists_every_name_webgpu_adds() {
     let with = names(&context());
     let added: Vec<_> = with.difference(&without).collect();
     assert!(added.len() > 30, "{added:?}");
-    let unknown: Vec<_> = added.into_iter().filter(|n| !known(n)).collect();
+    let unknown: Vec<_> = added.into_iter().filter(|n| !WEB_GPU.has_name(n)).collect();
     assert!(
         unknown.is_empty(),
         "add these to WEB_GPU.names: {unknown:?}"
