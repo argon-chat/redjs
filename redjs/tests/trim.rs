@@ -1,7 +1,7 @@
 //! A context whose Web Audio was cut out: what it lacks is what `WEB_AUDIO.names` says it does. Its own
 //! process, as it edits the table of removed features of the running image.
 // macOS maps the table's segment so that it can never become writable.
-#![cfg(not(target_os = "macos"))]
+#![cfg(not(any(target_os = "macos", redjs_engine_dll)))]
 
 use redjs::api::Context;
 use redjs::trim::{self, WEB_AUDIO};
