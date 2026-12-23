@@ -45,6 +45,7 @@ pub mod realm;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod trampoline;
+pub mod trim;
 pub mod unicode;
 pub mod web;
 pub mod webapi;

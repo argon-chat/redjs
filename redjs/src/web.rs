@@ -32,6 +32,8 @@ use std::time::Instant;
 
 use crate::capi;
 use crate::glue;
+#[cfg(feature = "audio")]
+use crate::trim;
 
 // ---------------------------------------------------------------------------
 // Clock
@@ -283,7 +285,10 @@ pub fn next_work_ms(g: *mut c_void) -> Option<f64> {
     let gc = unsafe { glue::rjs_gc_timers_due_s(g) };
     let gc = (gc >= 0.0).then(|| now_ms() + gc * 1000.0);
     #[cfg(feature = "audio")]
-    let polled = crate::webapi::mediadevices::next_poll_ms(g);
+    let polled = trim::with::<{ trim::WEB_AUDIO.id }, _>(
+        || crate::webapi::mediadevices::next_poll_ms(g),
+        || None,
+    );
     #[cfg(not(feature = "audio"))]
     let polled = None;
     next_scheduled_ms(g)
@@ -1623,15 +1628,17 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
 
     #[cfg(feature = "audio")]
     if flags & PUMP_TIMERS != 0 && !dispatch_stopped(g, flags) {
-        // Web Audio upkeep: firewheel graph update, AudioParam timelines,
-        // scheduled starts/stops, `onended` dispatch.
-        crate::webapi::audio::pump(g);
-        // Device hot-plug polling. Costs two property reads unless something
-        // is actually listening for `devicechange`.
-        crate::webapi::mediadevices::pump(g);
-        // Finished `getUserMedia` opens and devices lost under live tracks.
-        // One relaxed load when there are none.
-        crate::webapi::mediastream::pump(g);
+        trim::when::<{ trim::WEB_AUDIO.id }>(|| {
+            // Web Audio upkeep: firewheel graph update, AudioParam timelines,
+            // scheduled starts/stops, `onended` dispatch.
+            crate::webapi::audio::pump(g);
+            // Device hot-plug polling. Costs two property reads unless something
+            // is actually listening for `devicechange`.
+            crate::webapi::mediadevices::pump(g);
+            // Finished `getUserMedia` opens and devices lost under live tracks.
+            // One relaxed load when there are none.
+            crate::webapi::mediastream::pump(g);
+        });
         if per_task {
             checkpoint(g);
         }

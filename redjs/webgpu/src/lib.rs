@@ -36,8 +36,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Makes every redjs context installed after this call carry `navigator.gpu`.
 pub fn register() {
-    redjs::webapi::gpu_ext::register(&Extension);
-    redjs::web::on_checkpoint(video::expire_elements);
+    redjs::trim::when::<{ redjs::trim::WEB_GPU.id }>(|| {
+        redjs::webapi::gpu_ext::register(&Extension);
+        redjs::web::on_checkpoint(video::expire_elements);
+    });
 }
 
 struct Extension;

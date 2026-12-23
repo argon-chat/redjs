@@ -300,6 +300,10 @@ name = "icu_root"
 required-features = ["icu-root"]
 
 [[test]]
+name = "trim"
+required-features = ["audio"]
+
+[[test]]
 name = "icu_full_data"
 required-features = ["icu-root"]
 
