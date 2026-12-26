@@ -10,6 +10,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSy
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { command, digest, download, extractKnownTar, filesUnder, readPins, ROOT, setup } from "./setup.ts";
+import { stripCodeView } from "./strip-codeview.ts";
 
 const LICENSES = {
   "JavaScriptCore-LGPL.txt": "Source/JavaScriptCore/COPYING.LIB",
@@ -64,7 +65,8 @@ try {
   for (const name of readdirSync(join(full, "lib")).sort()) {
     const library = join(full, "lib", name);
     if (EXTRA_LIBS.has(name) || !statSync(library).isFile()) continue;
-    command([objcopy, "--strip-debug", library, join(root, "lib", name)], toolEnv);
+    if (platform === "windows-amd64") await Bun.write(join(root, "lib", name), stripCodeView(await Bun.file(library).bytes()));
+    else command([objcopy, "--strip-debug", library, join(root, "lib", name)], toolEnv);
   }
   for (const [name, source] of Object.entries(LICENSES)) {
     mkdirSync(join(root, "licenses"), { recursive: true });

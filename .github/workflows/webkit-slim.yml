@@ -12,6 +12,7 @@ on:
     paths:
       - .github/workflows/webkit-slim.yml
       - scripts/slim-webkit.ts
+      - scripts/strip-codeview.ts
       - redjs/pins.txt
 
 permissions:
@@ -105,6 +106,18 @@ jobs:
         with:
           name: webkit-slim-${{ matrix.platform }}
       - run: tar -xzf webkit-slim-${{ matrix.platform }}.tar.gz
+      # An embedder's release build may link with rust-lld and /OPT:SAFEICF, which reads .llvm_addrsig.
+      - name: Safe folding by rust-lld
+        if: runner.os == 'Windows'
+        run: |
+          $lld = "$(rustc --print sysroot)\lib\rustlib\${{ matrix.target }}\bin\rust-lld.exe"
+          $system = 'libcmt', 'libcpmt', 'kernel32', 'advapi32', 'user32', 'shell32', 'ole32', 'winmm', 'ws2_32', 'dbghelp'
+          & $lld -flavor link /dll /force /opt:ref /opt:safeicf /out:folded.dll ($system | % { "/defaultlib:$_" }) `
+            /wholearchive:bun-webkit\lib\JavaScriptCore.lib /wholearchive:bun-webkit\lib\WTF.lib /wholearchive:bun-webkit\lib\bmalloc.lib `
+            bun-webkit\lib\sicuin.lib bun-webkit\lib\sicuuc.lib bun-webkit\lib\sicudt.lib *> folded.log
+          $code = $LASTEXITCODE
+          Select-String -Path folded.log -Pattern '^rust-lld: error' | Select-Object -First 5 | % { $_.Line }
+          exit $code
       - name: Core suite
         working-directory: redjs
         env:
