@@ -52,7 +52,12 @@ pub fn webkit(manifest: &Path, platform: &str, windows: bool, pins: &Pins) -> Pa
         );
     }
     let version = pin(pins, "webkit.version");
+    let full = format!("webkit-{}-{platform}", &version[..12]);
     if let Some(sha256) = slim_sha256(platform, pins) {
+        let fetched = cache_root().join(&full);
+        if webkit_ready(&fetched, pins, windows) {
+            return fetched;
+        }
         return slim_webkit(platform, windows, pins, sha256);
     }
     let (asset, sha256) = if windows {
@@ -68,7 +73,7 @@ pub fn webkit(manifest: &Path, platform: &str, windows: bool, pins: &Pins) -> Pa
         pin(pins, "webkit.tag")
     );
     cached(
-        &format!("webkit-{}-{platform}-debug", &version[..12]),
+        &full,
         &format!("the JavaScriptCore prebuilt {asset}"),
         "or point BUN_WEBKIT_DIR at an extraction of it",
         |dir| webkit_ready(dir, pins, windows),
@@ -117,7 +122,7 @@ fn slim_webkit(platform: &str, windows: bool, pins: &Pins, sha256: &str) -> Path
         pin(pins, "slim.tag")
     );
     cached(
-        &format!("webkit-{}-{platform}", &version[..12]),
+        &format!("webkit-{}-{platform}-slim-{}", &version[..12], &sha256[..8]),
         &format!("the JavaScriptCore prebuilt {asset}"),
         "or point BUN_WEBKIT_DIR at an extraction of it",
         |dir| webkit_ready(dir, pins, windows),
