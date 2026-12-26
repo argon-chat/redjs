@@ -841,8 +841,7 @@ fn profile_dir(out_dir: &Path) -> Option<&Path> {
 /// Dev builds link JavaScriptCore and WTF without their CodeView (1.3 GB), which every consumer
 /// relink would otherwise copy into its PDB. `REDJS_WEBKIT_DEBUG_INFO=1` keeps it.
 fn webkit_without_debug_info(out_dir: &Path, webkit_lib: &Path) -> Option<PathBuf> {
-    println!("cargo:rerun-if-env-changed=REDJS_WEBKIT_DEBUG_INFO");
-    if env::var("REDJS_WEBKIT_DEBUG_INFO").is_ok_and(|v| v == "1") {
+    if fetch::debug_info_wanted() || webkit_lib.parent()?.join("SLIM.txt").is_file() {
         return None;
     }
     if profile_dir(out_dir)?.file_name()? != "debug" {

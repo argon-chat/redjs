@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
-const ROOT = realpathSync(resolve(import.meta.dir, ".."));
+export const ROOT = realpathSync(resolve(import.meta.dir, ".."));
 const decoder = new TextDecoder();
 const TABLE_FILES = ["AOTBuiltinTableAttachments.cpp", "AOTBuiltinTableBuiltins.cpp", "AOTBuiltinTableNames.cpp", "AOTBuiltinTableOverloads.cpp", "AOTBuiltinTableTypes.cpp", "AOTWire.cpp"];
 const TABLE_HEADERS = ["AOTBuiltinTableArrays.h", "AOTBuiltinNameSlots.h", "AOTBuiltinTableEnums.h", "AOTSchemaInlineBuiltins.h"];
@@ -31,7 +31,7 @@ export async function digest(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
-function filesUnder(root: string, directory = root): string[] {
+export function filesUnder(root: string, directory = root): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
     const path = join(directory, entry.name);
     if (entry.isSymbolicLink()) throw new Error(`Unexpected source symlink: ${path}`);
@@ -45,7 +45,7 @@ export async function treeDigest(root: string): Promise<string> {
   return hash.digest("hex");
 }
 
-function command(args: string[]): string {
+export function command(args: string[]): string {
   const result = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`${args[0]} failed: ${decoder.decode(result.stderr)}`);
   return decoder.decode(result.stdout);
@@ -100,7 +100,7 @@ function safeArchivePath(name: string): string[] {
   return parts;
 }
 
-function extractKnownTar(archive: string, destination: string, members: string[] = []) {
+export function extractKnownTar(archive: string, destination: string, members: string[] = []) {
   for (const name of command(["tar", "-tzf", archive]).trimEnd().split("\n")) {
     if (safeArchivePath(name)[0] !== "bun-webkit") throw new Error(`Unexpected WebKit prefix: ${name}`);
   }

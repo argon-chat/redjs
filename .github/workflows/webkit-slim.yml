@@ -1,0 +1,134 @@
+name: Slim WebKit
+
+# Packs the pinned JavaScriptCore prebuilt without debug information (scripts/slim-webkit.ts), runs
+# the core suite against it, and on a `webkit-slim-<engine>-<n>` tag publishes the archives as that
+# release. Then set slim.version, slim.tag and the hashes of its SHA256SUMS in redjs/pins.txt. After
+# an engine bump builds use the full archives until that is done.
+
+on:
+  push:
+    tags: ["webkit-slim-*"]
+  pull_request:
+    paths:
+      - .github/workflows/webkit-slim.yml
+      - scripts/slim-webkit.ts
+      - redjs/pins.txt
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webkit-slim-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  pack:
+    name: Pack (${{ matrix.platform }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-amd64, linux-amd64, linux-arm64, macos-amd64, macos-arm64]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: The tag names the pinned engine
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(awk '$1 == "webkit.version" { print $3 }' redjs/pins.txt)
+          [[ "$GITHUB_REF_NAME" == "webkit-slim-${version:0:12}-"* ]] || {
+            echo "::error::$GITHUB_REF_NAME does not name engine ${version:0:12} (webkit-slim-${version:0:12}-<n>)"
+            exit 1
+          }
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - run: bun scripts/slim-webkit.ts --platform ${{ matrix.platform }} --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webkit-slim-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  test:
+    name: Test (${{ matrix.platform }})
+    needs: [pack]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-amd64, runner: windows-2025, target: x86_64-pc-windows-msvc }
+          - { platform: linux-amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { platform: macos-arm64, runner: macos-latest, target: aarch64-apple-darwin }
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: LLVM
+        if: runner.os == 'Windows'
+        run: |
+          cygpath -w "$PROGRAMFILES/LLVM/bin" >> "$GITHUB_PATH"
+          # The image's MSVC STL can require a newer Clang than the image's LLVM.
+          echo 'CXXFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' >> "$GITHUB_ENV"
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang-20 lld pkg-config libssl-dev
+          echo 'CC=clang-20' >> "$GITHUB_ENV"
+          echo 'CXX=clang++-20' >> "$GITHUB_ENV"
+      - run: rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }} && rustup default 1.100.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: webkit-slim-${{ matrix.platform }}
+      - run: tar -xzf webkit-slim-${{ matrix.platform }}.tar.gz
+      - name: Core suite
+        working-directory: redjs
+        env:
+          BUN_WEBKIT_DIR: ${{ github.workspace }}/bun-webkit
+        run: cargo test --release --locked --target ${{ matrix.target }} --no-default-features
+
+  publish:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: [pack, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz | tee SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "$TAG" \
+            --notes "JavaScriptCore of the oven-sh/WebKit build redjs pins, without debug information. redjs's build script downloads it; see SLIM.txt and licenses/ in each archive." \
+            *.tar.gz SHA256SUMS
