@@ -50,13 +50,10 @@ const configuration = await Bun.file(join(full, "include/cmakeconfig.h")).text()
 if (!configuration.includes(`#define BUN_WEBKIT_VERSION "${version}"`)) throw new Error(`${full} is not engine ${version}`);
 
 const host = /^host: (.+)$/m.exec(command(["rustc", "-vV"]))![1]!.trim();
-const objcopy = join(
-  command(["rustc", "--print", "sysroot"]).trim(),
-  "lib/rustlib",
-  host,
-  "bin",
-  `rust-objcopy${process.platform === "win32" ? ".exe" : ""}`,
-);
+const sysroot = command(["rustc", "--print", "sysroot"]).trim();
+const objcopy = join(sysroot, "lib/rustlib", host, "bin", `rust-objcopy${process.platform === "win32" ? ".exe" : ""}`);
+// On Linux it loads the toolchain's libLLVM.
+process.env.LD_LIBRARY_PATH = join(sysroot, "lib");
 
 mkdirSync(out, { recursive: true });
 const work = mkdtempSync(join(out, ".slim-"));
