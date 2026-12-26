@@ -53,7 +53,7 @@ const host = /^host: (.+)$/m.exec(command(["rustc", "-vV"]))![1]!.trim();
 const sysroot = command(["rustc", "--print", "sysroot"]).trim();
 const objcopy = join(sysroot, "lib/rustlib", host, "bin", `rust-objcopy${process.platform === "win32" ? ".exe" : ""}`);
 // On Linux it loads the toolchain's libLLVM.
-process.env.LD_LIBRARY_PATH = join(sysroot, "lib");
+const toolEnv = { ...process.env, LD_LIBRARY_PATH: join(sysroot, "lib") };
 
 mkdirSync(out, { recursive: true });
 const work = mkdtempSync(join(out, ".slim-"));
@@ -64,7 +64,7 @@ try {
   for (const name of readdirSync(join(full, "lib")).sort()) {
     const library = join(full, "lib", name);
     if (EXTRA_LIBS.has(name) || !statSync(library).isFile()) continue;
-    command([objcopy, "--strip-debug", library, join(root, "lib", name)]);
+    command([objcopy, "--strip-debug", library, join(root, "lib", name)], toolEnv);
   }
   for (const [name, source] of Object.entries(LICENSES)) {
     mkdirSync(join(root, "licenses"), { recursive: true });

@@ -45,8 +45,8 @@ export async function treeDigest(root: string): Promise<string> {
   return hash.digest("hex");
 }
 
-export function command(args: string[]): string {
-  const result = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+export function command(args: string[], env = process.env): string {
+  const result = Bun.spawnSync(args, { env, stdout: "pipe", stderr: "pipe" });
   if (result.exitCode !== 0) throw new Error(`${args[0]} failed: ${decoder.decode(result.stderr)}`);
   return decoder.decode(result.stdout);
 }
