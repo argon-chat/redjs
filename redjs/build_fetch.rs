@@ -52,6 +52,14 @@ pub fn webkit(manifest: &Path, platform: &str, windows: bool, pins: &Pins) -> Pa
         );
     }
     let version = pin(pins, "webkit.version");
+    let full = format!("webkit-{}-{platform}", &version[..12]);
+    if let Some(sha256) = slim_sha256(platform, pins) {
+        let fetched = cache_root().join(&full);
+        if webkit_ready(&fetched, pins, windows) {
+            return fetched;
+        }
+        return slim_webkit(platform, windows, pins, sha256);
+    }
     let (asset, sha256) = if windows {
         (pin(pins, "webkit.asset"), pin(pins, "webkit.sha256"))
     } else {
@@ -65,7 +73,7 @@ pub fn webkit(manifest: &Path, platform: &str, windows: bool, pins: &Pins) -> Pa
         pin(pins, "webkit.tag")
     );
     cached(
-        &format!("webkit-{}-{platform}", &version[..12]),
+        &full,
         &format!("the JavaScriptCore prebuilt {asset}"),
         "or point BUN_WEBKIT_DIR at an extraction of it",
         |dir| webkit_ready(dir, pins, windows),
@@ -83,6 +91,48 @@ pub fn webkit(manifest: &Path, platform: &str, windows: bool, pins: &Pins) -> Pa
                     "{asset} is not engine {version} with webkit.aot = {}",
                     pin(pins, "webkit.aot")
                 ));
+            }
+            Ok(engine)
+        },
+    )
+}
+
+/// The archive without debug information, unless `REDJS_WEBKIT_DEBUG_INFO` asks for the full one or
+/// none is packed for the pinned engine yet.
+fn slim_sha256<'a>(platform: &str, pins: &'a Pins) -> Option<&'a str> {
+    if debug_info_wanted() {
+        return None;
+    }
+    let find = |key: &str| pins.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    (find("slim.version") == Some(pin(pins, "webkit.version")))
+        .then(|| find(&format!("slim.{platform}.sha256")))
+        .flatten()
+}
+
+pub fn debug_info_wanted() -> bool {
+    println!("cargo:rerun-if-env-changed=REDJS_WEBKIT_DEBUG_INFO");
+    env::var("REDJS_WEBKIT_DEBUG_INFO").is_ok_and(|v| v == "1")
+}
+
+fn slim_webkit(platform: &str, windows: bool, pins: &Pins, sha256: &str) -> PathBuf {
+    let version = pin(pins, "webkit.version");
+    let asset = format!("webkit-slim-{platform}.tar.gz");
+    let url = format!(
+        "https://github.com/argon-chat/redjs/releases/download/{}/{asset}",
+        pin(pins, "slim.tag")
+    );
+    cached(
+        &format!("webkit-{}-{platform}-slim-{}", &version[..12], &sha256[..8]),
+        &format!("the JavaScriptCore prebuilt {asset}"),
+        "or point BUN_WEBKIT_DIR at an extraction of it",
+        |dir| webkit_ready(dir, pins, windows),
+        |staging| {
+            let archive = staging.join("archive.tar.gz");
+            download(&[url.as_str()], &archive, Some(sha256))?;
+            let engine = staging.join("engine");
+            extract_tar(&archive, &engine, "bun-webkit", |_| true)?;
+            if !webkit_ready(&engine, pins, windows) {
+                return Err(format!("{asset} is not engine {version}"));
             }
             Ok(engine)
         },

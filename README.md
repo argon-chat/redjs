@@ -60,12 +60,15 @@ a pin change. To use a prebuilt stored elsewhere, set `BUN_WEBKIT_DIR`; the
 build checks it against the same pin.
 
 Without a setup run (a crate from crates.io, for one), the build script fetches
-the same pinned inputs itself, checks the same hashes, and keeps them in a shared
+the pinned inputs itself, checks their hashes, and keeps them in a shared
 cache: `REDJS_CACHE_DIR`, else `redjs` under `%LOCALAPPDATA%`, `~/Library/Caches`
 or `$XDG_CACHE_HOME` (`~/.cache`). `REDJS_PROXY` or `HTTPS_PROXY` sets a proxy;
-with `CARGO_NET_OFFLINE` set it fails instead of downloading. Debug builds on Windows link JavaScriptCore
-and WTF without their debug info; `REDJS_WEBKIT_DEBUG_INFO=1` keeps it, for
-stepping through engine source.
+with `CARGO_NET_OFFLINE` set it fails instead of downloading. JavaScriptCore comes
+from this repository's `webkit-slim-*` releases then: the same libraries without debug
+info, a download of 50 to 75 MB. Until `pins.txt` names such a release for a new engine,
+the build fetches the full archive (about 400 MB, twice that on Linux and macOS).
+`REDJS_WEBKIT_DEBUG_INFO=1` asks for the full one, for stepping through engine source;
+it also keeps the debug info that debug builds on Windows leave out.
 
 Back in the repository root, run `./build.ps1 -Test` to build
 the library, run the Rust suite, and stage the DLL and static library under
