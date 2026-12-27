@@ -334,7 +334,7 @@ required-features = ["aot-compiler"]
 
 [build-dependencies]
 cc = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 # Fetching the pinned native inputs (build_fetch.rs): platform TLS like `fetch`.
 ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

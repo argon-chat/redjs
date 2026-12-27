@@ -557,13 +557,8 @@ fn verify_tree(root: &Path, want: &str, what: &str) -> Result<(), String> {
     files.sort();
     let mut manifest = Sha256::new();
     for (name, path) in files {
-        let mut hash = Sha256::new();
-        io::copy(
-            &mut File::open(&path).map_err(|e| e.to_string())?,
-            &mut hash,
-        )
-        .map_err(|e| e.to_string())?;
-        manifest.update(format!("{}  {name}\n", hex(&hash.finalize())));
+        let hash = Sha256::digest(fs::read(&path).map_err(|e| e.to_string())?);
+        manifest.update(format!("{}  {name}\n", hex(&hash)));
     }
     let have = hex(&manifest.finalize());
     if have != want {

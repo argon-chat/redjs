@@ -313,7 +313,8 @@ fn main() {
                 fs::read(inc.join("JavaScriptCore/aot/AOTWire.cpp"))
                     .expect("AOT schema hash missing"),
             );
-            println!("cargo:rustc-env=REDJS_AOT_TABLE_ID={:x}", hash.finalize());
+            let id: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            println!("cargo:rustc-env=REDJS_AOT_TABLE_ID={id}");
             glue.file("cpp/aot.cpp");
         }
         glue.include(inc.join("JavaScriptCore"))
