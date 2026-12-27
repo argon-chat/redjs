@@ -127,7 +127,7 @@ urlpattern = "0.6.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Optional UPower system D-Bus provider. Async acquisition / signals run on a
 # cancellable native worker, independently of the app's network runtime.
-zbus = { version = "5.19.0", default-features = false, features = ["async-io"], optional = true }
+zbus = { version = "6.9", default-features = false, features = ["default-rt"], optional = true }
 futures-lite = { version = "2.6", optional = true }
 async-channel = { version = "2.5", optional = true }
 

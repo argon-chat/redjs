@@ -72,8 +72,8 @@ pub(super) mod native {
     use super::*;
     use crate::context::ContextId;
     use futures_lite::{future, stream, StreamExt};
-    use std::{collections::HashMap, time::Duration};
-    use zbus::{message::Type, zvariant::OwnedValue, Connection, MatchRule, MessageStream};
+    use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
+    use zbus::{message::Type, Connection, MatchRule, MessageStream, OwnedVariant};
 
     const SERVICE: &str = "org.freedesktop.UPower";
     const DISPLAY: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
@@ -107,7 +107,9 @@ pub(super) mod native {
                 &(DEVICE,),
             )
             .await?;
-        let props = reply.body().deserialize::<HashMap<String, OwnedValue>>()?;
+        let props = reply
+            .body()
+            .deserialize::<HashMap<String, OwnedVariant>>()?;
         Ok(DisplayDevice {
             present: props
                 .get("IsPresent")
@@ -138,30 +140,32 @@ pub(super) mod native {
     }
 
     async fn monitor(id: ContextId) -> zbus::Result<()> {
-        let connection = zbus::connection::Builder::system()?
+        let connection = zbus::connection::Builder::system()
             .method_timeout(Duration::from_secs(3))
             .build()
             .await?;
         let property_rule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(SERVICE)?
-            .path(DISPLAY)?
-            .interface(PROPERTIES)?
-            .member("PropertiesChanged")?
-            .arg(0, DEVICE)?
-            .build();
+            .sender(SERVICE)
+            .path(DISPLAY)
+            .interface(PROPERTIES)
+            .member("PropertiesChanged")
+            .arg(0, DEVICE)
+            .build()?;
         let owner_rule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender("org.freedesktop.DBus")?
-            .interface("org.freedesktop.DBus")?
-            .member("NameOwnerChanged")?
-            .arg(0, SERVICE)?
-            .build();
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .arg(0, SERVICE)
+            .build()?;
         // Subscribe before reading, so a change during the initial GetAll is
         // observed. The two bounded streams also cover daemon exit / restart.
         let properties =
-            MessageStream::for_match_rule(property_rule, &connection, Some(16)).await?;
-        let owners = MessageStream::for_match_rule(owner_rule, &connection, Some(4)).await?;
+            MessageStream::for_match_rule(property_rule, &connection, NonZeroUsize::new(16))
+                .await?;
+        let owners =
+            MessageStream::for_match_rule(owner_rule, &connection, NonZeroUsize::new(4)).await?;
         let mut changes = stream::or(properties, owners);
         publish(id, snapshot(&connection).await.unwrap_or_default());
         while let Some(change) = changes.next().await {
