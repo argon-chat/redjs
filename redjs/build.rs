@@ -1060,16 +1060,25 @@ fn extern_c_names(text: &str) -> Vec<String> {
     names
 }
 
+/// The compiler goes to cc through its environment variable: with `Build::compiler` it does not look at
+/// RUSTC_WRAPPER, and sccache never sees the C++.
 fn native_build(cpp: bool, windows: bool) -> cc::Build {
+    let variable = if cpp { "CXX" } else { "CC" };
+    let compiler = match (windows, cpp) {
+        (true, _) => "clang-cl".to_owned(),
+        (_, true) => env::var(variable).unwrap_or_else(|_| "clang++".into()),
+        (_, false) => env::var(variable).unwrap_or_else(|_| "clang".into()),
+    };
+    env::set_var(
+        format!("{variable}_{}", env::var("TARGET").unwrap()),
+        compiler,
+    );
     let mut build = cc::Build::new();
     build.cpp(cpp);
     if windows {
-        build.compiler("clang-cl").static_crt(true);
+        build.static_crt(true);
     } else {
-        let variable = if cpp { "CXX" } else { "CC" };
-        let compiler =
-            env::var(variable).unwrap_or_else(|_| if cpp { "clang++" } else { "clang" }.into());
-        build.compiler(compiler).pic(true);
+        build.pic(true);
     }
     build
 }
