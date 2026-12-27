@@ -5691,9 +5691,17 @@ pub unsafe fn pump(g: *mut c_void) {
         super::events::dispatch(g, obj, super::events::new_trusted_event(g, "ended"));
         crate::ffi::redjs_unprotect(g, obj);
     }
+    // `complete` closes the context, so its listeners hear of "running" first.
+    if !rendered.is_empty() {
+        tell_states(g);
+    }
     for engine in rendered {
         offline::complete(g, engine);
     }
+    tell_states(g);
+}
+
+unsafe fn tell_states(g: *mut c_void) {
     let changed: Vec<u64> = {
         let mut all = state_changes().lock().unwrap();
         let mine = all
@@ -7498,7 +7506,7 @@ mod jsc_tests {
                    JSON.stringify([__before, __buffer.numberOfChannels, __buffer.length, __buffer.sampleRate,
                      at(0.02), at(0.045), at(0.08), at(0.099), __o.state, __o.currentTime, __log]) }"
             ),
-            r#"[["suspended",4800,0,true],2,4800,48000,0,0,0.25,0.25,"closed",0.1,["complete:4800","closed"]]"#
+            r#"[["suspended",4800,0,true],2,4800,48000,0,0,0.25,0.25,"closed",0.1,["running","complete:4800","closed"]]"#
         );
         ok(
             &c,
