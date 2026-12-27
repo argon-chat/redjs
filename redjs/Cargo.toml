@@ -277,6 +277,10 @@ name = "wpt_idb"
 harness = false
 required-features = ["indexeddb", "workers"]
 
+[[test]]
+name = "wpt_webcrypto"
+required-features = ["webcrypto"]
+
 # Dexie / idb / idb-keyval / localForage, vendored unmodified in tests/libs/.
 [[test]]
 name = "idb_libs"
