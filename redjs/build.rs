@@ -138,8 +138,27 @@ fn main() {
 
     println!("cargo:rustc-check-cfg=cfg(redjs_icu_root)");
     // docs.rs builds offline and links nothing.
-    if env::var_os("DOCS_RS").is_some() {
+    if cfg!(feature = "no-jsc") || env::var_os("DOCS_RS").is_some() {
         println!("cargo:rustc-check-cfg=cfg(redjs_engine_dll)");
+        if windows && cfg!(feature = "icu-root") && env::var_os("DOCS_RS").is_none() {
+            let webkit = fetch::webkit(&manifest, platform, windows, &pins);
+            check_prebuilt(&webkit, &pins);
+            let lib = webkit.join("lib");
+            link_icu_root(
+                &manifest,
+                &out_dir,
+                &lib,
+                windows,
+                &target_arch,
+                platform,
+                &pins,
+            );
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            println!("cargo:rustc-link-search=native={}", out_dir.display());
+            for name in ["sicuin", "sicuuc", ICU_ROOT_LIB] {
+                println!("cargo:rustc-link-lib=static={name}");
+            }
+        }
         return;
     }
     if windows
@@ -785,6 +804,12 @@ fn link_icu_root(
         .collect();
 
     let full = icu::read(&library, windows);
+    let major = full
+        .symbol
+        .trim_start_matches("icudt")
+        .trim_end_matches("_dat");
+    println!("cargo:icu_major={major}");
+    println!("cargo:rustc-env=REDJS_ICU_MAJOR={major}");
     let root = icu::subset(&full, &keep);
     let hash = icu::sha256(&root);
     let key = format!("icu.root.{platform}.sha256");

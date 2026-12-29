@@ -24,13 +24,13 @@ use crate::glue;
 
 pub struct UrlData {
     pub url: ::url::Url,
-    /// Cached searchParams instance (protected), 0 until first access.
+    /// Cached searchParams instance, 0 until first access.
     pub usp: u64,
 }
 
 pub struct UspData {
     pub list: Vec<(String, String)>,
-    /// Parent URL host object (protected) — mutations serialize back into it.
+    /// Parent URL host object — mutations serialize back into it.
     pub parent: u64,
 }
 
@@ -252,8 +252,17 @@ unsafe fn get_search_params(g: *mut c_void, cf: *mut c_void) -> u64 {
             .collect();
         let parent = cf_this(cf);
         let usp = host_create(g, st.usp_class, st.usp.proto, UspData { list, parent });
-        crate::ffi::redjs_protect(g, usp);
-        crate::ffi::redjs_protect(g, parent); // keep the pair alive together
+        #[cfg(feature = "no-jsc")]
+        {
+            // The mini GC traces private slots. Two permanent pins would leak the pair.
+            glue::rjs_define(g, parent, st.s_usp, usp, 0);
+            glue::rjs_define(g, usp, st.s_usp, parent, 0);
+        }
+        #[cfg(not(feature = "no-jsc"))]
+        {
+            crate::ffi::redjs_protect(g, usp);
+            crate::ffi::redjs_protect(g, parent);
+        }
         d.usp = usp;
     }
     d.usp

@@ -8,6 +8,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::glue;
 
+/// The embedder's thread-local owner of a worker or worklet image.
+///
+/// # Safety
+/// The registered context must stay live and pinned until the owner is dropped on this thread.
+#[cfg(feature = "no-jsc")]
+pub unsafe trait ScriptRuntime {
+    fn context(&mut self) -> *mut c_void;
+    fn evaluate(&mut self) -> Result<(), String>;
+    fn after_wave(&mut self);
+}
+
 pub fn spawn<T: Send + 'static>(
     name: String,
     run: impl FnOnce() -> T + Send + 'static,
@@ -48,7 +59,7 @@ pub unsafe fn run_loop(
     waker: &crate::web::Waker,
     max_wait_ms: f64,
     done: impl Fn() -> bool,
-    running: impl Fn(bool),
+    mut running: impl FnMut(bool),
 ) {
     use crate::web;
     let flags = web::PUMP_TIMERS | web::PUMP_MICROTASKS | web::PUMP_CHECKPOINT_PER_TASK;

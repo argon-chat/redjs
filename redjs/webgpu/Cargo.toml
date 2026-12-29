@@ -8,6 +8,9 @@ repository = "https://github.com/argon-chat/redjs"
 homepage = "https://skathi.land"
 exclude = ["/examples", "/testdata", "src/tests.rs", "src/*_tests.rs"]
 
+[features]
+no-jsc = ["redjs/no-jsc"]
+
 [dependencies]
 redjs = { path = "..", version = "0.16.0", default-features = false, features = ["canvas"] }
 # The wgpu gpui builds on; a host can inject its existing Device/Queue without a second GPU backend.

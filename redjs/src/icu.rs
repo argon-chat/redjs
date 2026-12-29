@@ -24,6 +24,9 @@ pub enum Linked {
     Root,
     /// The operating system's ICU (macOS).
     System,
+    /// The embedder supplies its own internationalization support.
+    #[cfg(feature = "no-jsc")]
+    External,
 }
 
 impl Linked {
@@ -32,10 +35,15 @@ impl Linked {
             Linked::Full => "full",
             Linked::Root => "root",
             Linked::System => "system",
+            #[cfg(feature = "no-jsc")]
+            Linked::External => "external",
         }
     }
 }
 
+#[cfg(all(feature = "no-jsc", not(redjs_icu_root)))]
+pub const LINKED: Linked = Linked::External;
+#[cfg(any(not(feature = "no-jsc"), redjs_icu_root))]
 pub const LINKED: Linked = if cfg!(target_os = "macos") {
     Linked::System
 } else if cfg!(redjs_icu_root) {
@@ -50,14 +58,69 @@ pub(crate) fn mark_initialized() {
     INITIALIZED.store(true, Ordering::Release);
 }
 
+#[cfg(all(feature = "no-jsc", redjs_icu_root))]
+mod standalone {
+    use std::sync::{Mutex, OnceLock};
+
+    extern "C" {
+        #[link_name = concat!("icudt", env!("REDJS_ICU_MAJOR"), "_dat")]
+        static ROOT: u8;
+        #[link_name = concat!("udata_setCommonData_", env!("REDJS_ICU_MAJOR"))]
+        fn set_data(data: *const u8, status: *mut i32);
+    }
+
+    static DATA: Mutex<Option<&'static [u8]>> = Mutex::new(None);
+
+    pub(super) fn linked() -> *const u8 {
+        core::ptr::addr_of!(ROOT)
+    }
+
+    pub(super) fn install(data: &'static [u8]) -> Result<(), String> {
+        let mut slot = DATA.lock().unwrap();
+        if super::INITIALIZED.load(super::Ordering::Acquire) {
+            return Err("Supply ICU data before creating the first context.".into());
+        }
+        *slot = Some(data);
+        Ok(())
+    }
+
+    /// Register the embedder's package before the built-in root data, once per process.
+    pub fn initialize() -> Result<(), String> {
+        static READY: OnceLock<Result<(), String>> = OnceLock::new();
+        READY
+            .get_or_init(|| {
+                let data = DATA.lock().unwrap();
+                super::mark_initialized();
+                for ptr in data.iter().map(|bytes| bytes.as_ptr()).chain([linked()]) {
+                    let mut status = 0;
+                    // SAFETY: both packages are validated, aligned and live for the process lifetime.
+                    unsafe { set_data(ptr, &mut status) };
+                    if status > 0 {
+                        return Err(format!(
+                            "Cannot initialize ICU data (error {status}). Rebuild the application."
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .clone()
+    }
+}
+
+#[cfg(all(feature = "no-jsc", redjs_icu_root))]
+pub use standalone::initialize;
+
 /// The linked package's name, e.g. `icudt79l`; its full data file is `<name>.dat`. `None` with the system ICU.
 pub fn package() -> Option<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root))))]
     return None;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
     // SAFETY: the linked package is a valid ICU package (the prebuilt's own, or the `icu-root`
     // subset of it); only its header, first TOC entry and first name are read.
     unsafe {
+        #[cfg(all(feature = "no-jsc", redjs_icu_root))]
+        let linked = standalone::linked();
+        #[cfg(not(all(feature = "no-jsc", redjs_icu_root)))]
         let linked = crate::glue::rjs_icu_linked_data() as *const u8;
         let size = u16::from_le_bytes([*linked, *linked.add(1)]) as usize;
         let start = core::slice::from_raw_parts(linked, size + 8);
@@ -76,12 +139,14 @@ pub fn package() -> Option<String> {
 /// Hands ICU a common-data package of this engine's ICU (`<package>.dat`, as the prebuilt stores
 /// it), searched before the linked data. Only before the first context.
 pub fn set_common_data(data: &'static [u8]) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root))))]
     {
         let _ = data;
-        return Err("this engine uses the system ICU, which takes no data".into());
+        return Err(
+            "This build has no linked ICU package. Use a build with bundled ICU data.".into(),
+        );
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
     {
         if INITIALIZED.load(Ordering::Acquire) {
             return Err(
@@ -109,8 +174,13 @@ pub fn set_common_data(data: &'static [u8]) -> Result<(), String> {
                 );
             }
         }
-        unsafe { crate::glue::rjs_icu_set_common_data(data.as_ptr().cast()) };
-        Ok(())
+        #[cfg(all(feature = "no-jsc", redjs_icu_root))]
+        return standalone::install(data);
+        #[cfg(not(all(feature = "no-jsc", redjs_icu_root)))]
+        {
+            unsafe { crate::glue::rjs_icu_set_common_data(data.as_ptr().cast()) };
+            Ok(())
+        }
     }
 }
 
@@ -186,7 +256,7 @@ impl<'a> Toc<'a> {
 // macOS uses the operating system's libicucore and has no compressed data
 // dictionary. Keep the embedding anchor available without referring to the
 // static-ICU symbols that only the Windows/Linux prebuilts provide.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root))))]
 #[no_mangle]
 pub unsafe extern "C" fn bun_icu_maybe_decompress(
     pointer: *const core::ffi::c_void,
@@ -195,10 +265,10 @@ pub unsafe extern "C" fn bun_icu_maybe_decompress(
     pointer
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
 pub use compressed::bun_icu_maybe_decompress;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
 mod compressed {
     use core::ffi::c_void;
     use std::collections::HashMap;

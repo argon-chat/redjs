@@ -55,21 +55,86 @@ pub type ContentReadFn = unsafe extern "C" fn(
     sink_ctx: *mut c_void,
 ) -> i32;
 
-fn providers() -> &'static Mutex<HashMap<usize, ContentReadFn>> {
-    static P: OnceLock<Mutex<HashMap<usize, ContentReadFn>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+enum Provider {
+    Host(ContentReadFn),
+    #[cfg(feature = "no-jsc")]
+    Package(fn(&str) -> Option<&'static [u8]>),
+}
+
+impl Provider {
+    fn read(self, key: &str) -> Option<Vec<u8>> {
+        match self {
+            Provider::Host(read) => {
+                let mut bytes = Vec::new();
+                // SAFETY: the host reads the key synchronously and the sink borrows this vector.
+                let rc = unsafe {
+                    read(
+                        key.as_ptr(),
+                        key.len(),
+                        vec_sink,
+                        &mut bytes as *mut Vec<u8> as *mut c_void,
+                    )
+                };
+                if rc != 0 {
+                    return None;
+                }
+                Some(bytes)
+            }
+            #[cfg(feature = "no-jsc")]
+            Provider::Package(read) => read(key).map(<[u8]>::to_vec),
+        }
+    }
+}
+
+fn providers() -> &'static Mutex<HashMap<usize, Provider>> {
+    static P: OnceLock<Mutex<HashMap<usize, Provider>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[test]
+fn content_provider_distinguishes_empty_content_from_an_unhandled_key() {
+    unsafe extern "C" fn read(
+        path: *const u8,
+        len: usize,
+        sink: ContentSinkFn,
+        ctx: *mut c_void,
+    ) -> i32 {
+        // SAFETY: Provider::read holds both the key and destination through the callback.
+        unsafe {
+            match std::slice::from_raw_parts(path, len) {
+                b"empty" => sink(ctx, std::ptr::null(), 0),
+                b"file" => sink(ctx, b"hello".as_ptr(), 5),
+                _ => return 1,
+            }
+        }
+        0
+    }
+    let provider = Provider::Host(read);
+    assert_eq!(provider.read("empty"), Some(vec![]));
+    assert_eq!(provider.read("file").unwrap(), b"hello");
+    assert_eq!(provider.read("missing"), None);
 }
 
 pub fn set_content_provider(g: *mut c_void, read: Option<ContentReadFn>) {
     let mut map = providers().lock().unwrap();
     match read {
         Some(f) => {
-            map.insert(g as usize, f);
+            map.insert(g as usize, Provider::Host(f));
         }
         None => {
             map.remove(&(g as usize));
         }
     }
+}
+
+/// Serve local URLs only from the mapped application package, with no disk fallback.
+#[cfg(feature = "no-jsc")]
+pub fn set_package_provider(g: *mut c_void, read: fn(&str) -> Option<&'static [u8]>) {
+    providers()
+        .lock()
+        .unwrap()
+        .insert(g as usize, Provider::Package(read));
 }
 
 fn bases() -> &'static Mutex<HashMap<usize, ::url::Url>> {
@@ -91,7 +156,7 @@ pub(crate) fn forget(gone: crate::context::Gone) {
     bases().lock().unwrap().remove(&gone.key);
 }
 
-fn get_content_provider(g: *mut c_void) -> Option<ContentReadFn> {
+fn get_content_provider(g: *mut c_void) -> Option<Provider> {
     providers().lock().unwrap().get(&(g as usize)).copied()
 }
 
@@ -100,7 +165,7 @@ fn get_content_provider(g: *mut c_void) -> Option<ContentReadFn> {
 #[derive(Clone, Default)]
 pub(crate) struct Source {
     pub roots: Roots,
-    pub provider: Option<ContentReadFn>,
+    provider: Option<Provider>,
 }
 
 #[cfg(feature = "workers")]
@@ -117,7 +182,12 @@ pub(crate) fn set_source(g: *mut c_void, source: &Source) {
         .lock()
         .unwrap()
         .insert(g as usize, source.roots.clone());
-    set_content_provider(g, source.provider);
+    match source.provider {
+        Some(Provider::Host(read)) => set_content_provider(g, Some(read)),
+        #[cfg(feature = "no-jsc")]
+        Some(Provider::Package(read)) => set_package_provider(g, read),
+        None => set_content_provider(g, None),
+    }
 }
 
 /// `url` as seen from `base`: the path it names when it is local to `base`'s origin.
@@ -132,35 +202,21 @@ fn path_key(base: &::url::Url, url: &str) -> Option<String> {
 }
 
 /// The bytes of an app file by its content key (`dir/file.js`): the provider first, then the roots.
-#[cfg(feature = "workers")]
+#[cfg(all(feature = "workers", not(feature = "no-jsc")))]
 pub(crate) fn read_key(source: &Source, key: &str) -> Option<Vec<u8>> {
-    if let Some(read) = source.provider {
-        if let Some(key) = clean_relative(key) {
-            let mut bytes: Vec<u8> = Vec::new();
-            // SAFETY: the embedder's provider, called as `fetch_url` calls it.
-            let rc = unsafe {
-                read(
-                    key.as_ptr(),
-                    key.len(),
-                    vec_sink,
-                    &mut bytes as *mut Vec<u8> as *mut c_void,
-                )
-            };
-            if rc == 0 {
-                return Some(bytes);
-            }
+    let key = clean_relative(key)?;
+    if let Some(provider) = source.provider {
+        if let Some(bytes) = provider.read(&key) {
+            return Some(bytes);
         }
     }
-    if clean_relative(key).is_none() {
-        return None;
-    }
-    let path = resolve_local(&source.roots, key)?;
+    let path = resolve_local(&source.roots, &key)?;
     std::fs::read(path).ok()
 }
 
 /// The bytes `url` names for a script loaded from `base`: a `data:` URL, or a file of `base`'s
 /// origin through `source`.
-#[cfg(feature = "workers")]
+#[cfg(all(feature = "workers", not(feature = "no-jsc")))]
 pub(crate) fn read_script(source: &Source, base: &::url::Url, url: &::url::Url) -> Option<Vec<u8>> {
     if url.scheme() == "data" {
         let f = fetch_data_uri(&url.as_str()["data:".len()..]);
@@ -301,36 +357,30 @@ pub(super) fn fetch_document(g: *mut c_void, url: &str) -> (Fetched, Option<Docu
         },
         None => url,
     };
-    // Host content provider: content-relative reads are served by the embedder's registered
-    // provider (bank or loose files). A miss falls through to the on-disk resolution below
-    // (absolute paths, dev layouts without a provider).
-    if let Some(read) = get_content_provider(g) {
-        if let Some(key) = clean_relative(url) {
-            let mut bytes: Vec<u8> = Vec::new();
-            let rc = unsafe {
-                read(
-                    key.as_ptr(),
-                    key.len(),
-                    vec_sink,
-                    &mut bytes as *mut Vec<u8> as *mut c_void,
-                )
-            };
-            if rc == 0 {
-                return (
-                    Fetched {
-                        ok: true,
-                        status: 200,
-                        status_text: "OK",
-                        mime: guess_content_type(&key).to_string(),
-                        bytes,
-                    },
-                    Some(DocumentSource::Content(key)),
-                );
-            }
-        }
+    let provider = get_content_provider(g);
+    let content = provider.and_then(|read| {
+        let key = clean_relative(url)?;
+        let bytes = read.read(&key)?;
+        Some((key, bytes))
+    });
+    if let Some((key, bytes)) = content {
+        return (
+            Fetched {
+                ok: true,
+                status: 200,
+                status_text: "OK",
+                mime: guess_content_type(&key).to_string(),
+                bytes,
+            },
+            Some(DocumentSource::Content(key)),
+        );
     }
-    let r = get_roots(g);
-    match resolve_local(&r, url).and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
+    let path = match provider {
+        #[cfg(feature = "no-jsc")]
+        Some(Provider::Package(_)) => None,
+        _ => resolve_local(&get_roots(g), url),
+    };
+    match path.and_then(|p| std::fs::read(&p).ok().map(|b| (p, b))) {
         Some((path, bytes)) => (
             Fetched {
                 ok: true,

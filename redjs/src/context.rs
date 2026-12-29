@@ -184,6 +184,13 @@ pub fn is_live(id: ContextId) -> bool {
     table().lock().unwrap().values().any(|e| e.id == id.0)
 }
 
+/// # Safety
+/// The caller owns a live native context and must keep it valid through this call.
+#[cfg(feature = "no-jsc")]
+pub unsafe fn release_native(g: *mut c_void) {
+    release_live(g)
+}
+
 /// Releases embedding handles while the VM can still release its atoms.
 pub(crate) unsafe fn release_live(g: *mut c_void) {
     #[cfg(feature = "debugger")]

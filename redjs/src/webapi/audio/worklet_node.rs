@@ -15,26 +15,37 @@ pub(super) struct Classes {
     port_cls: crate::capi::JSClassRef,
 }
 
-/// One context's worklet: its thread, what its modules registered, and the loads in flight.
+/// A context's worklet scopes, their processors and the loads in flight.
 pub(super) struct Host {
-    scope: Scope,
-    processors: HashMap<String, Vec<ParamInfo>>,
+    scopes: HashMap<u64, Scope>,
+    processors: HashMap<String, (u64, Vec<ParamInfo>)>,
     /// `addModule()` promises' resolve and reject functions, protected.
     loads: HashMap<u64, (u64, u64)>,
     next_load: u64,
 }
 
 impl Host {
+    fn scope_key(id: u64) -> u64 {
+        // An image-only VM owns one linked module. JSC shares one scope across all loads.
+        if cfg!(feature = "no-jsc") {
+            id
+        } else {
+            0
+        }
+    }
+
     pub fn waiting(&self) -> bool {
-        !self.loads.is_empty() || self.scope.has_replies()
+        !self.loads.is_empty() || self.scopes.values().any(Scope::has_replies)
     }
 
     pub fn forget(&self, node: u64) {
-        self.scope.send(Command::Drop { node });
+        for scope in self.scopes.values() {
+            scope.send(Command::Drop { node });
+        }
     }
 
     pub fn take_replies(&self) -> Vec<Reply> {
-        self.scope.take_replies()
+        self.scopes.values().flat_map(Scope::take_replies).collect()
     }
 }
 
@@ -42,21 +53,40 @@ struct WorkletHandle(u64);
 
 struct PortHandle {
     node: u64,
+    scope: u64,
     closed: bool,
 }
 
-/// `load(worklet, url, source)`, the end of `addModule()` once the module's text is fetched.
+#[cfg(not(feature = "no-jsc"))]
 #[crate::host_fn]
 unsafe fn load(g: *mut c_void, cf: *mut c_void) -> u64 {
-    let c = classes(g);
-    let Some(engine) =
-        host_data::<WorkletHandle>(g, c.js_worklet.worklet_cls, cf_arg(cf, 0)).map(|h| h.0)
-    else {
-        return throw_type_error(g, "AudioWorklet.addModule called on wrong this");
-    };
     let (Some(url), Some(source)) = (read_string(g, cf_arg(cf, 1)), read_string(g, cf_arg(cf, 2)))
     else {
         return UNDEF;
+    };
+    load_module(g, cf_arg(cf, 0), url, Some(source))
+}
+
+#[cfg(feature = "no-jsc")]
+#[crate::host_fn]
+unsafe fn add_module(g: *mut c_void, cf: *mut c_void) -> u64 {
+    let Ok(value) = to_js_string(g, cf_arg(cf, 0)) else {
+        return UNDEF;
+    };
+    let url = read_string(g, value).unwrap_or_default();
+    #[cfg(feature = "workers")]
+    if let Some(url) = super::super::worker::script_url(g, &url) {
+        return load_module(g, cf_this(cf), url, Some(String::new()));
+    }
+    load_module(g, cf_this(cf), url, None)
+}
+
+unsafe fn load_module(g: *mut c_void, worklet: u64, url: String, source: Option<String>) -> u64 {
+    let c = classes(g);
+    let Some(engine) =
+        host_data::<WorkletHandle>(g, c.js_worklet.worklet_cls, worklet).map(|h| h.0)
+    else {
+        return throw_type_error(g, "AudioWorklet.addModule called on wrong this");
     };
     let (mut resolve, mut reject, mut promise) = (UNDEF, UNDEF, UNDEF);
     if crate::ffi::redjs_promise_create(g, &mut resolve, &mut reject, &mut promise) != 0 {
@@ -74,28 +104,40 @@ unsafe fn load(g: *mut c_void, cf: *mut c_void) -> u64 {
                 "an OfflineAudioContext has no audio worklet on this host.",
             )),
             Some(eng) => {
-                if eng.worklet.is_none() {
+                if let Some(source) = source {
                     let rate = if eng.sample_rate == 0 {
                         48_000
                     } else {
                         eng.sample_rate
                     };
-                    eng.worklet = Scope::spawn(rate).map(|scope| Host {
-                        scope,
+                    let host = eng.worklet.get_or_insert_with(|| Host {
+                        scopes: HashMap::new(),
                         processors: HashMap::new(),
                         loads: HashMap::new(),
                         next_load: 1,
                     });
-                }
-                match eng.worklet.as_mut() {
-                    None => Some(("AbortError", "the worklet's thread could not be started.")),
-                    Some(host) => {
-                        let id = host.next_load;
-                        host.next_load += 1;
-                        host.loads.insert(id, (resolve, reject));
-                        host.scope.send(Command::Module { id, url, source });
-                        None
+                    let id = host.next_load;
+                    host.next_load += 1;
+                    let key = Host::scope_key(id);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = host.scopes.entry(key)
+                    {
+                        if let Some(scope) = Scope::spawn(rate) {
+                            slot.insert(scope);
+                        }
                     }
+                    match host.scopes.get(&key) {
+                        None => Some(("AbortError", "the worklet's thread could not be started.")),
+                        Some(scope) => {
+                            host.loads.insert(id, (resolve, reject));
+                            scope.send(Command::Module { id, url, source });
+                            None
+                        }
+                    }
+                } else {
+                    Some((
+                        "AbortError",
+                        "package the worklet module with its native image.",
+                    ))
                 }
             }
         }
@@ -118,6 +160,7 @@ unsafe fn load(g: *mut c_void, cf: *mut c_void) -> u64 {
 }
 
 /// The promises and the JS callbacks have to be all JS: the fetch, then the text, then `load`.
+#[cfg(not(feature = "no-jsc"))]
 const ADD_MODULE: &str = "(function (load) { return function addModule(moduleURL) { \
     const worklet = this; \
     return fetch(moduleURL).then(function (response) { \
@@ -237,20 +280,23 @@ unsafe fn node_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         return UNDEF;
     };
 
-    let params: Option<Vec<(String, f64, f64, f64)>> = {
+    let registration = {
         let gl = glob().lock().unwrap();
         gl.engines
             .get(&engine)
             .and_then(|e| e.worklet.as_ref())
             .and_then(|host| host.processors.get(&name))
-            .map(|params| {
-                params
-                    .iter()
-                    .map(|p| (p.name.clone(), p.default, p.min, p.max))
-                    .collect()
+            .map(|(scope, params)| {
+                (
+                    *scope,
+                    params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.default, p.min, p.max))
+                        .collect::<Vec<_>>(),
+                )
             })
     };
-    let Some(params) = params else {
+    let Some((scope, params)) = registration else {
         return super::super::domexception::throw(
             g,
             "InvalidStateError",
@@ -352,6 +398,7 @@ unsafe fn node_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         c.js_worklet.port.proto,
         PortHandle {
             node: handle,
+            scope,
             closed: false,
         },
     );
@@ -390,9 +437,13 @@ unsafe fn node_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
         }
     }
     if let Some(eng) = gl.engines.get(&engine) {
-        if let Some(host) = &eng.worklet {
+        if let Some(scope) = eng
+            .worklet
+            .as_ref()
+            .and_then(|host| host.scopes.get(&scope))
+        {
             let rate = eng.sample_rate.max(1) as f64;
-            host.scope.send(Command::Construct {
+            scope.send(Command::Construct {
                 node: handle,
                 name,
                 options: encoded,
@@ -441,13 +492,14 @@ unsafe fn port_post(g: *mut c_void, cf: *mut c_void) -> u64 {
     };
     let node = port.node;
     let gl = glob().lock().unwrap();
-    if let Some(host) = gl
+    if let Some(scope) = gl
         .nodes
         .get(&node)
         .and_then(|rec| gl.engines.get(&rec.engine))
         .and_then(|eng| eng.worklet.as_ref())
+        .and_then(|host| host.scopes.get(&port.scope))
     {
-        host.scope.send(Command::Message { node, data });
+        scope.send(Command::Message { node, data });
     }
     UNDEF
 }
@@ -474,31 +526,36 @@ pub(super) unsafe fn deliver(g: *mut c_void, engine: u64, replies: Vec<Reply>) {
     let c = classes(g);
     for reply in replies {
         match reply {
-            Reply::Module { id, result } => {
+            Reply::Module { id, mut result } => {
                 let functions = {
                     let mut gl = glob().lock().unwrap();
                     let Some(host) = gl.engines.get_mut(&engine).and_then(|e| e.worklet.as_mut())
                     else {
                         continue;
                     };
-                    let functions = host.loads.remove(&id);
-                    if let Ok(processors) = &result {
-                        for p in processors {
-                            host.processors.insert(
-                                p.name.clone(),
-                                p.params
-                                    .iter()
-                                    .map(|i| ParamInfo {
-                                        name: i.name.clone(),
-                                        default: i.default,
-                                        min: i.min,
-                                        max: i.max,
-                                    })
-                                    .collect(),
-                            );
+                    let key = Host::scope_key(id);
+                    if let Ok(processors) = &mut result {
+                        if let Some(duplicate) = processors
+                            .iter()
+                            .find(|p| host.processors.contains_key(&p.name))
+                        {
+                            result = Err(format!(
+                                "a processor named '{}' is already registered.",
+                                duplicate.name
+                            ));
+                        } else {
+                            if key != 0 && processors.is_empty() {
+                                host.scopes.remove(&key);
+                            }
+                            for p in processors.drain(..) {
+                                host.processors.insert(p.name, (key, p.params));
+                            }
                         }
                     }
-                    functions
+                    if key != 0 && result.is_err() {
+                        host.scopes.remove(&key);
+                    }
+                    host.loads.remove(&id)
                 };
                 let Some((resolve, reject)) = functions else {
                     continue;
@@ -576,7 +633,17 @@ pub(super) unsafe fn install(g: *mut c_void, node_proto: u64) -> Classes {
             accessors: &[],
         },
     );
+    #[cfg(feature = "no-jsc")]
+    define(
+        g,
+        worklet.proto,
+        "addModule",
+        make_fn(g, "addModule", 1, add_module),
+        2,
+    );
+    #[cfg(not(feature = "no-jsc"))]
     let mut make = UNDEF;
+    #[cfg(not(feature = "no-jsc"))]
     if glue::rjs_eval8(
         g,
         ADD_MODULE.as_ptr(),

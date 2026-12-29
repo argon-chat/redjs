@@ -11,7 +11,9 @@ mod tests;
 mod thread;
 
 use core::ffi::c_void;
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(feature = "no-jsc"))]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -38,14 +40,14 @@ pub struct ScriptRequest<'a> {
     pub url: &'a str,
     /// The app file the URL names, without a leading `/` (`_vn/fs/1a2b3c4d/worker.js`).
     pub path: &'a str,
-    /// The script's source, as it would run without an image.
+    /// The fallback source. Empty for an image-only runtime.
     pub source: &'a [u8],
 }
 
 /// A native image that runs a script in place of its source.
 #[derive(Clone, Copy, Debug)]
 pub struct ScriptImage {
-    /// Admitted with [`crate::aot::admit_further_images`] beforehand.
+    /// Mapped for the process lifetime, admitted beforehand when using JavaScriptCore.
     pub bytes: &'static [u8],
     pub identity: [u8; 16],
     /// The one-based entry module.
@@ -57,7 +59,7 @@ type ImageProvider = dyn Fn(&ScriptRequest<'_>) -> Option<ScriptImage> + Send + 
 static IMAGES: OnceLock<Box<ImageProvider>> = OnceLock::new();
 
 /// Sets, once per process, where worker and worklet scripts find native images. Called on the
-/// script's own thread before its context exists; `None` runs the source. False if already set.
+/// script's own thread before its context exists. Without an image, only JSC may run source.
 pub fn set_script_images(
     provider: impl Fn(&ScriptRequest<'_>) -> Option<ScriptImage> + Send + Sync + 'static,
 ) -> bool {
@@ -72,6 +74,41 @@ pub(crate) fn script_image(request: &ScriptRequest<'_>) -> Option<ScriptImage> {
     IMAGES.get().and_then(|provider| provider(request))
 }
 
+#[cfg(feature = "no-jsc")]
+pub use crate::agent::ScriptRuntime;
+
+#[cfg(feature = "no-jsc")]
+type Factory = fn(ScriptKind, ScriptImage) -> Result<Box<dyn ScriptRuntime>, String>;
+
+#[cfg(feature = "no-jsc")]
+static FACTORY: OnceLock<Factory> = OnceLock::new();
+
+/// Supplies an isolated VM on the script's own thread. The embedder validates every image first.
+#[cfg(feature = "no-jsc")]
+pub fn set_script_runtime(factory: Factory) -> bool {
+    FACTORY.set(factory).is_ok()
+}
+
+#[cfg(all(feature = "no-jsc", feature = "audio"))]
+pub(crate) unsafe fn script_url(g: *mut c_void, spec: &str) -> Option<String> {
+    // SAFETY: the worklet asks on the calling context's thread.
+    let url = unsafe { scope::base_url(g) }.join(spec).ok()?;
+    (!matches!(url.scheme(), "blob" | "data") && super::origin::of(g).has(&url))
+        .then(|| url.to_string())
+}
+
+#[cfg(feature = "no-jsc")]
+pub(crate) fn create_runtime(
+    kind: ScriptKind,
+    image: Option<ScriptImage>,
+) -> Result<Box<dyn ScriptRuntime>, String> {
+    let image = image.ok_or("Package this script with its own native image.")?;
+    FACTORY
+        .get()
+        .ok_or("No native script runtime is installed.")?(kind, image)
+}
+
+#[cfg(not(feature = "no-jsc"))]
 /// Makes this thread's next context run `image`; its entry, or `None` to run the source.
 pub(crate) fn select_image(image: Option<ScriptImage>, url: &str) -> Option<u32> {
     #[cfg(feature = "native-aot")]
@@ -95,6 +132,7 @@ pub(crate) fn select_image(image: Option<ScriptImage>, url: &str) -> Option<u32>
     }
 }
 
+#[cfg(not(feature = "no-jsc"))]
 fn report_image_failure(identity: [u8; 16], url: &str, why: &str) {
     static REPORTED: OnceLock<Mutex<HashSet<[u8; 16]>>> = OnceLock::new();
     if REPORTED

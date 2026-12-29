@@ -142,6 +142,8 @@ aes-gcm = { version = "0.11", features = ["hazmat", "zeroize"] }
 native-tls = { version = "0.2", features = ["alpn-accept"] }
 
 [features]
+# The embedder provides the engine ABI and owns each worker and worklet context.
+no-jsc = []
 # Experimental native images; never enabled by default. Requires the matching frontend table.
 # Loads and runs images; the engine's image compiler stays out of the build.
 native-aot = []

@@ -81,7 +81,7 @@ impl Part {
 }
 
 /// `RemovableFeatureState` of the engine's AOTRemovableFeature.h.
-#[cfg(not(redjs_engine_dll))]
+#[cfg(not(any(redjs_engine_dll, feature = "no-jsc")))]
 #[repr(C)]
 struct State {
     magic: [u8; 8],
@@ -91,20 +91,20 @@ struct State {
     removal: [u8; 512],
 }
 
-#[cfg(not(redjs_engine_dll))]
+#[cfg(not(any(redjs_engine_dll, feature = "no-jsc")))]
 extern "C" {
     static Bun__removableFeatureState: State;
 }
 
 /// Whether part `ID` is in this executable. With the engine in a DLL, which has the table, nothing is cut.
-#[cfg(redjs_engine_dll)]
+#[cfg(any(redjs_engine_dll, feature = "no-jsc"))]
 #[inline(always)]
 pub fn present<const ID: u16>() -> bool {
     true
 }
 
 /// Whether part `ID` is in this executable.
-#[cfg(not(redjs_engine_dll))]
+#[cfg(not(any(redjs_engine_dll, feature = "no-jsc")))]
 #[inline(always)]
 pub fn present<const ID: u16>() -> bool {
     // SAFETY: the engine glue defines the table. Volatile: the finished file is edited, so the

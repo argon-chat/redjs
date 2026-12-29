@@ -67,6 +67,7 @@ pub(super) use super::super::origin::{inner_url as origin_url, serialize as orig
 
 /// The bytes of `url` for a script loaded from `base`: a same-origin app file, a `data:` URL, or
 /// the `blob` its `blob:` URL resolved to for the loading context.
+#[cfg(not(feature = "no-jsc"))]
 pub(super) unsafe fn load(
     source: &super::super::fsutil::Source,
     base: &::url::Url,
@@ -80,6 +81,7 @@ pub(super) unsafe fn load(
 }
 
 /// Runs `source` as a classic script of `g`, named `url`. The exception, if it threw.
+#[cfg(not(feature = "no-jsc"))]
 pub(super) unsafe fn evaluate(g: *mut c_void, source: &[u8], url: &str) -> Result<(), u64> {
     let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
     let mut out = UNDEF;
@@ -100,6 +102,7 @@ pub(super) unsafe fn evaluate(g: *mut c_void, source: &[u8], url: &str) -> Resul
 /// strict, has `this` undefined and declarations of its own, may `await`, and what it throws is
 /// reported. It adds no line in front, so a line of the text keeps its number.
 const MODULE_HEAD: &str = "(async function () {\"use strict\";";
+#[cfg(not(feature = "no-jsc"))]
 const MODULE_TAIL: &str = "\n}).call(undefined).catch((e) => reportError(e));";
 
 impl Scope {
@@ -111,6 +114,7 @@ impl Scope {
 
 /// Runs `source` as the body of a module with no imports or exports. The exception, if the text
 /// does not parse; what it throws while running is reported instead.
+#[cfg(not(feature = "no-jsc"))]
 pub(super) unsafe fn evaluate_module_text(
     g: *mut c_void,
     source: &[u8],
@@ -152,6 +156,7 @@ pub(crate) fn column_as_written(
 
 /// `exc`, thrown by evaluating `source` as a script, is the SyntaxError of module syntax: the text
 /// parses as a module and not as a script.
+#[cfg(not(feature = "no-jsc"))]
 pub(super) unsafe fn failed_as_module_text(g: *mut c_void, exc: u64, source: &[u8]) -> bool {
     let source = source.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(source);
     is_cell(exc)
@@ -291,8 +296,22 @@ pub(super) fn closing(g: *mut c_void) -> bool {
     scope(g).is_some_and(|s| s.closing.get())
 }
 
+#[cfg(not(feature = "no-jsc"))]
 const IMPORT: &str = "Failed to execute 'importScripts' on 'WorkerGlobalScope'";
 
+#[cfg(feature = "no-jsc")]
+#[crate::host_fn]
+unsafe fn import_scripts(g: *mut c_void, cf: *mut c_void) -> u64 {
+    if cf_argc(cf) == 0 && scope(g).is_some_and(|s| !s.module) {
+        return UNDEF;
+    }
+    throw_type_error(
+        g,
+        "Dynamic scripts are unavailable. Bundle the imports into the worker image.",
+    )
+}
+
+#[cfg(not(feature = "no-jsc"))]
 #[crate::host_fn]
 unsafe fn import_scripts(g: *mut c_void, cf: *mut c_void) -> u64 {
     let Some(s) = scope(g) else {

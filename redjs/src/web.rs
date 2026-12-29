@@ -56,7 +56,29 @@ fn clock() -> &'static Clock {
     })
 }
 
+#[cfg(feature = "no-jsc")]
+thread_local! {
+    static TEST_CLOCK: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static TASK_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "no-jsc")]
+/// Whether the callback being entered starts a new task.
+pub fn take_task_entry() -> bool {
+    TASK_ENTRY.replace(false)
+}
+
+#[cfg(feature = "no-jsc")]
+/// Set the current thread's test clock in milliseconds, or restore elapsed time.
+pub fn test_time(ms: Option<f64>) {
+    TEST_CLOCK.set(ms);
+}
+
 pub fn now_ms() -> f64 {
+    #[cfg(feature = "no-jsc")]
+    if let Some(ms) = TEST_CLOCK.get() {
+        return ms;
+    }
     clock().origin.elapsed().as_secs_f64() * 1000.0
 }
 
@@ -791,6 +813,8 @@ unsafe fn fire(g: *mut c_void, cb: u64, args: &[u64], flags: u32, label: &'stati
     let prev = COALESCED_CALLBACK.with(|c| c.replace(!per_task));
     let rc = {
         let _profile = crate::profiling::js_span(g, cb, label);
+        #[cfg(feature = "no-jsc")]
+        TASK_ENTRY.set(true);
         glue::rjs_call(
             g,
             cb,
@@ -805,7 +829,11 @@ unsafe fn fire(g: *mut c_void, cb: u64, args: &[u64], flags: u32, label: &'stati
         crate::errors::report(g, out, crate::errors::ErrKind::PumpCallback);
     }
     if per_task {
+        #[cfg(feature = "no-jsc")]
+        TASK_ENTRY.set(true);
         checkpoint(g);
+        #[cfg(feature = "no-jsc")]
+        TASK_ENTRY.set(false);
     }
 }
 
@@ -987,6 +1015,7 @@ pub fn pump_budget_us() -> u32 {
 const SPIN: std::time::Duration = std::time::Duration::from_micros(20);
 
 /// How much a small heap grows before the pump collects it fully.
+#[cfg(not(feature = "no-jsc"))]
 const GROWN: u64 = 8 << 20;
 
 /// Every source, within one budget. Cheap when nothing is in flight: one
@@ -1338,12 +1367,14 @@ unsafe fn run_checkpoint(g: *mut c_void, realm: bool) -> Checkpoint {
     }
 }
 
+#[cfg(not(feature = "no-jsc"))]
 extern "C" {
     /// mimalloc (cpp/mimalloc, oven-sh's fork): see `idle_sweep`.
     fn mi_on_thread_idle();
 }
 
 /// How often the JS thread's idle sweep runs, at most.
+#[cfg(not(feature = "no-jsc"))]
 const IDLE_SWEEP_MS: f64 = 250.0;
 
 thread_local! {
@@ -1365,6 +1396,7 @@ static RUN_LOOP_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// to the OS only if this thread happened to allocate again. The sweep
 /// collects the thread's pending frees, discards the free blocks inside its
 /// still-used pages and drains the arena purge queue.
+#[cfg(not(feature = "no-jsc"))]
 fn idle_sweep() {
     let now = now_ms();
     if LAST_IDLE_SWEEP.with(|l| now - l.get() < IDLE_SWEEP_MS) {
@@ -1592,12 +1624,16 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
             let a = glue::rjs_atom8(g, "timeRemaining".as_ptr(), 13);
             glue::rjs_define(g, deadline, a, trf, 2);
             glue::rjs_atom_free(g, a);
+            #[cfg(feature = "no-jsc")]
+            capi::JSValueProtect(g, deadline as usize as capi::JSValueRef);
             for (_, cb) in &idle_batch {
                 if realm_stopped(g, flags) {
                     break;
                 }
                 fire(g, *cb, &[deadline], flags, "requestIdleCallback callback");
             }
+            #[cfg(feature = "no-jsc")]
+            capi::JSValueUnprotect(g, deadline as usize as capi::JSValueRef);
             for (_, cb) in &idle_batch {
                 capi::JSValueUnprotect(g, *cb as usize as capi::JSValueRef);
             }
@@ -1661,6 +1697,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     // Between waves, with no JS on the stack: JSC's own timers (the GC and the
     // sweeper that shrinks the heap — glue.cpp `rjs_run_loop_cycle`), then the
     // allocator's idle sweep of this thread's heaps.
+    #[cfg(not(feature = "no-jsc"))]
     if flags & PUMP_REALM == 0 && glue::rjs_in_js(g) == 0 {
         let started = Instant::now();
         glue::rjs_run_loop_cycle();
@@ -1960,4 +1997,36 @@ mod native_from_tests {
         crate::webapi::testing::s(&c, "requestAnimationFrame(() => {}); 0");
         assert!(WOKEN.load(Ordering::SeqCst) > before, "a frame is wanted");
     }
+}
+
+#[cfg(feature = "no-jsc")]
+pub fn timer_count(g: *mut c_void) -> usize {
+    registry()
+        .lock()
+        .unwrap()
+        .get(&(g as usize))
+        .map_or(0, |s| s.timers.len())
+}
+
+#[cfg(feature = "no-jsc")]
+/// # Safety
+/// The calling thread owns the live context and its pending sources.
+pub unsafe fn mini_pending(g: *mut c_void) -> bool {
+    if next_scheduled_ms(g).is_some()
+        || sources_ready(g)
+        || sources().read().unwrap().iter().any(|s| (s.inflight)(g))
+        || registry()
+            .lock()
+            .unwrap()
+            .get(&(g as usize))
+            .is_some_and(|s| !s.raf.is_empty())
+        || !crate::webapi::websocket::live_sockets().is_empty()
+    {
+        return true;
+    }
+    #[cfg(feature = "audio")]
+    if crate::webapi::audio::busy(g) {
+        return true;
+    }
+    false
 }
