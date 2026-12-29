@@ -110,25 +110,44 @@ unsafe fn run_worker(start: Start) {
         blob,
         origin,
     } = start;
+    #[cfg(feature = "no-jsc")]
+    let bytes = {
+        drop(blob);
+        &[] as &[u8]
+    };
+    #[cfg(not(feature = "no-jsc"))]
     let Some(bytes) = scope::load(&source, &url, &url, blob.as_ref()) else {
         super::load_failed(&shared);
         return;
     };
-    let entry = if matches!(url.scheme(), "blob" | "data") {
-        super::select_image(None, url.as_str())
+    let image = if matches!(url.scheme(), "blob" | "data") {
+        None
     } else {
-        let path = url.path().trim_start_matches('/').to_string();
-        let image = super::script_image(&ScriptRequest {
+        super::script_image(&ScriptRequest {
             kind: ScriptKind::Worker,
             url: url.as_str(),
-            path: &path,
-            source: &bytes,
-        });
-        super::select_image(image, url.as_str())
+            path: url.path().trim_start_matches('/'),
+            source: bytes.as_ref(),
+        })
     };
 
+    #[cfg(not(feature = "no-jsc"))]
+    let entry = super::select_image(image, url.as_str());
+    #[cfg(not(feature = "no-jsc"))]
     let context = crate::api::Context::new();
+    #[cfg(not(feature = "no-jsc"))]
     let g = context.raw();
+    #[cfg(feature = "no-jsc")]
+    let mut runtime = match super::create_runtime(ScriptKind::Worker, image) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("[redjs] worker {url}: {error}");
+            super::load_failed(&shared);
+            return;
+        }
+    };
+    #[cfg(feature = "no-jsc")]
+    let g = runtime.context();
     let Some(id) = crate::context::id_of(g) else {
         return;
     };
@@ -171,12 +190,28 @@ unsafe fn run_worker(start: Start) {
         // The embedder's install runs script, so it gets the lock the script does.
         let locked = Locked::take(g);
         super::run_init_hook(&shared.info, g);
+        #[cfg(not(feature = "no-jsc"))]
         let started = start_script(&context, &bytes, &url, entry);
+        #[cfg(feature = "no-jsc")]
+        let started = runtime
+            .evaluate()
+            .map_err(|error| {
+                eprintln!("[redjs] worker {url}: {error}");
+            })
+            .is_ok();
         crate::web::checkpoint(g);
         drop(locked);
         if started {
             messaging::enable(&inside);
-            event_loop(g, &shared, &waker);
+            #[cfg(feature = "no-jsc")]
+            let running = |active: bool| {
+                if !active {
+                    runtime.after_wave();
+                }
+            };
+            #[cfg(not(feature = "no-jsc"))]
+            let running = |_| {};
+            event_loop(g, &shared, &waker, running);
         } else {
             super::load_failed(&shared);
         }
@@ -190,6 +225,7 @@ unsafe fn run_worker(start: Start) {
 
 /// Evaluates the script, or starts the image's entry module. What either throws is reported. False
 /// when the script cannot run at all, which is the worker's load failure.
+#[cfg(not(feature = "no-jsc"))]
 unsafe fn start_script(
     context: &crate::api::Context,
     bytes: &[u8],
@@ -236,6 +272,7 @@ unsafe fn start_script(
 }
 
 /// A `data:` URL is the whole script: only its start is worth printing.
+#[cfg(not(feature = "no-jsc"))]
 fn url_for_message(url: &::url::Url) -> String {
     const MAX: usize = 64;
     let s = url.as_str();
@@ -249,11 +286,16 @@ fn url_for_message(url: &::url::Url) -> String {
     format!("{}...", &s[..end])
 }
 
-unsafe fn event_loop(g: *mut c_void, shared: &Shared, waker: &crate::web::Waker) {
+unsafe fn event_loop(
+    g: *mut c_void,
+    shared: &Shared,
+    waker: &crate::web::Waker,
+    running: impl FnMut(bool),
+) {
     let done = || shared.stopped() || scope::closing(g);
     #[cfg(test)]
     let max_wait = super::tests::max_wait_ms(shared.info.parent).unwrap_or(MAX_WAIT_MS);
     #[cfg(not(test))]
     let max_wait = MAX_WAIT_MS;
-    crate::agent::run_loop(g, waker, max_wait, done, |_| {});
+    crate::agent::run_loop(g, waker, max_wait, done, running);
 }

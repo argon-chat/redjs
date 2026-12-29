@@ -82,10 +82,10 @@ impl Scope {
         let (commands, rx) = mpsc::channel();
         let replies = Arc::new(Mutex::new(Vec::new()));
         let theirs = Arc::clone(&replies);
-        let handle = std::thread::Builder::new()
-            .name("audio-worklet".into())
-            .spawn(move || unsafe { run(rx, theirs, sample_rate) })
-            .ok()?;
+        let handle = crate::agent::spawn("audio-worklet".into(), move || unsafe {
+            run(rx, theirs, sample_rate)
+        })
+        .ok()?;
         Some(Scope {
             commands,
             replies,
@@ -406,6 +406,7 @@ fn reply(reply: Reply) {
     with(|s| s.replies.lock().unwrap().push(reply));
 }
 
+#[cfg(not(feature = "no-jsc"))]
 unsafe fn load_module(g: *mut c_void, id: u64, url: &str, source: &str) {
     // A function of its own: a module's top-level names stay its own, and it is strict.
     let wrapped = format!("(function () {{ \"use strict\"; {source}\n}})();");
@@ -602,23 +603,18 @@ unsafe fn deliver(g: *mut c_void, instance: &Instance, data: &[u8]) {
     }
 }
 
-/// The native image the embedder has for the first module, selected for this thread: its entry.
 #[cfg(feature = "workers")]
-fn first_module_image(first: &Command) -> Option<u32> {
-    use crate::webapi::worker::{script_image, select_image, ScriptKind, ScriptRequest};
-    let Command::Module { url, source, .. } = first else {
-        return select_image(None, "");
-    };
+fn first_module_image(url: &str, source: &str) -> Option<crate::webapi::worker::ScriptImage> {
+    use crate::webapi::worker::{script_image, ScriptKind, ScriptRequest};
     let path = ::url::Url::parse(url)
         .map(|u| u.path().to_string())
-        .unwrap_or_else(|_| url.clone());
-    let image = script_image(&ScriptRequest {
+        .unwrap_or_else(|_| url.to_string());
+    script_image(&ScriptRequest {
         kind: ScriptKind::Worklet,
         url,
         path: path.trim_start_matches('/'),
         source: source.as_bytes(),
-    });
-    select_image(image, url)
+    })
 }
 
 /// Answers module `id` with what was registered since the last answer.
@@ -667,22 +663,67 @@ unsafe fn settle_image_module(g: *mut c_void, id: u64, promise: u64) -> bool {
     true
 }
 
+#[cfg(feature = "no-jsc")]
+fn native_runtime(url: &str, source: &str) -> Result<Box<dyn crate::agent::ScriptRuntime>, String> {
+    #[cfg(feature = "workers")]
+    {
+        use crate::webapi::worker::{create_runtime, ScriptKind};
+        create_runtime(ScriptKind::Worklet, first_module_image(url, source))
+    }
+    #[cfg(not(feature = "workers"))]
+    {
+        let _ = (url, source);
+        Err("This host has no native worklet loader.".into())
+    }
+}
+
 unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, sample_rate: u32) {
     // The context is made for the first command: a native image is chosen before it exists.
     let Ok(first) = commands.recv() else {
         return;
     };
-    #[cfg(feature = "workers")]
-    let mut image = first_module_image(&first);
-    #[cfg(not(feature = "workers"))]
+    #[cfg(feature = "no-jsc")]
+    let (mut runtime, module) = {
+        let Command::Module { id, url, source } = first else {
+            return;
+        };
+        match native_runtime(&url, &source) {
+            Ok(runtime) => (runtime, id),
+            Err(error) => {
+                replies.lock().unwrap().push(Reply::Module {
+                    id,
+                    result: Err(error),
+                });
+                return;
+            }
+        }
+    };
+    #[cfg(feature = "no-jsc")]
+    let g = runtime.context();
+    #[cfg(all(not(feature = "no-jsc"), feature = "workers"))]
+    let mut image = match &first {
+        Command::Module { url, source, .. } => {
+            crate::webapi::worker::select_image(first_module_image(url, source), url)
+        }
+        _ => crate::webapi::worker::select_image(None, ""),
+    };
+    #[cfg(all(not(feature = "no-jsc"), not(feature = "workers")))]
     let mut image: Option<u32> = None;
+    #[cfg(not(feature = "no-jsc"))]
     let context = crate::api::Context::new();
+    #[cfg(not(feature = "no-jsc"))]
     let g = context.raw();
     let thread = std::thread::current();
     crate::agent::wake_on_deferred(g, move || thread.unpark());
     let mut lock = crate::agent::Locked::take(g);
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();
+    #[cfg(feature = "no-jsc")]
+    let mut held = {
+        reply_module(module, runtime.evaluate());
+        VecDeque::new()
+    };
+    #[cfg(not(feature = "no-jsc"))]
     let mut held = VecDeque::from([first]);
     // A module whose entry awaits, and its promise. Modules evaluate one at a time: later ones are
     // held until it settles, so what is registered meanwhile is its own. Other commands run.
@@ -705,6 +746,11 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
                 }
             };
             match next {
+                #[cfg(feature = "no-jsc")]
+                Ok(Command::Module { id, .. }) => {
+                    reply_module(id, Err("A native worklet scope accepts one image.".into()))
+                }
+                #[cfg(not(feature = "no-jsc"))]
                 Ok(Command::Module { id, url, source }) => {
                     awaited = match image.take() {
                         #[cfg(feature = "native-aot")]
@@ -769,6 +815,8 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
                 worked = true;
             }
         }
+        #[cfg(feature = "no-jsc")]
+        runtime.after_wave();
         if !worked {
             drop(lock);
             std::thread::park_timeout(Duration::from_millis(20));

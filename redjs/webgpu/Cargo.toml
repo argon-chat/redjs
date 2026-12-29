@@ -8,10 +8,14 @@ repository = "https://github.com/argon-chat/redjs"
 homepage = "https://skathi.land"
 exclude = ["/examples", "/testdata", "src/tests.rs", "src/*_tests.rs"]
 
+[features]
+default = ["wgpu/vulkan"]
+no-jsc = ["redjs/no-jsc"]
+
 [dependencies]
 redjs = { path = "..", version = "0.16.0", default-features = false, features = ["canvas"] }
 # The wgpu gpui builds on; a host can inject its existing Device/Queue without a second GPU backend.
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"] }
 # wgpu's own mapping of device features to the naga capabilities a shader set's blobs were validated with.
 naga = { version = "31.0.1", default-features = false }
 wgpu-naga-bridge = "31.0.1"
@@ -27,4 +31,8 @@ redjs = { path = "..", version = "0.16.0", default-features = false, features = 
 
 # wgpu-hal's own D3D12 bindings, to ask the device for its shader model and look for a DXC.
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_LibraryLoader"] }
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["metal", "vulkan"] }
