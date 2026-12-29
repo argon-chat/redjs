@@ -3888,6 +3888,22 @@ unsafe fn ctx_construct(g: *mut c_void, cf: *mut c_void) -> u64 {
     construct_context(g, cf, classes(g).ctx.proto, None)
 }
 
+fn web_audio_config() -> firewheel::FirewheelConfig {
+    firewheel::FirewheelConfig {
+        declick_seconds: 0.010,
+        clamp_graph_inputs_below: None,
+        flags: firewheel::FirewheelFlags {
+            // After a short block Firewheel can mark the unwritten tail of a reused
+            // buffer silent. A longer block would then play the previous signal.
+            force_clear_buffers: true,
+            ..Default::default()
+        },
+        num_graph_outputs: firewheel::channel_config::ChannelCount::new(mixing::MAX_CHANNELS)
+            .unwrap(),
+        ..Default::default()
+    }
+}
+
 /// A context and its wrapper: one that plays, or an `OfflineAudioContext` that renders.
 unsafe fn construct_context(
     g: *mut c_void,
@@ -3897,13 +3913,7 @@ unsafe fn construct_context(
 ) -> u64 {
     let c = classes(g);
 
-    let mut fw = FirewheelContext::new(firewheel::FirewheelConfig {
-        declick_seconds: 0.010,
-        clamp_graph_inputs_below: None,
-        num_graph_outputs: firewheel::channel_config::ChannelCount::new(mixing::MAX_CHANNELS)
-            .unwrap(),
-        ..Default::default()
-    });
+    let mut fw = FirewheelContext::new(web_audio_config());
     let master_params = VolumeNode {
         smooth_seconds: SMOOTH_SECONDS,
         min_gain: MIN_GAIN,
@@ -7994,35 +8004,72 @@ mod split_merge_graph_tests {
         ring
     }
 
+    fn stream_info(inputs: u32) -> ActivateInfo {
+        ActivateInfo {
+            sample_rate: NonZeroU32::new(RATE).unwrap(),
+            max_block_frames: NonZeroU32::new(BLOCK as u32).unwrap(),
+            num_stream_in_channels: inputs,
+            num_stream_out_channels: 2,
+            input_to_output_latency_seconds: 0.0,
+        }
+    }
+
+    fn block_info(start: usize, frames: usize) -> BackendProcessInfo {
+        BackendProcessInfo {
+            frames,
+            process_timestamp: None,
+            process_to_playback_delay: None,
+            duration_since_stream_start: Duration::from_secs_f64(start as f64 / RATE as f64),
+            input_stream_status: StreamStatus::empty(),
+            output_stream_status: StreamStatus::empty(),
+            dropped_frames: 0,
+        }
+    }
+
     fn render(fw: &mut Fw, blocks: usize) {
-        let mut p = fw
-            .activate(ActivateInfo {
-                sample_rate: NonZeroU32::new(RATE).unwrap(),
-                max_block_frames: NonZeroU32::new(BLOCK as u32).unwrap(),
-                num_stream_in_channels: 0,
-                num_stream_out_channels: 2,
-                input_to_output_latency_seconds: 0.0,
-            })
-            .unwrap();
+        let mut p = fw.activate(stream_info(0)).unwrap();
         let mut out = vec![0.0f32; BLOCK * 2];
         for b in 0..blocks {
             fw.update().expect("firewheel update");
             p.process(
                 &InterleavedSlice::new(&[], 0, BLOCK).unwrap(),
                 &mut InterleavedSlice::new_mut(&mut out, 2, BLOCK).unwrap(),
-                BackendProcessInfo {
-                    frames: BLOCK,
-                    process_timestamp: None,
-                    process_to_playback_delay: None,
-                    duration_since_stream_start: Duration::from_secs_f64(
-                        (b * BLOCK) as f64 / RATE as f64,
-                    ),
-                    input_stream_status: StreamStatus::empty(),
-                    output_stream_status: StreamStatus::empty(),
-                    dropped_frames: 0,
-                },
+                block_info(b * BLOCK, BLOCK),
             );
         }
+    }
+
+    #[test]
+    fn rewiring_during_a_short_block_keeps_the_disconnected_channel_silent() {
+        let mut fw = Fw::new(FirewheelConfig {
+            num_graph_inputs: firewheel::channel_config::ChannelCount::MONO,
+            ..web_audio_config()
+        });
+        let input = fw.graph_in_node_id();
+        let gain = fw.add_node(VolumeNode::default(), None).unwrap();
+        fw.connect(input, gain, &[(0, 0)], true).unwrap();
+        fw.connect(gain, fw.graph_out_node_id(), &[(0, 0), (1, 1)], true)
+            .unwrap();
+        let mut p = fw.activate(stream_info(1)).unwrap();
+        let mut start = 0;
+        let mut check = |fw: &mut Fw, frames, expected: [f32; 2]| {
+            let mut out = [0.0; BLOCK * 2];
+            fw.update().unwrap();
+            p.process(
+                &InterleavedSlice::new(&[0.5; BLOCK], 1, frames).unwrap(),
+                &mut InterleavedSlice::new_mut(&mut out, 2, frames).unwrap(),
+                block_info(start, frames),
+            );
+            for (i, pair) in out[..frames * 2].chunks_exact(2).enumerate() {
+                assert_eq!(pair, expected, "frame {}", start + i);
+            }
+            start += frames;
+        };
+        check(&mut fw, BLOCK, [0.5, 0.0]);
+        fw.disconnect(input, gain, &[(0, 0)]);
+        fw.connect(input, gain, &[(0, 1)], true).unwrap();
+        check(&mut fw, 32, [0.0, 0.5]);
+        check(&mut fw, BLOCK, [0.0, 0.5]);
     }
 
     /// The last 1024 samples `ring` saw, against `want(t)` on the sample clock.
