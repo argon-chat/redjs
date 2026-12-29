@@ -188,6 +188,7 @@ pub fn is_live(id: ContextId) -> bool {
 /// The caller owns a live native context and must keep it valid through this call.
 #[cfg(feature = "no-jsc")]
 pub unsafe fn release_native(g: *mut c_void) {
+    let _closing = crate::trampoline::release_context(g);
     release_live(g)
 }
 

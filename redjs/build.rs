@@ -138,9 +138,47 @@ fn main() {
 
     println!("cargo:rustc-check-cfg=cfg(redjs_icu_root)");
     // docs.rs builds offline and links nothing.
-    if cfg!(feature = "no-jsc") || env::var_os("DOCS_RS").is_some() {
+    if env::var_os("DOCS_RS").is_some() {
         println!("cargo:rustc-check-cfg=cfg(redjs_engine_dll)");
-        if windows && cfg!(feature = "icu-root") && env::var_os("DOCS_RS").is_none() {
+        return;
+    }
+
+    // Both SQLite consumers use the same private amalgamation and rjs_sql_* wrappers.
+    let general = env::var_os("CARGO_FEATURE_SQLITE").is_some();
+    let sqlite = (general || env::var_os("CARGO_FEATURE_INDEXEDDB_SQLITE").is_some()).then(|| {
+        let mc = fetch::sqlite3mc(&manifest, &pins);
+        let mut sqlite = native_build(false, windows);
+        if general {
+            sqlite
+                .define("RJS_SQL_GENERAL", None)
+                .include(gated_amalgamation(&mc, &out_dir));
+            println!("cargo:rerun-if-changed=cpp/scoped_vfs.h");
+        }
+        if windows {
+            sqlite
+                .flag("/Gy")
+                .flag("/Gw")
+                .define("_CRT_SECURE_NO_WARNINGS", None);
+        } else {
+            sqlite.flag("-ffunction-sections").flag("-fdata-sections");
+        }
+        sqlite
+            .file("cpp/sqlite.c")
+            .include(&mc)
+            .opt_level_str("s")
+            .flag("-w")
+            .define("NDEBUG", None);
+        println!("cargo:rerun-if-changed=cpp/sqlite.c");
+        println!("cargo:rerun-if-changed={}", mc.join(".redjs-pin").display());
+        sqlite
+    });
+
+    if cfg!(feature = "no-jsc") {
+        println!("cargo:rustc-check-cfg=cfg(redjs_engine_dll)");
+        if let Some(build) = sqlite {
+            build.compile("redjs_sqlite");
+        }
+        if windows && cfg!(feature = "icu-root") {
             let webkit = fetch::webkit(&manifest, platform, windows, &pins);
             check_prebuilt(&webkit, &pins);
             let lib = webkit.join("lib");
@@ -442,46 +480,6 @@ fn main() {
         .define("MI_FREE_USE_PAGEMAP", "1")
         .define("MI_BUILD_RELEASE", None)
         .define("MI_CMAKE_BUILD_TYPE", "release");
-
-    // --- SQLite3 Multiple Ciphers (IndexedDB on disk) ----------------------
-    // ONE C translation unit, `cpp/sqlite.c`, which #includes the pinned
-    // amalgamation and exports only its
-    // own `rjs_sql_*` wrappers: every sqlite3_* function is `static` there.
-    // Both consumers link the same archive.
-    //
-    // Optimised for SIZE in every profile (/O1): the owner weighs the binary,
-    // and the trimmed -O1 object adds ~0.76 MB to an exe where -O2 adds ~1.17
-    // (research/reports/m25/indexeddb-p2-impl.md has the numbers, and the
-    // benchmarks that say what it costs). /Gy + /Gw put every function and
-    // global in its own COMDAT, so the linker drops what nothing reaches.
-    let general = env::var_os("CARGO_FEATURE_SQLITE").is_some();
-    let sqlite = (general || env::var_os("CARGO_FEATURE_INDEXEDDB_SQLITE").is_some()).then(|| {
-        let mc = fetch::sqlite3mc(&manifest, &pins);
-        let mut sqlite = native_build(false, windows);
-        if general {
-            sqlite
-                .define("RJS_SQL_GENERAL", None)
-                .include(gated_amalgamation(&mc, &out_dir));
-            println!("cargo:rerun-if-changed=cpp/scoped_vfs.h");
-        }
-        if windows {
-            sqlite
-                .flag("/Gy")
-                .flag("/Gw")
-                .define("_CRT_SECURE_NO_WARNINGS", None);
-        } else {
-            sqlite.flag("-ffunction-sections").flag("-fdata-sections");
-        }
-        sqlite
-            .file("cpp/sqlite.c")
-            .include(&mc)
-            .opt_level_str("s")
-            .flag("-w")
-            .define("NDEBUG", None);
-        println!("cargo:rerun-if-changed=cpp/sqlite.c");
-        println!("cargo:rerun-if-changed={}", mc.join(".redjs-pin").display());
-        sqlite
-    });
 
     // The three compile at once; archiving stays in this order so the link
     // lines (GNU ld resolves left to right) come out as before.
