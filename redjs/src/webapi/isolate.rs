@@ -2,6 +2,7 @@
 
 pub mod network;
 use super::util::*;
+use crate::backend::{request_gc, GcDelivery, GcMode};
 #[cfg(feature = "workers")]
 use crate::glue;
 use core::ffi::c_void;
@@ -148,6 +149,7 @@ impl Charge {
         ))
     }
 
+    #[cfg(feature = "storages")]
     pub(crate) fn limit(&self, max: usize) {
         self.shrink(self.bytes.load(Ordering::Acquire).saturating_sub(max));
     }
@@ -231,14 +233,17 @@ impl Charge {
                     #[cfg(test)]
                     FORCED.with(|n| n.set(n.get() + 1));
                     // SAFETY: this task runs on the live context's own thread.
-                    unsafe { glue::rjs_gc(g, 0) };
-                    let fits = reserve();
+                    let delivery = unsafe { request_gc(g, GcMode::Full) };
+                    let fits = delivery == GcDelivery::Synchronous && reserve();
                     let now = Instant::now();
+                    #[cfg(not(feature = "no-jsc"))]
                     let cooldown = if !fits && crate::realm::is_realm(g) {
                         1000
                     } else {
                         25
                     };
+                    #[cfg(feature = "no-jsc")]
+                    let cooldown = 25;
                     NEXT.set(Some(now + Duration::from_millis(cooldown)));
                     FAILED.with(|failed| {
                         let mut failed = failed.borrow_mut();
@@ -315,8 +320,7 @@ pub(crate) fn charged(g: *mut c_void, bytes: usize) -> Result<Option<Arc<Charge>
     }
 }
 
-/// Collects the context's garbage and tries again what failed with `error`. A collection that did not
-/// help is not repeated for a second.
+/// Retries only after synchronous GC. An unsuccessful retry starts a one-second cooldown.
 pub(crate) fn collected<T, E>(
     g: *mut c_void,
     error: E,
@@ -331,7 +335,10 @@ pub(crate) fn collected<T, E>(
         return Err(error);
     }
     // SAFETY: called by a host function of `g`.
-    unsafe { crate::glue::rjs_gc(g, 0) };
+    let delivery = unsafe { request_gc(g, GcMode::Full) };
+    if delivery == GcDelivery::Deferred {
+        return Err(error);
+    }
     let result = retry();
     VAIN.set(result.is_err().then(Instant::now));
     result

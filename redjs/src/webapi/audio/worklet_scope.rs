@@ -713,8 +713,11 @@ unsafe fn run(commands: Receiver<Command>, replies: Arc<Mutex<Vec<Reply>>>, samp
     let context = crate::api::Context::new();
     #[cfg(not(feature = "no-jsc"))]
     let g = context.raw();
-    let thread = std::thread::current();
-    crate::agent::wake_on_deferred(g, move || thread.unpark());
+    #[cfg(not(feature = "no-jsc"))]
+    {
+        let thread = std::thread::current();
+        crate::agent::wake_on_deferred(g, move || thread.unpark());
+    }
     let mut lock = crate::agent::Locked::take(g);
     install(g, replies, sample_rate);
     let mut instances: HashMap<u64, Instance> = HashMap::new();

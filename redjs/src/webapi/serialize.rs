@@ -1442,6 +1442,7 @@ impl Enc<'_> {
             return Err(dce(g, "Host objects cannot cross an isolate boundary."));
         }
         match brand {
+            #[cfg(not(feature = "no-jsc"))]
             brand::BOOLEAN_OBJECT | brand::NUMBER_OBJECT | brand::STRING_OBJECT | brand::BIGINT_OBJECT => {
                 let b = info.brand;
                 let mut prim = UNDEF;
@@ -1473,6 +1474,7 @@ impl Enc<'_> {
                 self.f64(info.number);
                 Ok(())
             }
+            #[cfg(not(feature = "no-jsc"))]
             brand::REGEXP => {
                 let (mut p, mut f) = (UNDEF, UNDEF);
                 glue::rjs_regexp_parts(g, v, &mut p, &mut f);

@@ -3,7 +3,9 @@
 //! `0` ok, `1` JS exception (out param receives the exception value),
 //! `2` invalid argument.
 
-use core::ffi::{c_char, c_void};
+#[cfg(not(feature = "no-jsc"))]
+use core::ffi::c_char;
+use core::ffi::c_void;
 
 // The repr(C) ABI structs are defined in ffi.rs (the csbindgen input file);
 // re-exported here so internal callers can keep using `glue::RjsLayout` etc.
@@ -15,6 +17,7 @@ pub const OK: i32 = 0;
 pub const EXCEPTION: i32 = 1;
 pub const BAD_ARG: i32 = 2;
 
+#[cfg(not(feature = "no-jsc"))]
 /// `rjs_heap_snapshot` output, owned by `owner`. Internal, like [`RjsBrandInfo`].
 #[repr(C)]
 pub struct RjsHeapSnapshot {
@@ -30,6 +33,7 @@ pub struct RjsHeapSnapshot {
     pub is_8bit: i32,
 }
 
+#[cfg(not(feature = "no-jsc"))]
 impl Default for RjsHeapSnapshot {
     fn default() -> Self {
         // SAFETY: pointers and integers, for which zero is valid.
@@ -37,6 +41,7 @@ impl Default for RjsHeapSnapshot {
     }
 }
 
+#[cfg(not(feature = "no-jsc"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RjsHeapMark {
@@ -155,6 +160,7 @@ pub mod brand {
     pub const F_MOVABLE: u32 = 32;
 }
 
+#[cfg(not(feature = "no-jsc"))]
 /// `rjs_init`. With the engine in its own DLL (`REDJS_ENGINE_DLL`, build.rs),
 /// the ICU inside it is first handed this crate's data hook, which a static
 /// link resolves by name instead (`crate::icu`).
@@ -165,8 +171,8 @@ pub unsafe fn init(options: *const c_char) -> i32 {
     rjs_init(options)
 }
 
+#[cfg(not(feature = "no-jsc"))]
 extern "C" {
-    pub fn rjs_layout(out: *mut RjsLayout);
     pub fn rjs_init(options: *const c_char) -> i32;
     #[cfg(not(target_os = "macos"))]
     pub fn rjs_icu_set_common_data(data: *const c_void);
@@ -178,6 +184,10 @@ extern "C" {
         hook: unsafe extern "C" fn(*const c_void, *mut i32) -> *const c_void,
     );
     pub fn rjs_set_options(options: *const c_char) -> i32;
+}
+
+extern "C" {
+    pub fn rjs_layout(out: *mut RjsLayout);
     pub fn rjs_global(g: *mut c_void) -> u64;
     pub fn rjs_global_this(g: *mut c_void) -> u64;
     pub fn rjs_global_reset_prototype(g: *mut c_void, prototype: u64) -> i32;
@@ -201,7 +211,10 @@ extern "C" {
     pub fn rjs_drain_microtasks(g: *mut c_void);
     /// 1 while any JS frame of this VM is on the stack, else 0.
     pub fn rjs_in_js(g: *mut c_void) -> i32;
+}
 
+#[cfg(not(feature = "no-jsc"))]
+extern "C" {
     pub fn rjs_bytecode_cache_version() -> u32;
     pub fn rjs_bytecode_cache_options(
         g: *mut c_void,
@@ -242,7 +255,9 @@ extern "C" {
         used: *mut u32,
         out: *mut u64,
     ) -> i32;
+}
 
+extern "C" {
     // -- structured serialization support (glue.cpp, same section name) --------
     /// Well-known symbol atom: 0 iterator, 1 toStringTag, 2 asyncIterator, 3 hasInstance.
     pub fn rjs_atom_wellknown(g: *mut c_void, which: u32) -> *mut c_void;
@@ -250,8 +265,15 @@ extern "C" {
     pub fn rjs_brand(g: *mut c_void, v: u64, out: *mut RjsBrandInfo) -> u32;
     /// What a Proxy wraps, no trap run; undefined for a revoked one and for anything else.
     pub fn rjs_proxy_target(g: *mut c_void, v: u64) -> u64;
+}
+
+#[cfg(not(feature = "no-jsc"))]
+extern "C" {
     pub fn rjs_wrapper_value(g: *mut c_void, v: u64, out: *mut u64) -> i32;
     pub fn rjs_regexp_parts(g: *mut c_void, v: u64, pattern: *mut u64, flags: *mut u64) -> i32;
+}
+
+extern "C" {
     pub fn rjs_get_v(g: *mut c_void, obj: u64, key: u64, out: *mut u64) -> i32;
     pub fn rjs_has_own_v(g: *mut c_void, obj: u64, key: u64, exc: *mut u64) -> i32;
     pub fn rjs_define_v(g: *mut c_void, obj: u64, key: u64, val: u64) -> i32;
@@ -312,6 +334,10 @@ extern "C" {
     pub fn rjs_heap_stats(g: *mut c_void, out: *mut RjsHeapStats);
     /// rjs_heap_stats without the global object count; cheap enough to poll.
     pub fn rjs_heap_usage(g: *mut c_void, out: *mut RjsHeapUsage);
+}
+
+#[cfg(not(feature = "no-jsc"))]
+extern "C" {
     /// Writes a heap snapshot; 0 when `out` was filled. See [`crate::api::Context::heap_snapshot`].
     pub fn rjs_heap_snapshot(
         g: *mut c_void,
@@ -325,24 +351,30 @@ extern "C" {
     pub fn rjs_heap_snapshot_free(owner: *mut c_void);
     pub fn rjs_heap_snapshots_clear(g: *mut c_void);
     pub fn rjs_release_field_atoms(g: *mut c_void);
+}
+
+extern "C" {
     /// Starts (`on` = 1) or stops counting the collections of `g`'s VM.
     pub fn rjs_gc_observe(g: *mut c_void, on: i32);
     pub fn rjs_gc_stats(g: *mut c_void, out: *mut RjsGcStats);
     pub fn rjs_report_extra_memory(g: *mut c_void, bytes: u64);
-    /// Full GC ×2 + release free malloc pages to the OS (bmalloc scavenge).
+    /// See [`crate::ffi::redjs_release_memory`].
     pub fn rjs_release_memory(g: *mut c_void);
+    #[cfg(not(feature = "no-jsc"))]
     /// One non-blocking turn of this thread's WTF RunLoop: fires the due JSC
     /// timers (incremental sweeper, GC activity callbacks) — see glue.cpp.
     pub fn rjs_run_loop_cycle();
     /// Seconds until the first of `g`'s GC timers fires, -1 when none is armed.
     pub fn rjs_gc_timers_due_s(g: *mut c_void) -> f64;
+    #[cfg(not(feature = "no-jsc"))]
     /// Starts a full collection when the heap has doubled since the last one, and by `floor` bytes.
     pub fn rjs_collect_grown(g: *mut c_void, floor: u64);
-    /// rjs_release_memory after deleting all compiled code that is not running.
+    /// See [`crate::ffi::redjs_release_memory_and_code`].
     pub fn rjs_release_memory_and_code(g: *mut c_void);
 
     /// See `crate::agent`.
     pub fn rjs_agent_prepare(g: *mut c_void) -> *mut c_void;
+    #[cfg(not(feature = "no-jsc"))]
     pub(crate) fn rjs_agent_waker(
         g: *mut c_void,
         data: *mut c_void,
@@ -350,13 +382,18 @@ extern "C" {
         release: unsafe extern "C" fn(*mut c_void),
     );
     pub fn rjs_agent_request_termination(vm: *mut c_void);
+    #[cfg(not(feature = "no-jsc"))]
     pub fn rjs_check_termination(g: *mut c_void);
     pub fn rjs_agent_terminating(g: *mut c_void) -> i32;
+    #[cfg(not(feature = "no-jsc"))]
     pub fn rjs_agent_set_heap_limit(g: *mut c_void, bytes: u64) -> i32;
+    #[cfg(not(feature = "no-jsc"))]
     pub fn rjs_source_features() -> u32;
+    #[cfg(not(feature = "no-jsc"))]
     pub fn rjs_agent_exceeded_heap_limit(g: *mut c_void) -> i32;
     pub fn rjs_is_termination(g: *mut c_void, v: u64) -> i32;
     pub fn rjs_agent_forbid_execution(g: *mut c_void) -> i32;
+    #[cfg(not(feature = "no-jsc"))]
     pub fn rjs_agent_destroy(g: *mut c_void) -> i32;
     pub fn rjs_arraybuffer_take(
         g: *mut c_void,
@@ -366,7 +403,10 @@ extern "C" {
     ) -> *mut c_void;
     pub fn rjs_arraybuffer_adopt(g: *mut c_void, contents: *mut c_void, out: *mut u64) -> i32;
     pub fn rjs_arraybuffer_contents_free(contents: *mut c_void);
+}
 
+#[cfg(not(feature = "no-jsc"))]
+extern "C" {
     pub fn rjs_eval16(
         g: *mut c_void,
         src: *const u16,
@@ -432,7 +472,9 @@ extern "C" {
         url_len: usize,
         out: *mut u64,
     ) -> i32;
+}
 
+extern "C" {
     pub fn rjs_kind(g: *mut c_void, v: u64) -> u32;
     pub fn rjs_to_number(g: *mut c_void, v: u64, out: *mut f64) -> i32;
     /// ToNumber whose exception comes back in `exc` (status 1).
@@ -490,6 +532,7 @@ extern "C" {
     pub fn rjs_set_index(g: *mut c_void, obj: u64, index: u32, val: u64) -> i32;
     pub fn rjs_has(g: *mut c_void, obj: u64, atom: *mut c_void) -> i32;
     pub fn rjs_hide_shared_buffer_constructor(g: *mut c_void) -> i32;
+    /// Returns 1 for deletion, 0 for refusal, -1 for a consumed throw, -2 for a non-object.
     pub fn rjs_delete(g: *mut c_void, obj: u64, atom: *mut c_void) -> i32;
 
     pub fn rjs_object_create(g: *mut c_void, proto: u64, out: *mut u64) -> i32;

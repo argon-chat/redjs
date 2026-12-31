@@ -13,6 +13,7 @@
 //! for the process lifetime keyed by the item's .rodata address, pass through
 //! anything that doesn't start with the zstd magic.
 
+#[cfg(any(not(feature = "no-jsc"), redjs_icu_root))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The ICU data this build links.
@@ -52,8 +53,10 @@ pub const LINKED: Linked = if cfg!(target_os = "macos") {
     Linked::Full
 };
 
+#[cfg(any(not(feature = "no-jsc"), redjs_icu_root))]
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(not(feature = "no-jsc"), redjs_icu_root))]
 pub(crate) fn mark_initialized() {
     INITIALIZED.store(true, Ordering::Release);
 }
@@ -184,19 +187,19 @@ pub fn set_common_data(data: &'static [u8]) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
 struct Toc<'a> {
     data: &'a [u8],
     header: usize,
     count: usize,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
 fn read_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(feature = "no-jsc", not(redjs_icu_root)))))]
 impl<'a> Toc<'a> {
     fn read(data: &'a [u8]) -> Option<Self> {
         if data.len() < 32 || data[2] != 0xda || data[3] != 0x27 || &data[12..16] != b"CmnD" {

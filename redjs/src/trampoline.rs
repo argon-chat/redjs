@@ -205,6 +205,7 @@ pub(crate) unsafe fn dispatch(i: usize, g: *mut c_void, cf: *mut c_void) -> u64 
         }
         _ => ENC_UNDEFINED,
     };
+    #[cfg(not(feature = "no-jsc"))]
     crate::glue::rjs_check_termination(g);
     result
 }

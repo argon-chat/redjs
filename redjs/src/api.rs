@@ -3,15 +3,16 @@
 //! C ABI exposes, with RAII and Results. The C# side gets the same features
 //! through `ffi.rs`.
 //!
-//! Values are plain `Value(u64)` copies — cheap, but only GC-safe while on
-//! the stack of a thread that's inside the VM, or while protected. Use
-//! [`Context::protect`] to hold one long-term.
+//! Values are plain `Value(u64)` copies. Protect values kept across safepoints
+//! with [`Context::protect`]. See [`crate::backend`] for engine-specific guarantees.
 
 use core::ffi::c_void;
 use std::sync::OnceLock;
 
+#[cfg(not(feature = "no-jsc"))]
 pub use crate::bytecode::Bytecode;
 
+use crate::backend::{GcDelivery, GcMode};
 use crate::ffi;
 use crate::glue::{
     self, RjsAbInfo, RjsGcStats, RjsHeapStats, RjsHeapUsage, RjsLayout, RjsStr, RjsTaInfo,
@@ -174,6 +175,7 @@ pub struct Context {
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
+#[cfg(not(feature = "no-jsc"))]
 impl Context {
     /// Initializes JSC (idempotent) and creates a context. Contexts should
     /// live for the process lifetime (teardown crashes in this prebuilt).
@@ -197,7 +199,9 @@ impl Context {
             }
         }
     }
+}
 
+impl Context {
     /// The context `g` is, for a host function that runs in it; nothing new is made.
     ///
     /// # Safety
@@ -223,6 +227,17 @@ impl Context {
         self.eval_named(src, "eval")
     }
 
+    #[cfg(feature = "no-jsc")]
+    pub fn eval_named(&self, _src: &str, _url: &str) -> Result<Value> {
+        Err(Error::Exception(self.error(
+            1,
+            "Dynamic scripts are unavailable in this AOT host. Compile the module with the application.",
+        )))
+    }
+}
+
+#[cfg(not(feature = "no-jsc"))]
+impl Context {
     pub fn eval_named(&self, src: &str, url: &str) -> Result<Value> {
         crate::realm::check_script_entry(self)?;
         let _profile_context = crate::profiling::ContextScope::enter(self.g as usize);
@@ -287,7 +302,9 @@ impl Context {
             unsafe { glue::rjs_module_namespace(self.g, url.as_ptr(), url.len(), &mut out) };
         check(status, out)
     }
+}
 
+impl Context {
     // -- values / strings ---------------------------------------------------
 
     pub fn kind(&self, v: Value) -> u32 {
@@ -445,6 +462,7 @@ impl Context {
     }
 
     pub fn call(&self, f: Value, this: Value, args: &[Value]) -> Result<Value> {
+        #[cfg(not(feature = "no-jsc"))]
         crate::realm::check_script_entry(self)?;
         let _profile = unsafe { crate::profiling::js_span(self.g, f.0, "JavaScript callback") };
         let mut out = 0u64;
@@ -462,6 +480,7 @@ impl Context {
     }
 
     pub fn construct(&self, ctor: Value, args: &[Value]) -> Result<Value> {
+        #[cfg(not(feature = "no-jsc"))]
         crate::realm::check_script_entry(self)?;
         let mut out = 0u64;
         let status = unsafe {
@@ -640,8 +659,15 @@ impl Context {
         crate::context::id_of(self.g).expect("a redjs Context is always registered")
     }
 
+    /// Requests a full collection. Use `request_gc` when the delivery mode matters.
     pub fn gc(&self) {
-        unsafe { glue::rjs_gc(self.g, 0) }
+        unsafe { glue::rjs_gc(self.g, GcMode::Full as i32) }
+    }
+
+    /// Requests collection on this VM's thread and reports when it can run.
+    pub fn request_gc(&self, mode: GcMode) -> GcDelivery {
+        // SAFETY: this context belongs to the calling thread.
+        unsafe { crate::backend::request_gc(self.g, mode) }
     }
 
     pub fn heap_stats(&self) -> RjsHeapStats {

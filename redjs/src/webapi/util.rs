@@ -1171,10 +1171,12 @@ pub unsafe fn make_named_host_class<T: NamedProps>(name: &str) -> capi::JSClassR
     let mut def = capi::JSClassDefinition::empty();
     def.class_name = cname.as_ptr();
     def.finalize = Some(finalize_box::<T>);
-    def.get_property = named_get::<T> as *const c_void;
-    def.set_property = named_set::<T> as *const c_void;
-    def.delete_property = named_delete::<T> as *const c_void;
-    def.get_property_names = named_names::<T> as *const c_void;
+    def.get_property = named_get::<T> as capi::JSObjectGetPropertyCallback as *const c_void;
+    def.set_property = named_set::<T> as capi::JSObjectSetPropertyCallback as *const c_void;
+    def.delete_property =
+        named_delete::<T> as capi::JSObjectDeletePropertyCallback as *const c_void;
+    def.get_property_names =
+        named_names::<T> as capi::JSObjectGetPropertyNamesCallback as *const c_void;
     capi::JSClassCreate(&def)
 }
 

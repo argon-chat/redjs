@@ -313,15 +313,14 @@ pub fn next_work_ms(g: *mut c_void) -> Option<f64> {
     );
     #[cfg(not(feature = "audio"))]
     let polled = None;
-    next_scheduled_ms(g)
-        .into_iter()
-        .chain(gc)
-        .chain(polled)
-        .chain(crate::realm::next_work_ms(g))
-        .reduce(f64::min)
+    let due = next_scheduled_ms(g).into_iter().chain(gc).chain(polled);
+    #[cfg(not(feature = "no-jsc"))]
+    let due = due.chain(crate::realm::next_work_ms(g));
+    due.reduce(f64::min)
 }
 
 /// When realm `g` next has work: its own timers and tasks, or now for a delivery that is ready.
+#[cfg(not(feature = "no-jsc"))]
 pub(crate) unsafe fn realm_next_ms(g: *mut c_void) -> Option<f64> {
     let ready = sources_ready(g).then(now_ms);
     next_scheduled_ms(g)
@@ -331,6 +330,7 @@ pub(crate) unsafe fn realm_next_ms(g: *mut c_void) -> Option<f64> {
 }
 
 /// Realm `g` has a task due at `now` or a delivery ready.
+#[cfg(not(feature = "no-jsc"))]
 pub(crate) unsafe fn has_work(g: *mut c_void, now: f64) -> bool {
     next_scheduled_ms(g).is_some_and(|at| at <= now) || sources_ready(g)
 }
@@ -780,6 +780,7 @@ pub use crate::ffi::RjsPumpStats;
 
 /// One turn's worth of realm `g`'s tasks, each followed by a checkpoint. Deliveries take what is
 /// ready and never wait: the host's frame is paying.
+#[cfg(not(feature = "no-jsc"))]
 pub(crate) unsafe fn pump_realm(g: *mut c_void) {
     struct RestoreBudget(Option<u32>);
     impl Drop for RestoreBudget {
@@ -795,8 +796,12 @@ pub(crate) unsafe fn pump_realm(g: *mut c_void) {
     );
 }
 
-unsafe fn dispatch_stopped(g: *mut c_void, flags: u32) -> bool {
-    closed(g) || (flags & PUMP_REALM != 0 && !crate::realm::can_dispatch(g))
+unsafe fn dispatch_stopped(g: *mut c_void, _flags: u32) -> bool {
+    #[cfg(not(feature = "no-jsc"))]
+    if _flags & PUMP_REALM != 0 {
+        return closed(g) || !crate::realm::can_dispatch(g);
+    }
+    closed(g)
 }
 
 unsafe fn realm_stopped(g: *mut c_void, flags: u32) -> bool {
@@ -1314,42 +1319,53 @@ pub enum Checkpoint {
 /// # Safety
 /// `g` must be a live context, on its VM thread.
 pub unsafe fn checkpoint(g: *mut c_void) -> Checkpoint {
-    if crate::realm::any() && crate::realm::is_realm(g) {
-        return crate::realm::turn(g, || run_checkpoint(g, true)).unwrap_or(Checkpoint::Nested);
+    #[cfg(not(feature = "no-jsc"))]
+    if crate::realm::is_realm(g) {
+        return crate::realm::turn(g, || realm_checkpoint(g)).unwrap_or(Checkpoint::Nested);
     }
-    run_checkpoint(g, false)
+    let Some(_guard) = CheckpointGuard::enter(g as usize) else {
+        return Checkpoint::Nested;
+    };
+    checkpoint_once(g, || {
+        glue::rjs_drain_microtasks(g);
+        true
+    })
 }
 
-unsafe fn run_checkpoint(g: *mut c_void, realm: bool) -> Checkpoint {
+unsafe fn checkpoint_once(g: *mut c_void, drain: impl FnOnce() -> bool) -> Checkpoint {
+    let drained = {
+        let _profile_context = crate::profiling::ContextScope::enter(g as usize);
+        let _profile = crate::profiling::span("microtask", "Promise / microtask checkpoint");
+        drain()
+    };
+    if glue::rjs_in_js(g) != 0 {
+        return Checkpoint::DrainedInJs;
+    }
+    if !drained {
+        return Checkpoint::Nested;
+    }
+    if ANY_CHECKPOINT_HOOK.load(Ordering::Acquire) {
+        let hooks: Vec<CheckpointHook> = checkpoint_hooks().read().unwrap().clone();
+        for h in hooks {
+            h(g);
+        }
+    }
+    Checkpoint::Full
+}
+
+#[cfg(not(feature = "no-jsc"))]
+unsafe fn realm_checkpoint(g: *mut c_void) -> Checkpoint {
     let Some(_guard) = CheckpointGuard::enter(g as usize) else {
         return Checkpoint::Nested;
     };
     loop {
-        let drained = {
-            let _profile_context = crate::profiling::ContextScope::enter(g as usize);
-            let _profile = crate::profiling::span("microtask", "Promise / microtask checkpoint");
-            if realm {
-                glue::rjs_realm_drain(g) == 0
-            } else {
-                glue::rjs_drain_microtasks(g);
-                true
+        match checkpoint_once(g, || glue::rjs_realm_drain(g) == 0) {
+            Checkpoint::Full => {}
+            Checkpoint::DrainedInJs => return Checkpoint::DrainedInJs,
+            Checkpoint::Nested => {
+                crate::realm::renew(g);
+                return Checkpoint::Nested;
             }
-        };
-        if glue::rjs_in_js(g) != 0 {
-            return Checkpoint::DrainedInJs;
-        }
-        if !drained {
-            crate::realm::renew(g);
-            return Checkpoint::Nested;
-        }
-        if ANY_CHECKPOINT_HOOK.load(Ordering::Acquire) {
-            let hooks: Vec<CheckpointHook> = checkpoint_hooks().read().unwrap().clone();
-            for h in hooks {
-                h(g);
-            }
-        }
-        if !realm {
-            return Checkpoint::Full;
         }
         crate::realm::report_rejections(g);
         crate::realm::renew(g);
@@ -1455,7 +1471,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
     let _profile_context = crate::profiling::ContextScope::enter(g as usize);
     let _profile = crate::profiling::span("native", "JavaScript task pump");
     let now = now_ms();
-    #[cfg(feature = "debugger")]
+    #[cfg(all(feature = "debugger", not(feature = "no-jsc")))]
     if crate::debugger::blocks_pump(g) {
         if !stats.is_null() {
             *stats = RjsPumpStats {
@@ -1690,6 +1706,7 @@ pub unsafe fn pump(g: *mut c_void, flags: u32, stats: *mut RjsPumpStats) {
         }
     }
 
+    #[cfg(not(feature = "no-jsc"))]
     if flags & PUMP_REALM == 0 && crate::realm::any() {
         crate::realm::pump_hosted(g);
     }

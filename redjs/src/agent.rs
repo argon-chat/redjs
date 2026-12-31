@@ -116,6 +116,7 @@ fn handles() -> MutexGuard<'static, HashMap<usize, TerminationHandle>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(not(feature = "no-jsc"))]
 pub(crate) unsafe fn wake_on_deferred<F: Fn() + Send + Sync + 'static>(g: *mut c_void, wake: F) {
     unsafe extern "C" fn call<F: Fn()>(data: *mut c_void) {
         // SAFETY: the timer holds the closure through the call, including during teardown.
@@ -140,6 +141,7 @@ pub(crate) unsafe fn wake_on_deferred<F: Fn() + Send + Sync + 'static>(g: *mut c
 /// `g` is a live context created on this thread, which is the only one that enters it.
 pub unsafe fn prepare(g: *mut c_void) -> TerminationHandle {
     let vm = glue::rjs_agent_prepare(g) as usize;
+    #[cfg(not(feature = "no-jsc"))]
     if let Some(id) = crate::context::id_of(g) {
         let waker = crate::web::waker(id);
         wake_on_deferred(g, move || waker.wake());
@@ -170,6 +172,7 @@ pub unsafe fn terminating(g: *mut c_void) -> bool {
 ///
 /// # Safety
 /// `g` belongs to this thread and has been prepared as an agent.
+#[cfg(not(feature = "no-jsc"))]
 pub unsafe fn set_heap_limit(g: *mut c_void, bytes: u64) -> bool {
     glue::rjs_agent_set_heap_limit(g, bytes) == 0
 }
@@ -178,6 +181,7 @@ pub unsafe fn set_heap_limit(g: *mut c_void, bytes: u64) -> bool {
 ///
 /// # Safety
 /// `g` is a live agent belonging to this thread.
+#[cfg(not(feature = "no-jsc"))]
 pub unsafe fn exceeded_heap_limit(g: *mut c_void) -> bool {
     glue::rjs_agent_exceeded_heap_limit(g) != 0
 }
@@ -194,12 +198,11 @@ pub unsafe fn is_termination(g: *mut c_void, exception: u64) -> bool {
 #[derive(Debug)]
 pub struct Entered;
 
-/// Forbids script in `g`, forgets it in every registry and destroys its VM; `handle` stops reaching
-/// it first. Queued microtasks are dropped unrun.
+/// Unpublishes termination handles and releases the agent's registrations.
+/// JSC destroys its VM here. A native VM remains owned by its script runtime.
 ///
 /// # Safety
-/// `g` was made by `redjs_context_create` on this thread, shares its VM with no other context,
-/// and nothing uses it, or a value of it, afterwards.
+/// The caller owns an isolated context on this thread and will never enter it again.
 pub unsafe fn destroy(g: *mut c_void, handle: Option<&TerminationHandle>) -> Result<(), Entered> {
     if glue::rjs_agent_forbid_execution(g) != 0 {
         return Err(Entered);
@@ -212,10 +215,11 @@ pub unsafe fn destroy(g: *mut c_void, handle: Option<&TerminationHandle>) -> Res
     crate::aot::forget_context(g);
     let _closing = crate::trampoline::release_context(g);
     crate::context::release_live(g);
-    match glue::rjs_agent_destroy(g) {
-        0 => Ok(()),
-        _ => Err(Entered),
+    #[cfg(not(feature = "no-jsc"))]
+    if glue::rjs_agent_destroy(g) != 0 {
+        return Err(Entered);
     }
+    Ok(())
 }
 
 /// An ArrayBuffer's bytes, owned by no VM: taken from one context without a copy and adopted by
