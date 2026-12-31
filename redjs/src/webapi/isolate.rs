@@ -42,6 +42,42 @@ pub trait ByteBudget: Send + Sync {
     }
 }
 
+/// Live resource charges for a context without an isolate quota.
+#[derive(Default)]
+pub struct ResourceBytes(AtomicUsize);
+
+impl ByteBudget for ResourceBytes {
+    fn reserve(&self, bytes: usize) -> bool {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Track body, Blob and other resource charges until their last owner drops them.
+///
+/// # Safety
+/// The caller owns a fresh context on this thread and will release it through redjs.
+pub unsafe fn track_resources(g: *mut c_void) -> Result<Arc<ResourceBytes>, &'static str> {
+    crate::context::ensure(g);
+    BUDGETS.with(|budgets| {
+        let mut budgets = budgets.borrow_mut();
+        let std::collections::hash_map::Entry::Vacant(slot) = budgets.entry(g as usize) else {
+            return Err("The context already has a byte budget");
+        };
+        let counter = Arc::new(ResourceBytes::default());
+        slot.insert(counter.clone());
+        Ok(counter)
+    })
+}
+
 /// What responses leave free: a message that does not fit ends the isolate.
 const SPARE: usize = 256 << 10;
 
@@ -622,6 +658,27 @@ mod tests {
         fn storage_active(&self) -> bool {
             !self.stopped.load(Ordering::Acquire)
         }
+    }
+
+    #[test]
+    fn resource_tracking_follows_native_owners_without_an_isolate() {
+        let c = Context::new();
+        let g = c.raw();
+        let counter = unsafe { track_resources(g) }.unwrap();
+        assert!(unsafe { track_resources(g) }.is_err());
+        let bytes = charged(g, 123).unwrap().unwrap();
+        let cancel = super::super::http::Cancel::for_context(g).unwrap();
+        assert!(cancel.policy.is_none());
+        let body = cancel.charge.as_ref().unwrap().child();
+        assert!(body.try_add(456));
+        drop(cancel);
+        assert_eq!(counter.held_bytes(), 579);
+        unsafe { crate::agent::destroy(g, None).unwrap() };
+        assert!(charge(g).is_none());
+        drop(bytes);
+        assert_eq!(counter.held_bytes(), 456);
+        std::thread::spawn(move || drop(body)).join().unwrap();
+        assert_eq!(counter.held_bytes(), 0);
     }
 
     #[test]

@@ -287,9 +287,7 @@ impl Cancel {
 
     pub(crate) fn for_context(g: *mut core::ffi::c_void) -> Result<Arc<Self>, &'static str> {
         let policy = super::isolate::network_policy(g);
-        let charge = policy
-            .as_ref()
-            .and_then(|_| super::isolate::response_charge(g));
+        let charge = super::isolate::response_charge(g);
         let cancel = Arc::new(Self {
             state: Arc::default(),
             diagnose_certificate: true,
