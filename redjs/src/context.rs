@@ -102,6 +102,7 @@ fn dec_number(v: u64) -> Option<f64> {
 
 /// Mints a fresh id for `g` and marks its global with it.
 unsafe fn adopt(g: *mut c_void) -> ContextId {
+    #[cfg(not(feature = "no-jsc"))]
     crate::realm::address_reused(g);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = "redjs#contextId";
@@ -194,7 +195,7 @@ pub unsafe fn release_native(g: *mut c_void) {
 
 /// Releases embedding handles while the VM can still release its atoms.
 pub(crate) unsafe fn release_live(g: *mut c_void) {
-    #[cfg(feature = "debugger")]
+    #[cfg(all(feature = "debugger", not(feature = "no-jsc")))]
     crate::debugger::forget(g);
     crate::webapi::util::release_handles(g);
     if let Some(entry) = table().lock().unwrap().get(&(g as usize)).copied() {
@@ -218,6 +219,7 @@ pub fn forget(g: *mut c_void) {
 /// list, so "did we miss one?" is answered by reading one function. A module
 /// that adds an address-keyed registry adds its `forget` here.
 fn purge(gone: Gone) {
+    #[cfg(not(feature = "no-jsc"))]
     crate::module_loader::forget(gone);
     crate::errors::forget(gone);
     crate::web::forget(gone);

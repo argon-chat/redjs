@@ -32,7 +32,7 @@ pub(crate) fn forget(gone: Gone) {
 
 /// A fresh loader thread selects no AOT image and can run source on builds with an interpreter.
 pub const fn source_available() -> bool {
-    !cfg!(feature = "no-interpreter")
+    crate::backend::SOURCE
 }
 
 /// Creates a new source VM with private resolve and fetch hooks.

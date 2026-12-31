@@ -2,8 +2,7 @@
 //! bindings are generated from (csbindgen reads exactly this file).
 //!
 //! Conventions:
-//! - `ctx` is the value returned by [`redjs_context_create`] (a
-//!   `JSC::JSGlobalObject*`; also valid as a C-API `JSContextRef`).
+//! - `ctx` is a live engine context on its owning thread.
 //! - JS values are `u64` = JSC `EncodedJSValue` (JSVALUE64 NaN-boxing).
 //!   Numbers, bools, undefined and null can be encoded/decoded on the C# side
 //!   with the constants from [`crate::glue::RjsLayout`] — no FFI call.
@@ -14,11 +13,8 @@
 //!   Strings out: [`redjs_string_info`] exposes the engine's internal bytes
 //!   (Latin-1 or UTF-16) for a single-copy read on the C# side.
 //!
-//! GC contract: a `u64` value only held on the current native stack is safe
-//! while this thread is inside the VM (conservative scan). Values stored in
-//! heap memory must be pinned via [`redjs_protect`] and released via
-//! [`redjs_unprotect`]. Values received as host-call arguments are rooted by
-//! the CallFrame for the duration of the call.
+//! Protect values retained across safepoints with [`redjs_protect`], then release
+//! them with [`redjs_unprotect`]. The call frame roots arguments during a host call.
 
 use core::ffi::{c_char, c_void};
 use core::ptr::{null_mut, NonNull};
@@ -221,6 +217,7 @@ pub struct RjsPumpStats {
 /// Process-wide init. `options` is an optional JSC options list
 /// (`"useJIT=true,jitPolicyScale=0.5"` style, see `JSC_dumpOptions=1`).
 /// Idempotent; must be called before the first context on options use.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_init(options: *const c_char) -> i32 {
     // ── AOT ICU anchor ──────────────────────────────────────────────────
@@ -240,6 +237,7 @@ pub unsafe extern "C" fn redjs_init(options: *const c_char) -> i32 {
 
 /// Adjusts JSC options after init. Options already consumed by compiled code
 /// may not take effect; prefer `redjs_init`.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_set_options(options: *const c_char) -> i32 {
     glue::rjs_set_options(options)
@@ -255,6 +253,7 @@ pub unsafe extern "C" fn redjs_set_options(options: *const c_char) -> i32 {
 /// line. Rejections surface through the same handler as pumped-callback
 /// throws (`redjs_set_uncaught_handler`); until one is registered they go to
 /// stderr.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
     glue::init(core::ptr::null());
@@ -276,6 +275,7 @@ pub unsafe extern "C" fn redjs_context_create() -> *mut c_void {
     g
 }
 
+#[cfg(not(feature = "no-jsc"))]
 pub(crate) unsafe fn register_context(g: *mut c_void) {
     if !g.is_null() {
         // Before anything is keyed by this address: if it belonged to a context
@@ -293,6 +293,7 @@ pub(crate) unsafe fn register_context(g: *mut c_void) {
 ///
 /// Every redjs registry keyed by this context is cleared first, so a context
 /// created later at the same address starts from nothing.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_context_release(ctx: *mut c_void) {
     if crate::realm::is_realm(ctx) {
@@ -352,7 +353,8 @@ pub unsafe extern "C" fn redjs_drain_microtasks(ctx: *mut c_void) {
     crate::web::checkpoint(ctx);
 }
 
-/// mode: 0 = full sync, 1 = eden (young gen) sync, 2 = async full request.
+/// Requests full (0), young (1) or asynchronous full (2) GC.
+/// JSC runs 0 and 1 synchronously. An embedder-owned VM defers all modes to a safepoint.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_gc(ctx: *mut c_void, mode: i32) {
     glue::rjs_gc(ctx, mode)
@@ -387,6 +389,7 @@ pub unsafe extern "C" fn redjs_report_extra_memory(ctx: *mut c_void, bytes: u64)
 /// Generates trusted classic-script bytecode without executing it. The handle
 /// owns `bytes` until `redjs_bytecode_free`; depth=UINT32_MAX compiles all nested
 /// functions. Keep the exact source/URL and use only with this engine/options.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_bytecode_generate(
     ctx: *mut c_void,
@@ -416,6 +419,7 @@ pub unsafe extern "C" fn redjs_bytecode_generate(
 }
 
 /// Frees a compiler-produced bytecode handle; null is accepted.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_bytecode_free(handle: *mut c_void) {
     glue::rjs_bytecode_free(handle)
@@ -425,6 +429,7 @@ pub unsafe extern "C" fn redjs_bytecode_free(handle: *mut c_void) {
 /// `used` reports acceptance; a miss falls back to source before execution.
 /// Arbitrary bytes are unsafe even if their checksum is correct. JSC retains
 /// its own byte copy, so the compiler handle can be freed after this call.
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_eval8_cached(
     ctx: *mut c_void,
@@ -533,6 +538,7 @@ pub unsafe extern "C" fn redjs_aot_is_active() -> i32 {
 
 /// Evaluates UTF-16 source. `url` (may be empty) names the script in stack
 /// traces. Runs as a classic script (not a module).
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_eval16(
     ctx: *mut c_void,
@@ -546,6 +552,7 @@ pub unsafe extern "C" fn redjs_eval16(
 }
 
 /// Evaluates UTF-8 source (for file-loaded scripts).
+#[cfg(not(feature = "no-jsc"))]
 #[no_mangle]
 pub unsafe extern "C" fn redjs_eval8(
     ctx: *mut c_void,
@@ -1494,20 +1501,13 @@ pub unsafe extern "C" fn redjs_define_accessor(
     glue::rjs_define_accessor(ctx, obj, atom, getter, setter, attrs)
 }
 
-/// Aggressive memory release for screen transitions / minimized window:
-/// two full sync GCs (second pass sweeps finalizer-freed externals) followed
-/// by returning free heap pages to the OS. Expect a frame-time spike — call
-/// on loading screens, not mid-interaction.
+/// JSC collects twice and returns free pages to the OS. Native VMs request a full collection.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_release_memory(ctx: *mut c_void) {
     glue::rjs_release_memory(ctx)
 }
 
-/// [`redjs_release_memory`], after deleting every piece of compiled code
-/// (bytecode, JIT) that is not running, as JSC's own `shrinkFootprintWhenIdle`
-/// does; each function compiles again from its source when next called. For
-/// measuring how much of a heap is code rather than data, and for a host that
-/// wants the deepest release (a long-minimised window).
+/// Like [`redjs_release_memory`]. JSC also discards idle compiled code.
 #[no_mangle]
 pub unsafe extern "C" fn redjs_release_memory_and_code(ctx: *mut c_void) {
     glue::rjs_release_memory_and_code(ctx)

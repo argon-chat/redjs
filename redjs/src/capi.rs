@@ -19,6 +19,19 @@ pub type JSPropertyNameAccumulatorRef = *mut c_void;
 pub type JSTypedArrayBytesDeallocator = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
 
 pub type JSObjectFinalizeCallback = Option<unsafe extern "C" fn(JSObjectRef)>;
+pub type JSObjectGetPropertyCallback =
+    unsafe extern "C" fn(JSContextRef, JSObjectRef, JSStringRef, *mut JSValueRef) -> JSValueRef;
+pub type JSObjectSetPropertyCallback = unsafe extern "C" fn(
+    JSContextRef,
+    JSObjectRef,
+    JSStringRef,
+    JSValueRef,
+    *mut JSValueRef,
+) -> bool;
+pub type JSObjectDeletePropertyCallback =
+    unsafe extern "C" fn(JSContextRef, JSObjectRef, JSStringRef, *mut JSValueRef) -> bool;
+pub type JSObjectGetPropertyNamesCallback =
+    unsafe extern "C" fn(JSContextRef, JSObjectRef, JSPropertyNameAccumulatorRef);
 
 #[allow(non_snake_case)]
 /// `JSValueProtect`, counted for a realm so that closing it lets go of what it pinned.
@@ -27,9 +40,11 @@ pub type JSObjectFinalizeCallback = Option<unsafe extern "C" fn(JSObjectRef)>;
 /// As `JSValueProtect`.
 #[inline]
 pub unsafe fn JSValueProtect(ctx: JSContextRef, value: JSValueRef) {
-    if crate::realm::count_protect(ctx, value as u64, true) {
-        engine_protect(ctx, value);
+    #[cfg(not(feature = "no-jsc"))]
+    if !crate::realm::count_protect(ctx, value as u64, true) {
+        return;
     }
+    engine_protect(ctx, value);
 }
 
 #[allow(non_snake_case)]
@@ -39,11 +54,14 @@ pub unsafe fn JSValueProtect(ctx: JSContextRef, value: JSValueRef) {
 /// As `JSValueUnprotect`.
 #[inline]
 pub unsafe fn JSValueUnprotect(ctx: JSContextRef, value: JSValueRef) {
-    if crate::realm::count_protect(ctx, value as u64, false) {
-        engine_unprotect(ctx, value);
+    #[cfg(not(feature = "no-jsc"))]
+    if !crate::realm::count_protect(ctx, value as u64, false) {
+        return;
     }
+    engine_unprotect(ctx, value);
 }
 
+#[cfg(not(feature = "no-jsc"))]
 pub(crate) unsafe fn unprotect_uncounted(ctx: JSContextRef, value: JSValueRef) {
     engine_unprotect(ctx, value);
 }
@@ -128,6 +146,7 @@ impl JSClassDefinition {
     }
 }
 
+#[cfg(not(feature = "no-jsc"))]
 extern "C" {
     pub fn JSContextGroupCreate() -> *mut c_void;
     pub fn JSContextGroupRelease(group: *mut c_void);
@@ -138,6 +157,9 @@ extern "C" {
     pub fn JSGlobalContextRelease(ctx: JSGlobalContextRef);
     pub fn JSContextGetGlobalObject(ctx: JSContextRef) -> JSObjectRef;
 
+}
+
+extern "C" {
     #[link_name = "JSValueProtect"]
     fn engine_protect(ctx: JSContextRef, value: JSValueRef);
     #[link_name = "JSValueUnprotect"]

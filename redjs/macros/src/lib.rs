@@ -6,6 +6,15 @@ use proc_macro::{Delimiter, Group, Ident, Literal, TokenStream, TokenTree};
 
 #[proc_macro_attribute]
 pub fn host_fn(arguments: TokenStream, item: TokenStream) -> TokenStream {
+    expand(arguments, item, true)
+}
+
+#[proc_macro_attribute]
+pub fn native_host_fn(arguments: TokenStream, item: TokenStream) -> TokenStream {
+    expand(arguments, item, false)
+}
+
+fn expand(arguments: TokenStream, item: TokenStream, check_termination: bool) -> TokenStream {
     if !arguments.is_empty() {
         return "compile_error!(\"host_fn takes no arguments\");"
             .parse()
@@ -36,6 +45,9 @@ pub fn host_fn(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let item: TokenStream = item
         .into_iter()
         .map(|token| {
+            if !check_termination {
+                return token;
+            }
             match token {
                 TokenTree::Ident(ref name) if name.to_string() == "fn" => signature = true,
                 TokenTree::Group(ref args)

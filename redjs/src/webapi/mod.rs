@@ -130,7 +130,7 @@ pub use bootstrap::{console_hook, set_console_hook, set_console_hook_active};
 use crate::trim;
 use util::*;
 
-#[cfg(not(feature = "canvas"))]
+#[cfg(not(any(feature = "canvas", feature = "no-jsc")))]
 const CANVAS_FALLBACK_JS: &str = include_str!("../bootstrap.js");
 
 /// Shared harness for the web-API tests: a real JSC context with the whole
@@ -690,7 +690,7 @@ unsafe fn install_profile(
         }
         return 0;
     }
-    #[cfg(not(feature = "canvas"))]
+    #[cfg(not(any(feature = "canvas", feature = "no-jsc")))]
     if crate::glue::rjs_kind(
         g,
         get(g, with_state(g, |s| s.global_proxy), "OffscreenCanvas"),

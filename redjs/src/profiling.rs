@@ -899,13 +899,13 @@ impl Recorder {
 }
 
 #[repr(C)]
-struct FunctionInfo {
-    line: u32,
-    column: u32,
-    name_len: u32,
-    url_len: u32,
-    name: [u8; 192],
-    url: [u8; 768],
+pub struct FunctionInfo {
+    pub line: u32,
+    pub column: u32,
+    pub name_len: u32,
+    pub url_len: u32,
+    pub name: [u8; 192],
+    pub url: [u8; 768],
 }
 extern "C" {
     fn rjs_profile_function_info(

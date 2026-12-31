@@ -39,4 +39,12 @@ fn target_host_callback_passes_arguments_and_returns_a_value() {
         0
     );
     assert_eq!(CHECKED.load(Ordering::Relaxed), 23);
+    let native: HostFn = native;
+    assert_eq!(unsafe { native(core::ptr::null_mut(), 42usize as _) }, 42);
+    assert_eq!(CHECKED.load(Ordering::Relaxed), 23);
+}
+
+#[redjs_macros::native_host_fn]
+unsafe fn native(_: *mut c_void, frame: *mut c_void) -> u64 {
+    frame as usize as u64
 }
