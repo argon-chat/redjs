@@ -320,10 +320,25 @@ pub(crate) fn charged(g: *mut c_void, bytes: usize) -> Result<Option<Arc<Charge>
     }
 }
 
-/// Retries only after synchronous GC. An unsuccessful retry starts a one-second cooldown.
+/// Retry after synchronous GC. A deferred collection or failed retry starts a one-second cooldown.
 pub(crate) fn collected<T, E>(
     g: *mut c_void,
     error: E,
+    retry: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    retry_after_gc(
+        error,
+        || {
+            // SAFETY: called by a host function of `g`.
+            unsafe { request_gc(g, GcMode::Full) }
+        },
+        retry,
+    )
+}
+
+fn retry_after_gc<T, E>(
+    error: E,
+    collect: impl FnOnce() -> GcDelivery,
     retry: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     use std::time::{Duration, Instant};
@@ -334,12 +349,10 @@ pub(crate) fn collected<T, E>(
     {
         return Err(error);
     }
-    // SAFETY: called by a host function of `g`.
-    let delivery = unsafe { request_gc(g, GcMode::Full) };
-    if delivery == GcDelivery::Deferred {
-        return Err(error);
-    }
-    let result = retry();
+    let result = match collect() {
+        GcDelivery::Synchronous => retry(),
+        GcDelivery::Deferred => Err(error),
+    };
     VAIN.set(result.is_err().then(Instant::now));
     result
 }
@@ -686,6 +699,21 @@ mod tests {
         assert_eq!(counter.held_bytes(), 456);
         std::thread::spawn(move || drop(body)).join().unwrap();
         assert_eq!(counter.held_bytes(), 0);
+    }
+
+    #[test]
+    fn deferred_gc_does_not_retry_or_request_another_collection_during_cooldown() {
+        let requests = std::cell::Cell::new(0);
+        let collect = || {
+            requests.set(requests.get() + 1);
+            GcDelivery::Deferred
+        };
+        for error in ["first", "second"] {
+            let result: Result<(), _> =
+                retry_after_gc(error, collect, || panic!("GC still pending"));
+            assert_eq!(result, Err(error));
+        }
+        assert_eq!(requests.get(), 1);
     }
 
     #[test]
